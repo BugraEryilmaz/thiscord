@@ -125,7 +125,7 @@ pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
     REAUTHENTICATOR.with(|slot| *slot.borrow_mut() = prompt);
 }
 /// What a cancelled identity prompt reports instead of the server's refusal.
-pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed";
+pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed.";
 /// What a retry reports when the server still asks for confirmation after the
 /// user confirmed (for example, it expired meanwhile). Nothing was changed.
 pub const CONFIRMATION_LAPSED: &str =

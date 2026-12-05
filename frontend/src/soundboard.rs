@@ -6,12 +6,21 @@ use thiscord_shared::{AccountId, soundboard::MAX_DURATION_MS};
 mod bound;
 pub use bound::{Bound, bound};
 
-/// Plays started on this device, by start and end time on a monotonic
-/// millisecond clock. At most four clips overlap in the mixer; a few more
+/// Plays started on this device, on a monotonic millisecond clock: when each
+/// ends, and until when it is shown (the end, or later for a short sound's
+/// minimum display time). At most four clips overlap in the mixer; a few more
 /// entries cover clips that just ended but are still held for display.
 #[derive(Debug, Default)]
 pub struct Activity {
-    plays: Vec<(AccountId, u64, u64)>,
+    plays: Vec<Play>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Play {
+    account: AccountId,
+    end: u64,
+    /// Shown until then: at least `end`; a deafen brings it back to `end`.
+    shown_until: u64,
 }
 
 impl Activity {
@@ -24,29 +33,28 @@ impl Activity {
 
     /// `account`'s sound started playing at `now` and lasts `duration` ms.
     pub fn play(&mut self, account: AccountId, now: u64, duration: u64) {
-        self.plays
-            .retain(|&(_, start, end)| Self::held(start, end) > now);
+        self.plays.retain(|play| play.shown_until > now);
         if self.plays.len() >= Self::MAX {
             self.plays.remove(0);
         }
-        self.plays
-            .push((account, now, now.saturating_add(duration)));
-    }
-
-    fn held(start: u64, end: u64) -> u64 {
-        end.max(start.saturating_add(Self::SHORT_HOLD_MS))
+        let end = now.saturating_add(duration);
+        self.plays.push(Play {
+            account,
+            end,
+            shown_until: end.max(now.saturating_add(Self::SHORT_HOLD_MS)),
+        });
     }
 
     /// Everyone whose sound is playing at `now` (exact timing), sorted and
     /// without repeats.
     pub fn active(&self, now: u64) -> Vec<AccountId> {
-        self.matching(|_, end| end > now)
+        self.matching(|play| play.end > now)
     }
 
     /// Like [`Activity::active`], but a short sound stays listed for
     /// [`Activity::SHORT_HOLD_MS`] after it started.
     pub fn shown(&self, now: u64) -> Vec<AccountId> {
-        self.matching(|start, end| Self::held(start, end) > now)
+        self.matching(|play| play.shown_until > now)
     }
 
     /// What the browser voice list shows: [`Activity::shown`], or nobody while
@@ -65,18 +73,18 @@ impl Activity {
     /// and sounds that already ended are forgotten. Called whenever the output
     /// is muted for deafening, not only when a roster happens to look.
     pub fn deafen(&mut self, now: u64) {
-        self.plays.retain(|&(_, _, end)| end > now);
-        for (_, start, end) in &mut self.plays {
-            *start = (*start).min(end.saturating_sub(Self::SHORT_HOLD_MS));
+        self.plays.retain(|play| play.end > now);
+        for play in &mut self.plays {
+            play.shown_until = play.end;
         }
     }
 
-    fn matching(&self, keep: impl Fn(u64, u64) -> bool) -> Vec<AccountId> {
+    fn matching(&self, keep: impl Fn(&Play) -> bool) -> Vec<AccountId> {
         let mut active: Vec<_> = self
             .plays
             .iter()
-            .filter(|&&(_, start, end)| keep(start, end))
-            .map(|(account, _, _)| *account)
+            .filter(|play| keep(play))
+            .map(|play| play.account)
             .collect();
         active.sort_unstable();
         active.dedup();
@@ -202,11 +210,6 @@ pub fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
     out
 }
 
-/// `1.5 s` style label for a millisecond position.
-pub fn seconds(ms: u32) -> String {
-    format!("{:.1} s", f64::from(ms) / 1000.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +261,14 @@ mod tests {
         toggled.play(id(7), 4_000, 100);
         toggled.deafen(4_050);
         assert_eq!(toggled.heard(4_200, false), vec![]);
+        // Also near the start of the clock (an audio context's time starts at
+        // zero): a clip from 25 to 275 ms, deafened at 100 ms, is not shown
+        // again after undeafening at 300 ms, though 25 + 500 is later.
+        let mut early = Activity::default();
+        early.play(id(8), 25, 250);
+        early.deafen(100);
+        assert_eq!(early.heard(200, false), vec![id(8)]);
+        assert_eq!(early.heard(300, false), vec![]);
     }
 
     #[test]
@@ -380,6 +391,5 @@ mod tests {
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(samples, vec![0, i16::MAX, -i16::MAX, i16::MAX]);
-        assert_eq!(seconds(3_040), "3.0 s");
     }
 }

@@ -13,7 +13,7 @@ use super::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use leptos::{prelude::*, wasm_bindgen::JsCast};
-use thiscord_frontend::soundboard::{Selection, peaks, seconds, wav};
+use thiscord_frontend::soundboard::{Selection, peaks, wav};
 use thiscord_shared::{GuildId, soundboard::*};
 use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 
@@ -39,6 +39,16 @@ struct Picked {
     original: Option<std::rc::Rc<Vec<u8>>>,
     duration: u32,
     peaks: Vec<f32>,
+}
+
+/// A millisecond position as seconds with one decimal, in the interface
+/// language ("3.0 s", "3,0 sn").
+fn seconds(ms: u32) -> String {
+    thiscord_frontend::localized_format!(
+        crate::i18n::language(),
+        "{} s",
+        crate::i18n::number(f64::from(ms) / 1000.0, 1)
+    )
 }
 
 fn file_stem(file: &str) -> String {
@@ -334,7 +344,7 @@ pub(super) fn AddSound(
                     peaks: vec![],
                 },
                 None => {
-                    file_error.set(crate::i18n::t("This file can’t be read here. Choose a WAV, MP3, Ogg Vorbis or FLAC file.").into());
+                    file_error.set(crate::i18n::t("This file can’t be read here. Choose a WAV, MP3, Ogg (Vorbis or Opus) or FLAC file.").into());
                     return;
                 }
             };
@@ -622,7 +632,7 @@ pub(super) fn AddSound(
                     // above announces "Reading the file…" once.
                     <strong aria-hidden="true">{move || if reading.get() { crate::i18n::t("Reading the file…") } else { crate::i18n::t("Choose an audio file") }}</strong>
                     <span class="sr-only">{move || crate::i18n::t("Choose an audio file")}</span>
-                    <span>{move || crate::i18n::t("or drop it here · WAV, MP3, Ogg Vorbis or FLAC, up to 10 MB")}</span>
+                    <span>{move || crate::i18n::t("or drop it here · WAV, MP3, Ogg (Vorbis or Opus) or FLAC, up to 10 MB")}</span>
                 </button>
             </Show>
             // File and preview problems sit by the picker that caused them.
@@ -653,7 +663,7 @@ pub(super) fn AddSound(
                             <rect class="sound-wave-playhead" y="0" height="100" width="0.5" x=move || fraction(playhead.get().unwrap_or(0)).to_string()/>
                         </Show>
                     </svg>
-                    <div class="sound-trim-scale" aria-hidden="true"><span>"0 s"</span><span>{move || seconds(duration())}</span></div>
+                    <div class="sound-trim-scale" aria-hidden="true"><span>{move || seconds(0)}</span><span>{move || seconds(duration())}</span></div>
                     <div class="sound-trim-sliders">
                         <label class="sound-slider"><span>{move || crate::i18n::t("Start")}</span>
                             <input type="range" min="0" max=move || duration().to_string() step=STEP_MS.to_string()

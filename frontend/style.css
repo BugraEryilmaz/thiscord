@@ -1758,7 +1758,9 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .sound-wave-window { fill: color-mix(in srgb, var(--color-brand) 22%, transparent); stroke: var(--brand-light); stroke-width: 0.35; vector-effect: non-scaling-stroke; }
 .sound-wave-bar { fill: color-mix(in srgb, var(--color-muted) 80%, transparent); }
 .sound-wave-bar.inside { fill: var(--brand-ink); }
-.sound-wave-playhead { fill: var(--color-white); }
+/* The theme's text colour with a surface-coloured halo: high contrast on the
+   selection fill and the background, and separated from the bars it crosses. */
+.sound-wave-playhead { fill: var(--color-content); stroke: var(--color-surface); stroke-width: 1.5px; paint-order: stroke; vector-effect: non-scaling-stroke; }
 .sound-trim-scale { display: flex; justify-content: space-between; margin-top: -6px; color: var(--color-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .sound-trim-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .sound-slider { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }

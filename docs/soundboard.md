@@ -43,18 +43,27 @@ a second Ogg stream (chained or multiplexed, possibly another codec), compressed
 WAV codecs, a WAV with two format chunks or whose block alignment disagrees with
 its sample format (decoders may read either differently), free-format MP3. The length then counts every position where a frame of
 that format could start: every byte after a PCM WAV `data` header, the samples of
-every MPEG audio frame header, the block size of every FLAC frame header with a
-valid CRC-8 (decoders require it), and every packet that starts on an Ogg page (an
+every MPEG audio frame header (at that frame's own rate), the block size of every
+FLAC frame header with a valid CRC-8 (decoders require it), and every packet that starts on an Ogg page (an
 Opus packet's own duration, at most half a long block for Vorbis). For a recognised
 format it can over-count slightly (about 10% for VBR MP3) but never under-count,
-including for crafted files with lying or missing length fields. The file is
+including for crafted files with lying or missing length fields. Where a file's
+metadata and its frames can disagree, the bound takes whichever reading is larger:
+a FLAC frame header may state its own sample rate and channel layout, and decoders
+differ in whether they follow it or STREAMINFO, so each FLAC frame counts at the
+lower of the two rates and the channel count is the largest stated. This was
+checked against FFmpeg (the decoder behind Chromium and WebView2) on a crafted
+corpus with conflicting STREAMINFO rates and channels, an OpusHead channel count
+over mono packets, a Vorbis header rate and the WAV cases above: every file was
+either refused or bounded at or above what FFmpeg decoded. The file is
 decoded only when the format is recognised and its decoded size, length × channels
 × the `AudioContext`'s output rate (decoding resamples to it: 48 kHz, unless the
 WebView refuses that rate and picks its own), is at most `MAX_DECODED_SAMPLES`, ten
 stereo minutes at 48 kHz (about 230 MB of float PCM); longer recordings and ones with
 too many channels are refused with a message. An
 unknown format is not decoded: up to 1 MiB it can still be added as it is (no preview or
-trimming), otherwise the dialog asks for a WAV, MP3, Ogg Vorbis or FLAC file. The
+trimming), otherwise the dialog asks for a WAV, MP3, Ogg (Vorbis or Opus) or FLAC
+file. The
 decoded length is checked again afterwards. Name and emoji problems are explained
 under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
@@ -158,9 +167,13 @@ Playback timing and the minimum display time are separate rules:
   tags it started in a small ring (`clips::started`), so a clip discarded unplayed
   (the listener deafened before the next callback) is never held, and deafening or
   closing the output clears the ring at once (`native_soundboard::Mixing::held_short`).
-  In the browser (`Activity::shown`) the hold is dropped whenever the output is muted
-  for deafening (`Activity::deafen`, called from the call's gain update, not only from
-  a roster refresh), and sounds that ended while deafened are forgotten. Longer
+  The desktop measures the hold from when the mixer accepted the clip, which starts
+  at the next device callback (about 10 ms later at most).
+  In the browser (`Activity::shown`) each play keeps its own "shown until" time,
+  which a deafen brings back to the clip's end (`Activity::deafen`, called from the
+  call's gain update, not only from a roster refresh), so the hold never returns
+  after undeafening, even at the very start of the audio clock; sounds that ended
+  while deafened are forgotten. Longer
   sounds are not extended and the overlay never holds.
 
 The desktop reports the voice-list players in

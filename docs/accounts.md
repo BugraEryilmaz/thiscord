@@ -403,7 +403,11 @@ asks for the password first if needed, and the desktop app then starts the link 
 fresh loopback callback (confirming with Google replaced the earlier one).
 Linking requires the account's email to be verified, checked when the attempt
 starts ("Verify your email before linking Google") and again under the account
-lock when it completes. Otherwise someone who registered with another person's
+lock when it completes. Both checks, and the rule that an account has at most one
+Google identity and a Google identity belongs to one account, run before the
+recent-confirmation check, so a link that would fail anyway is refused plainly
+("Connecting Google failed…") instead of asking the person to confirm first; the
+settings page also hides **Connect Google** once Google is linked. Otherwise someone who registered with another person's
 address could attach their own Google login and keep it after that person
 recovers the account. Google login, account creation and reauthentication are
 unaffected.
@@ -427,7 +431,7 @@ the current password, or offers **Confirm with Google** for linked accounts. Req
 that hit the flag while the dialog is open share its outcome. On success
 (`reauthenticate` or a completed Google confirmation) the original request is sent
 once more with the same body, so the action the person started just finishes; on
-cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
+cancel it fails with "Identity not confirmed, so nothing was changed.", and drafts
 (a typed new password, a new username or email, instance-role edits) stay in place
 instead of being reloaded; the identity editors and confirmation dialogs report the
 cancellation in the status bar, not as an error (a confirmation dialog closes). A

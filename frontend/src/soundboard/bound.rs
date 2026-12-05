@@ -199,9 +199,13 @@ fn mp3(bytes: &[u8]) -> Option<Bound> {
     })
 }
 
-/// FLAC: the sum of the block sizes of every frame header with a valid sync
-/// code and CRC-8, at the stream's own sample rate (decoders reject a header
-/// whose CRC does not match).
+/// FLAC: every frame header with a valid sync code and CRC-8 counts (decoders
+/// reject a header whose CRC does not match). A frame header may state its own
+/// sample rate and channel layout, which a crafted file can make disagree with
+/// STREAMINFO, and decoders differ in which one they follow. So each frame
+/// counts its block at the lower of the two rates (the longer duration), and
+/// the channel count is the largest either states: an upper bound whichever
+/// one the decoder uses.
 fn flac(bytes: &[u8]) -> Option<Bound> {
     // STREAMINFO is always the first metadata block (type 0, 34 bytes).
     if bytes.get(4)? & 0x7F != 0 || bytes.get(5..8)? != [0, 0, 34] {
@@ -213,19 +217,31 @@ fn flac(bytes: &[u8]) -> Option<Bound> {
     if rate == 0 {
         return None;
     }
-    let samples: u64 = (0..bytes.len().saturating_sub(1))
+    let (mut seconds, mut most) = (0.0, channels);
+    for frame in (0..bytes.len().saturating_sub(1))
         .filter(|&at| bytes[at] == 0xFF && bytes[at + 1] & 0xFE == 0xF8)
-        .filter_map(|at| flac_block(&bytes[at..]))
-        .map(u64::from)
-        .sum();
+        .filter_map(|at| flac_frame(&bytes[at..]))
+    {
+        let own = frame.rate.filter(|&own| own > 0).unwrap_or(rate);
+        seconds += f64::from(frame.block) / f64::from(own.min(rate));
+        most = most.max(frame.channels);
+    }
     Some(Bound {
-        seconds: samples as f64 / f64::from(rate),
-        channels,
+        seconds,
+        channels: most,
     })
 }
 
-/// Block size of the FLAC frame header at the start of `bytes`, if it is one.
-fn flac_block(bytes: &[u8]) -> Option<u32> {
+/// A FLAC frame header: its block size, the sample rate it states (`None`:
+/// STREAMINFO's) and its channel count.
+struct FlacFrame {
+    block: u32,
+    rate: Option<u32>,
+    channels: u16,
+}
+
+/// The FLAC frame header at the start of `bytes`, if it is one.
+fn flac_frame(bytes: &[u8]) -> Option<FlacFrame> {
     let head = bytes.get(..4)?;
     let (size_code, rate_code) = (head[2] >> 4, head[2] & 0x0F);
     let (channels, depth) = (head[3] >> 4, (head[3] >> 1) & 7);
@@ -263,13 +279,43 @@ fn flac_block(bytes: &[u8]) -> Option<u32> {
         }
         _ => 256 << (size_code - 8),
     };
-    at += match rate_code {
-        12 => 1,
-        13 | 14 => 2,
-        _ => 0,
+    let rate = match rate_code {
+        0 => None,
+        1 => Some(88_200),
+        2 => Some(176_400),
+        3 => Some(192_000),
+        4 => Some(8_000),
+        5 => Some(16_000),
+        6 => Some(22_050),
+        7 => Some(24_000),
+        8 => Some(32_000),
+        9 => Some(44_100),
+        10 => Some(48_000),
+        11 => Some(96_000),
+        12 => {
+            at += 1;
+            Some(u32::from(*bytes.get(at - 1)?) * 1000)
+        }
+        _ => {
+            at += 2;
+            let value = u32::from(u16::from_be_bytes([
+                *bytes.get(at - 2)?,
+                *bytes.get(at - 1)?,
+            ]));
+            Some(if rate_code == 13 { value } else { value * 10 })
+        }
     };
     let crc = *bytes.get(at)?;
-    (crc8(bytes.get(..at)?) == crc).then_some(block)
+    (crc8(bytes.get(..at)?) == crc).then_some(FlacFrame {
+        block,
+        rate,
+        // 0–7: that many channels plus one; 8–10: stereo decorrelation.
+        channels: if channels < 8 {
+            u16::from(channels) + 1
+        } else {
+            2
+        },
+    })
 }
 
 fn crc8(bytes: &[u8]) -> u8 {
@@ -577,8 +623,8 @@ mod tests {
         info[12] = 0x42;
         bytes.extend(info);
         for n in 0..10u8 {
-            // 4096-sample blocks (code 12), rate from STREAMINFO, mono, 16-bit.
-            let mut header = vec![0xFF, 0xF8, 0xC0, 0x08, n];
+            // 4096-sample blocks (code 12), rate from STREAMINFO, stereo, 16-bit.
+            let mut header = vec![0xFF, 0xF8, 0xC0, 0x18, n];
             header.push(crc8(&header));
             bytes.extend(header);
             bytes.extend([0u8; 64]);
@@ -587,11 +633,39 @@ mod tests {
         assert!(close(&bytes, expected));
         assert_eq!(bound(&bytes).unwrap().channels, 2);
         // A sync code without a matching CRC is not a frame.
-        bytes.extend([0xFF, 0xF8, 0xC0, 0x08, 0x00, 0x00]);
+        bytes.extend([0xFF, 0xF8, 0xC0, 0x18, 0x00, 0x00]);
         assert!(close(&bytes, expected));
         // The first metadata block must be STREAMINFO.
-        bytes[4] = 0x84;
-        assert_eq!(bound(&bytes), None);
+        let mut other = bytes.clone();
+        other[4] = 0x84;
+        assert_eq!(bound(&other), None);
+        // Frames that state a lower rate (8 kHz, code 4) and more channels
+        // (six, code 5) than STREAMINFO count at their rate with their
+        // channels, since a decoder may follow the frame header.
+        for n in 10..20u8 {
+            let mut header = vec![0xFF, 0xF8, 0xC4, 0x58, n];
+            header.push(crc8(&header));
+            bytes.extend(header);
+            bytes.extend([0u8; 64]);
+        }
+        assert!(close(&bytes, expected + 10.0 * 4096.0 / 8_000.0));
+        assert_eq!(bound(&bytes).unwrap().channels, 6);
+        // A frame stating a higher rate still counts at STREAMINFO's.
+        let mut header = vec![0xFF, 0xF8, 0xCB, 0x18, 20];
+        header.push(crc8(&header));
+        bytes.extend(header);
+        assert!(close(
+            &bytes,
+            expected + 10.0 * 4096.0 / 8_000.0 + 4096.0 / 44_100.0
+        ));
+        // A rate given in the header itself (code 13, in Hz) is read there.
+        let mut header = vec![0xFF, 0xF8, 0xCD, 0x18, 21, 0x00, 0x64];
+        header.push(crc8(&header));
+        bytes.extend(header);
+        assert!(close(
+            &bytes,
+            expected + 10.0 * 4096.0 / 8_000.0 + 4096.0 / 44_100.0 + 4096.0 / 100.0
+        ));
     }
 
     #[test]
