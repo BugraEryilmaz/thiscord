@@ -271,8 +271,11 @@ fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
             <div class="min-w-0 flex-1">
                 <h3>{move || crate::i18n::t("Add a sound")}</h3>
                 <p class="settings-hint">{move || crate::i18n::t("Upload a recording and choose up to 5 seconds of it to play. Loudness is evened out automatically. You can also add sounds with the Add button in the soundboard during a call.")}</p>
+                // Why Add sound is unavailable, next to the button it disables.
+                <Show when=full><p class="settings-hint sound-add-full" id="sound-add-full">{move || crate::i18n::t("This server has used all its custom sound slots. Delete one below to add another.")}</p></Show>
             </div>
             <button type="button" class="settings-primary" aria-haspopup="dialog" disabled=move || ui.busy.get() || state.get().is_none() || full()
+                aria-describedby=move || full().then_some("sound-add-full")
                 on:click=move |_| adding.set(true)><Icon kind=Glyph::Plus/><span>{move || crate::i18n::t("Add sound")}</span></button>
         </section>
         <super::sound_upload::AddSound ui=ui guild=guild open=adding on_added=Callback::new(move |(next, name): (SoundboardState, String)| {

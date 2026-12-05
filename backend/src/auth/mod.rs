@@ -105,7 +105,7 @@ impl Failure {
             Self::Forbidden => (
                 StatusCode::FORBIDDEN,
                 ErrorCode::Forbidden,
-                "Operation not permitted; check permissions, ownership and recent reauthentication",
+                "Operation not permitted; check permissions and ownership",
             ),
             Self::Reauthenticate => (
                 StatusCode::FORBIDDEN,

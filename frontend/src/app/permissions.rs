@@ -217,7 +217,10 @@ impl Editor {
                     outcome = Err(error.clone());
                     // Reload the authoritative policies after rejected writes, including
                     // stale revisions. Never retry a mutation with a new revision.
-                    if instance_mutation {
+                    // A cancelled identity prompt changed nothing: keep the edits.
+                    if error == crate::account_client::NOT_CONFIRMED {
+                        self.ui.status.set(error);
+                    } else if instance_mutation {
                         let refreshed =
                             crate::account_client::api_request::<_, PermissionResponse>(
                                 &permissions_path(),

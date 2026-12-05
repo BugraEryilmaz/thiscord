@@ -321,7 +321,19 @@ fn track_visual_viewport() {
     // The app shell lives for the whole page.
     listener.forget();
 }
+thread_local! {
+    /// Bumped by every Google attempt and cancellation, so a start that was
+    /// still in flight when the user cancelled never opens the browser.
+    static GOOGLE_ATTEMPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn next_google_attempt() -> u64 {
+    GOOGLE_ATTEMPT.with(|attempt| {
+        attempt.set(attempt.get().wrapping_add(1));
+        attempt.get()
+    })
+}
 fn cancel_google(ui: Ui) {
+    next_google_attempt();
     let ticket = ui.ticket.get_untracked();
     ui.ticket.set(None);
     ui.authorization_url.set(None);
@@ -363,6 +375,7 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
     ui.status.set("Preparing Google sign-in…".into());
     {
         let result = async {
+            let mut attempt = next_google_attempt();
             let token = ui.token.get_untracked();
             let mut confirmed = false;
             let (authorization_url, ticket) = loop {
@@ -393,7 +406,11 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     // fresh one instead of resending the old request.
                     Err(refusal) if refusal.reauthenticate && !confirmed => {
                         match client::confirm_identity().await {
-                            Some(true) => confirmed = true,
+                            Some(true) => {
+                                // A Google confirmation ran its own attempt.
+                                confirmed = true;
+                                attempt = next_google_attempt();
+                            }
                             Some(false) => return Err(client::NOT_CONFIRMED.to_string()),
                             None => return Err(refusal.message),
                         }
@@ -402,6 +419,11 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     Err(refusal) => return Err(refusal.message),
                 }
             };
+            if GOOGLE_ATTEMPT.with(std::cell::Cell::get) != attempt {
+                // Cancelled while starting: release the ticket instead of opening Google.
+                let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+                return Ok(false);
+            }
             ui.ticket.set(Some(ticket.clone()));
             if client::desktop() {
                 client::native::<()>(

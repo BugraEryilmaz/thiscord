@@ -12,6 +12,9 @@ pub struct Activity {
 
 impl Activity {
     const MAX: usize = 16;
+    /// Shortest time a player stays lit. Longer than the main window's 500 ms
+    /// status poll, so even a 0.3 s sound is always seen.
+    pub const MIN_VISIBLE_MS: u64 = 700;
 
     /// `account`'s sound started playing at `now` and lasts `duration` ms.
     pub fn play(&mut self, account: AccountId, now: u64, duration: u64) {
@@ -19,7 +22,8 @@ impl Activity {
         if self.plays.len() >= Self::MAX {
             self.plays.remove(0);
         }
-        self.plays.push((account, now.saturating_add(duration)));
+        let shown = duration.max(Self::MIN_VISIBLE_MS);
+        self.plays.push((account, now.saturating_add(shown)));
     }
 
     /// Everyone with a sound still playing at `now`, sorted and without repeats.
@@ -155,11 +159,19 @@ mod tests {
     fn activity_lasts_for_the_clip_and_merges_overlaps() {
         let mut activity = Activity::default();
         activity.play(id(2), 1_000, 1_500);
-        activity.play(id(1), 1_200, 500);
-        activity.play(id(2), 1_400, 300);
+        activity.play(id(1), 1_200, 800);
+        activity.play(id(2), 1_400, 900);
         assert_eq!(activity.active(1_300), vec![id(1), id(2)]);
-        assert_eq!(activity.active(1_800), vec![id(2)]);
+        assert_eq!(activity.active(2_100), vec![id(2)]);
         assert_eq!(activity.active(2_500), vec![]);
+    }
+
+    #[test]
+    fn short_sounds_stay_lit_long_enough_to_be_seen() {
+        let mut activity = Activity::default();
+        activity.play(id(3), 0, 300);
+        assert_eq!(activity.active(600), vec![id(3)]);
+        assert_eq!(activity.active(Activity::MIN_VISIBLE_MS), vec![]);
     }
 
     #[test]

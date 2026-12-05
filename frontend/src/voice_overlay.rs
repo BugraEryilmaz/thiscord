@@ -134,6 +134,7 @@ pub fn groups(snapshot: &OverlaySnapshot) -> Vec<Option<u8>> {
 }
 
 /// One overlay group as drawn: who is shown and how many more are summarized.
+/// A group with nobody shown is drawn as its heading with the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterGroup {
     pub huddle: Option<u8>,
@@ -141,12 +142,10 @@ pub struct RosterGroup {
     pub hidden: usize,
 }
 
-/// The overlay roster as drawn, plus people in huddles with no room left even
-/// for a heading (summarized once at the end).
+/// The overlay roster as drawn: every group, always labelled.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Roster {
     pub groups: Vec<RosterGroup>,
-    pub elsewhere: usize,
 }
 
 /// Compact geometry of other huddles, mirrored in style.css.
@@ -156,16 +155,20 @@ const AWAY_GAP: f64 = 4.0;
 const MORE: f64 = 20.0;
 
 /// Groups as the overlay draws them. Your group is always complete (its first
-/// row is the hit-tested one); other huddles show as many compact rows as fit
-/// in the window and summarize the rest, so a big split never runs off screen.
+/// row is the hit-tested one). Every other huddle keeps its heading, so you can
+/// always tell how the room is split, and shows as many compact rows as fit in
+/// the window; the rest is counted, so a big split never runs off screen.
 pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
-    // Keep room for a final "+N in other huddles" line.
-    let mut space = HEIGHT - 2.0 * PAD - GAP - MORE;
+    let order = groups(snapshot);
+    let mut space = HEIGHT - 2.0 * PAD;
     if snapshot.layout.visibility_button {
         space -= BUTTON + GAP;
     }
+    // Every other huddle's heading is reserved up front.
+    let head = GAP + GROUP_HEAD;
+    space -= order.iter().filter(|h| h.is_some()).count() as f64 * head;
     let mut roster = Roster::default();
-    for huddle in groups(snapshot) {
+    for huddle in order {
         let members: Vec<AccountId> = snapshot
             .participants
             .iter()
@@ -181,29 +184,21 @@ pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
             });
             continue;
         }
-        let head = GAP + GROUP_HEAD;
-        if roster.elsewhere > 0 || space < head + AWAY_GAP + MORE {
-            roster.elsewhere += members.len();
-            continue;
-        }
-        space -= head;
         let rows = |count: usize| count as f64 * (AWAY_GAP + AWAY_ROW);
+        // A "+N more" line follows a partly shown group; a fully collapsed
+        // group carries its count in the heading instead.
+        let more = |shown: usize| {
+            if shown > 0 && shown < members.len() {
+                AWAY_GAP + MORE
+            } else {
+                0.0
+            }
+        };
         let mut shown = members.len();
-        while shown > 0
-            && rows(shown)
-                + if shown < members.len() {
-                    AWAY_GAP + MORE
-                } else {
-                    0.0
-                }
-                > space
-        {
+        while shown > 0 && rows(shown) + more(shown) > space {
             shown -= 1;
         }
-        space -= rows(shown);
-        if shown < members.len() {
-            space -= AWAY_GAP + MORE;
-        }
+        space -= rows(shown) + more(shown);
         roster.groups.push(RosterGroup {
             huddle,
             hidden: members.len() - shown,
@@ -384,14 +379,18 @@ mod tests {
         let (_, audio) = fixture();
         let small = snapshot(&split_room(1, &[0, 2, 1, 2], true), &audio);
         let drawn = roster(&small);
-        assert_eq!(drawn.elsewhere, 0);
         assert!(drawn.groups.iter().all(|g| g.hidden == 0));
         assert_eq!(
             drawn.groups.iter().map(|g| g.shown.len()).sum::<usize>(),
             small.participants.len()
         );
-        // You and four others in huddle 1, then four each in huddle 2, huddle 3
-        // and the main room: thirteen people do not fit in the window.
+        // A full room (eight people) split four ways always fits completely.
+        let full = snapshot(&split_room(1, &[1, 2, 2, 3, 3, 0, 0], true), &audio);
+        let drawn = roster(&full);
+        assert_eq!(drawn.groups.len(), 4);
+        assert!(drawn.groups.iter().all(|g| g.hidden == 0));
+        // Layout headroom beyond the room cap: you and four others in huddle 1,
+        // then four each in huddle 2, huddle 3 and the main room.
         let mut others = vec![1; 4];
         others.extend([2; 4]);
         others.extend([3; 4]);
@@ -405,15 +404,22 @@ mod tests {
                 && drawn.groups[0].shown[0] == big.participants[0].account_id
         );
         let total: usize = drawn.groups.iter().map(|g| g.shown.len() + g.hidden).sum();
-        assert_eq!(total + drawn.elsewhere, big.participants.len());
-        assert!(drawn.elsewhere > 0);
+        assert_eq!(total, big.participants.len());
+        // Every huddle keeps its labelled heading; the last ones are counted.
+        assert_eq!(
+            drawn.groups.iter().map(|g| g.huddle).collect::<Vec<_>>(),
+            [None, Some(2), Some(3), Some(0)]
+        );
+        assert!(drawn.groups.iter().any(|g| g.hidden > 0));
         // Everything drawn stays inside the window.
         let used = 6.0 + 5.0 * 62.0 - 10.0
             + drawn.groups[1..]
                 .iter()
-                .map(|g| 32.0 + g.shown.len() as f64 * 38.0 + if g.hidden > 0 { 24.0 } else { 0.0 })
-                .sum::<f64>()
-            + 30.0;
+                .map(|g| {
+                    let partial = !g.shown.is_empty() && g.hidden > 0;
+                    32.0 + g.shown.len() as f64 * 38.0 + if partial { 24.0 } else { 0.0 }
+                })
+                .sum::<f64>();
         assert!(used <= HEIGHT - 6.0, "{used}");
     }
 

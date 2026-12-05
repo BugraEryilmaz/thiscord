@@ -613,7 +613,7 @@
   "Open the desktop app to watch streams": "Yayınları izlemek için masaüstü uygulamasını aç",
   "Open {} fullscreen": "{} dosyasını tam ekran aç",
   "Operation": "İşlem",
-  "Operation not permitted; check permissions, ownership and recent reauthentication": "İşleme izin verilmedi; izinleri, sahipliği ve yakın zamanda kimlik doğrulamasını kontrol et",
+  "Operation not permitted; check permissions and ownership": "İşleme izin verilmedi; izinleri ve sahipliği kontrol et",
   "Organize conversations and control who can join them.": "Sohbetleri düzenle ve kimlerin katılabileceğini kontrol et.",
   "Output volume": "Çıkış ses düzeyi",
   "Output volume · {:.0}%": "Çıkış ses düzeyi · %{:.0}",
@@ -2094,6 +2094,7 @@
   "This change needs your password. Once you confirm, Thiscord finishes it for you, and you won’t be asked again for five minutes.": "Bu değişiklik için şifren gerekiyor. Doğruladığında Thiscord işlemi senin için tamamlar ve beş dakika boyunca tekrar sorulmaz.",
   "This file can’t be read here. Choose a WAV, MP3, Ogg Vorbis or FLAC file.": "Bu dosya burada okunamıyor. WAV, MP3, Ogg Vorbis veya FLAC dosyası seç.",
   "This server has used all its custom sound slots. Delete one in Server settings → Soundboard first.": "Bu sunucu tüm özel ses yuvalarını kullandı. Önce Sunucu ayarları → Ses panosu bölümünden birini sil.",
+  "This server has used all its custom sound slots. Delete one below to add another.": "Bu sunucu tüm özel ses yuvalarını kullandı. Yenisini eklemek için aşağıdan birini sil.",
   "Upload a recording and choose up to 5 seconds of it to play. Loudness is evened out automatically. You can also add sounds with the Add button in the soundboard during a call.": "Bir kayıt yükle ve çalınacak en fazla 5 saniyesini seç. Ses seviyesi otomatik olarak dengelenir. Görüşme sırasında ses panosundaki Ekle düğmesiyle de ses ekleyebilirsin.",
   "Use at least 12 characters. You’ll be asked to confirm it’s you first. Saving signs you out on every device.": "En az 12 karakter kullan. Önce sen olduğunu doğrulaman istenir. Kaydetmek tüm cihazlarda oturumunu kapatır.",
   "or drop it here · WAV, MP3, Ogg Vorbis or FLAC, up to 10 MB": "veya buraya bırak · WAV, MP3, Ogg Vorbis veya FLAC, en fazla 10 MB",
@@ -2101,6 +2102,5 @@
   "{} long": "{} uzunluğunda",
   "Can’t play a preview here. You can still add the sound.": "Önizleme burada çalınamıyor. Sesi yine de ekleyebilirsin.",
   "+{} more": "+{} kişi daha",
-  "+{} in other huddles": "Diğer ekiplerde +{} kişi",
   "Choose a recording up to 10 minutes long": "En fazla 10 dakikalık bir kayıt seç"
 }

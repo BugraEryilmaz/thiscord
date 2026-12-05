@@ -1046,6 +1046,18 @@ async fn bootstrap_verification_reauthentication_and_revoked_sessions() {
     )
     .await;
     assert_eq!(refused["reauthenticate"], true);
+    // Someone who could not do it anyway is never asked to confirm first.
+    diesel::sql_query("UPDATE sessions SET reauthenticated_at=NULL WHERE account_id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
+    for action in [
+        json!({"action":"transfer_instance","account_id":owner}),
+        json!({"action":"set_instance_admin","account_id":owner,"admin":false}),
+    ] {
+        let refused = command(&app, &other_token, action, StatusCode::FORBIDDEN).await;
+        assert!(refused.get("reauthenticate").is_none());
+    }
     command(
         &app,
         &token,

@@ -2,13 +2,17 @@
 //! fixed-capacity SPSC queue. Finished clips return through a second queue so
 //! their memory is always released on the control worker, never in the callback.
 //! Each queued clip carries its own gain (the player's per-person soundboard level).
+//! A clip is only accepted while a mixing slot is free, so every accepted clip
+//! starts at the next device callback and "who is playing" stays accurate.
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use std::sync::Arc;
 
 pub type Clip = Arc<[i16]>;
-/// Overlapping sounds mixed at once; later requests wait in the queue.
+/// Overlapping sounds mixed at once; a sound requested while all are busy is
+/// dropped rather than played late.
 const ACTIVE: usize = 4;
-const QUEUED: usize = 4;
+/// Hand-off to the callback; never holds more than the free slots.
+const QUEUED: usize = ACTIVE;
 /// Every clip in flight can be retired before the control worker drains.
 const RETIRED: usize = ACTIVE + QUEUED;
 
@@ -18,6 +22,8 @@ pub const MAX_GAIN: f32 = 2.0;
 pub struct Sender {
     queue: HeapProd<(Clip, f32)>,
     retired: HeapCons<Clip>,
+    /// Accepted clips not yet returned: queued, playing or finished in the callback.
+    in_flight: usize,
 }
 
 pub(super) struct Player {
@@ -33,6 +39,7 @@ pub(super) fn channel() -> (Sender, Player) {
         Sender {
             queue,
             retired: returned,
+            in_flight: 0,
         },
         Player {
             queue: incoming,
@@ -43,14 +50,20 @@ pub(super) fn channel() -> (Sender, Player) {
 }
 
 impl Sender {
-    /// Control worker only. Returns false when the queue is full or nothing is audible.
+    /// Control worker only. Returns true when the clip starts at the next device
+    /// callback; false when all mixing slots are busy or nothing is audible.
     pub fn play(&mut self, clip: Clip, gain: f32) -> bool {
-        while self.retired.try_pop().is_some() {}
-        gain.is_finite()
+        while self.retired.try_pop().is_some() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        let accepted = gain.is_finite()
             && gain > 0.0
             && gain <= MAX_GAIN
             && !clip.is_empty()
-            && self.queue.try_push((clip, gain)).is_ok()
+            && self.in_flight < ACTIVE
+            && self.queue.try_push((clip, gain)).is_ok();
+        self.in_flight += usize::from(accepted);
+        accepted
     }
 }
 
@@ -125,22 +138,44 @@ mod tests {
     }
 
     #[test]
-    fn queue_is_bounded_and_deafen_discards_without_dropping_in_callback() {
+    fn overlap_is_bounded_and_deafen_discards_without_dropping_in_callback() {
         let (mut sender, mut player) = channel();
         let clip: Clip = vec![1_000; 100].into();
-        for _ in 0..QUEUED {
+        for _ in 0..ACTIVE {
             assert!(sender.play(clip.clone(), 1.0));
         }
+        // A fifth sound while four are in flight would start late: dropped.
         assert!(!sender.play(clip.clone(), 1.0));
         player.begin(false);
         assert!(player.next() > 0.0);
-        assert!(sender.play(clip.clone(), 1.0));
+        assert!(!sender.play(clip.clone(), 1.0));
         player.begin(true);
         assert_eq!(player.next(), 0.0);
-        // Five clips went through the player; none was dropped in the callback.
-        assert_eq!(Arc::strong_count(&clip), 1 + QUEUED + 1);
+        // All four went through the player; none was dropped in the callback.
+        assert_eq!(Arc::strong_count(&clip), 1 + ACTIVE);
         assert!(sender.play(clip.clone(), 1.0));
         assert_eq!(Arc::strong_count(&clip), 2);
+        // An accepted clip is mixed at the very next callback.
+        player.begin(false);
+        assert!(player.next() > 0.0);
+    }
+
+    #[test]
+    fn a_finished_clip_frees_its_slot_for_the_next_sound() {
+        let (mut sender, mut player) = channel();
+        let short: Clip = vec![1_000; 1].into();
+        let long: Clip = vec![1_000; 100].into();
+        assert!(sender.play(short.clone(), 1.0));
+        for _ in 1..ACTIVE {
+            assert!(sender.play(long.clone(), 1.0));
+        }
+        player.begin(false);
+        player.next();
+        player.next();
+        // The short clip finished; it is returned at the next callback.
+        assert!(!sender.play(long.clone(), 1.0));
+        player.begin(false);
+        assert!(sender.play(long.clone(), 1.0));
     }
 
     #[test]

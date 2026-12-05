@@ -19,8 +19,10 @@ use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 
 /// Largest file the trimmer reads; only the trimmed clip is sent.
 const MAX_SOURCE_BYTES: f64 = 10.0 * 1024.0 * 1024.0;
-/// Longest decoded recording kept for trimming. Decoding happens in the WebView;
-/// this bounds the float PCM held afterwards (about 230 MB for 10 stereo minutes).
+/// Longest recording the trimmer decodes. The length is read from the file's
+/// headers before decoding (`probe_seconds`), so even a small low-bitrate file
+/// cannot expand into more than about 230 MB of float PCM (10 stereo minutes at
+/// 48 kHz); the decoded length is checked again afterwards.
 const MAX_SOURCE_MS: f64 = 10.0 * 60.0 * 1000.0;
 const BARS: usize = 120;
 const STEP_MS: u32 = 100;
@@ -90,6 +92,27 @@ fn waveform(buffer: &AudioBuffer) -> Vec<f32> {
         .collect()
 }
 
+/// The recording's length in seconds from its headers, read by a media element
+/// without decoding the audio. `None` when the WebView cannot tell within 3 s.
+async fn probe_seconds(file: &web_sys::File) -> Option<f64> {
+    let url = web_sys::Url::create_object_url_with_blob(file).ok()?;
+    let audio = web_sys::HtmlAudioElement::new().ok()?;
+    audio.set_preload("metadata");
+    let done = js_sys::Promise::new(&mut |resolve, _| {
+        audio.set_onloadedmetadata(Some(&resolve));
+        audio.set_onerror(Some(&resolve));
+        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 3000);
+    });
+    audio.set_src(&url);
+    let _ = wasm_bindgen_futures::JsFuture::from(done).await;
+    let seconds = audio.duration();
+    audio.set_onloadedmetadata(None);
+    audio.set_onerror(None);
+    let _ = audio.remove_attribute("src");
+    let _ = web_sys::Url::revoke_object_url(&url);
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
 async fn decode(context: &AudioContext, bytes: &[u8]) -> Option<AudioBuffer> {
     let array = js_sys::Uint8Array::from(bytes).buffer();
     let promise = context.decode_audio_data(&array).ok()?;
@@ -111,6 +134,7 @@ pub(super) fn AddSound(
     let dialog = NodeRef::<leptos::html::Dialog>::new();
     let input = NodeRef::<leptos::html::Input>::new();
     let choose_button = NodeRef::<leptos::html::Button>::new();
+    let change_button = NodeRef::<leptos::html::Button>::new();
     let state = RwSignal::new(None::<SoundboardState>);
     let picked = RwSignal::new_local(None::<Picked>);
     let audio = StoredValue::new_local(None::<AudioContext>);
@@ -186,6 +210,18 @@ pub(super) fn AddSound(
             element.close();
         }
     });
+    // Picking a file swaps the drop zone for the file card (and Change file
+    // back again): keep keyboard focus on whichever button replaced the other.
+    let keep_focus = move |button: Option<web_sys::HtmlButtonElement>| {
+        let lost = document()
+            .active_element()
+            .is_none_or(|active| active.tag_name().eq_ignore_ascii_case("body"));
+        if let Some(button) = button.filter(|_| lost && open.get_untracked()) {
+            let _ = button.focus();
+        }
+    };
+    Effect::new(move |_| keep_focus(change_button.get()));
+    Effect::new(move |_| keep_focus(choose_button.get()));
     on_cleanup(move || {
         if let Some(context) = audio.try_update_value(Option::take).flatten() {
             let _ = context.close();
@@ -195,23 +231,38 @@ pub(super) fn AddSound(
     let accept = move |file: web_sys::File| {
         stop();
         error.set(String::new());
+        // The previous clip is gone as soon as another file is chosen, valid or
+        // not, so Add sound can never upload it; any read still running is ignored.
+        generation.update_value(|g| *g += 1);
+        let current = generation.get_value();
+        picked.set(None);
+        reading.set(false);
         if file.size() == 0.0 || file.size() > MAX_SOURCE_BYTES {
             error.set(crate::i18n::t("Choose a sound file up to 10 MB").into());
             return;
         }
         let filename = file.name();
         let size = file.size();
-        generation.update_value(|g| *g += 1);
-        let current = generation.get_value();
         reading.set(true);
-        // The previous clip is gone as soon as another file is chosen, so Add
-        // sound can never upload it while the new one is read.
-        picked.set(None);
         leptos::task::spawn_local(async move {
+            // Refuse long recordings before decoding them at all.
+            if probe_seconds(&file)
+                .await
+                .is_some_and(|seconds| seconds * 1000.0 > MAX_SOURCE_MS)
+            {
+                if generation.try_get_value() == Some(current) {
+                    reading.set(false);
+                    error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                }
+                return;
+            }
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
             let bytes = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                 Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
                 Err(_) => {
-                    if !error.is_disposed() {
+                    if generation.try_get_value() == Some(current) {
                         error.set(
                             crate::i18n::t("Cannot read this file. Please choose it again").into(),
                         );
@@ -333,13 +384,28 @@ pub(super) fn AddSound(
         preview.set_value(Some(node.clone()));
         playhead.set(Some(range.start));
         leptos::task::spawn_local(async move {
+            let mut ticks = 0u32;
             loop {
                 gloo_timers::future::TimeoutFuture::new(40).await;
+                ticks += 1;
                 let still = preview
                     .try_with_value(|p| p.as_ref().is_some_and(|p| p == &node))
                     .unwrap_or(false);
                 let elapsed = context.current_time() - begin;
                 if !still {
+                    return;
+                }
+                // A context the browser keeps suspended (autoplay policy, no
+                // output device) never advances: say so instead of a frozen playhead.
+                if ticks >= 25
+                    && elapsed <= 0.0
+                    && context.state() != web_sys::AudioContextState::Running
+                {
+                    #[allow(deprecated)]
+                    let _ = node.stop();
+                    preview.set_value(None);
+                    playhead.set(None);
+                    let _ = error.try_set(PREVIEW_FAILED.into());
                     return;
                 }
                 if elapsed >= length_s {
@@ -491,7 +557,7 @@ pub(super) fn AddSound(
                         <strong class="block truncate">{move || picked.with(|p| p.as_ref().map(|p| p.file.clone()).unwrap_or_default())}</strong>
                         <span class="settings-hint">{move || if trimmable() { thiscord_frontend::localized_format!(crate::i18n::language(), "{} long", seconds(duration())) } else { crate::i18n::t("Preview and trimming aren’t available for this file. Its first 5 seconds will be used.").to_owned() }}</span>
                     </div>
-                    <button type="button" class="settings-secondary" disabled=move || busy.get() on:click=move |_| if let Some(input) = input.get_untracked() { input.click(); }>{move || crate::i18n::t("Change file")}</button>
+                    <button node_ref=change_button type="button" class="settings-secondary" disabled=move || busy.get() on:click=move |_| if let Some(input) = input.get_untracked() { input.click(); }>{move || crate::i18n::t("Change file")}</button>
                 </div>
             }>
                 <button node_ref=choose_button type="button" class="sound-drop" class:over=move || over.get() aria-busy=move || reading.get().to_string()

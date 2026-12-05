@@ -126,6 +126,8 @@ pub fn audio_restrict(
     settings.validate()?;
     state.engine.restrict(&settings);
     if settings.deafened {
+        app.state::<crate::native_soundboard::SoundboardState>()
+            .silenced();
         crate::native_screen::screen_stop(app.state::<crate::native_screen::ScreenState>());
         app.state::<crate::native_screen::ScreenState>().roster(&[]);
     }

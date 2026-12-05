@@ -415,7 +415,10 @@ username/email changes, account deletion, guild ownership transfer and deletion,
 instance-role changes) is refused by `store::recent` with `Failure::Reauthenticate`:
 HTTP 403 `forbidden`, message "Confirm your identity to continue", and
 `ApiError.reauthenticate = true` (omitted from the wire when false, so older clients
-see an ordinary 403). The server refuses before changing anything.
+see an ordinary 403). The server refuses before changing anything, and only after
+checking that the account may perform the action at all: someone who is not the
+instance or guild owner gets a plain 403 without the flag, since confirming would
+not help.
 
 The UI never asks ahead of time. `account_client::api_request` recognizes the flag and
 awaits the prompt registered by `app/reauth.rs`: a stacked modal dialog that asks for
@@ -424,11 +427,15 @@ that hit the flag while the dialog is open share its outcome. On success
 (`reauthenticate` or a completed Google confirmation) the original request is sent
 once more with the same body, so the action the person started just finishes; on
 cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
-(such as a typed new password) stay in place. A request is retried at most once.
+(a typed new password, a new username or email, instance-role edits) stay in place
+instead of being reloaded. A request is retried at most once.
 Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
 on desktop, confirming with Google replaces the loopback callback, so the link starts
-again with a freshly prepared one. Wrong passwords stay in the dialog with the error
-shown and the field refocused. Passwords are only held in the dialog's signal until it closes.
+again with a freshly prepared one. Every Google attempt has a sequence number that
+cancelling advances, so a start still in flight when the person cancels releases its
+ticket (`google_cancel`) instead of opening the browser. A wrong password stays in
+the dialog as "That password isn’t right. Try again." with the field cleared and
+refocused. Passwords are only held in the dialog's signal until it closes.
 
 ### Confirming identity with Google
 

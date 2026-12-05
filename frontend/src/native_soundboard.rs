@@ -134,6 +134,12 @@ impl SoundboardState {
         }
         Ok(volumes.clone().unwrap_or_default())
     }
+    /// Deafening discards the clips in the mixer, so nobody is playing any more.
+    pub fn silenced(&self) {
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.clear();
+        }
+    }
     pub fn clear(&self) {
         if let Ok(mut requests) = self.requests.lock() {
             *requests = None;

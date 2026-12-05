@@ -132,21 +132,27 @@ pub fn VoiceOverlay() -> impl IntoView {
                     <div class="overlay-group" class:overlay-away-group=huddle.is_some()
                         class:overlay-own-group=move || huddle.is_none() && own_huddle.get().is_some()
                         data-huddle=move || huddle.or(own_huddle.get()).map(|h| h.to_string())
-                        role=huddle.map(|_| "group") aria-labelledby=huddle.map(|h| format!("overlay-huddle-{h}"))>
+                        // Each group is named for screen readers: your own after your
+                        // huddle while split, the others by their visible heading.
+                        role=move || (huddle.is_some() || own_huddle.get().is_some()).then_some("group")
+                        aria-label=move || if huddle.is_none() { own_huddle.get().map(huddle_name) } else { None }
+                        aria-labelledby=huddle.map(|h| format!("overlay-huddle-{h}"))>
                         {huddle.map(|huddle| view! {
-                            <div class="overlay-group-head" id=format!("overlay-huddle-{huddle}")><span class="huddle-dot" aria-hidden="true"></span>{move || huddle_name(huddle)}</div>
+                            <div class="overlay-group-head" id=format!("overlay-huddle-{huddle}")><span class="huddle-dot" aria-hidden="true"></span>{move || huddle_name(huddle)}
+                                // Collapsed: nobody fits, so the heading carries the count.
+                                {move || group(Some(huddle)).filter(|g| g.shown.is_empty() && g.hidden > 0).map(|g| view! {
+                                    <span class="overlay-head-count">"· "{thiscord_frontend::localized_format!(crate::i18n::language(), "{} people", g.hidden)}</span>
+                                })}
+                            </div>
                         })}
                         <For each=move || group(huddle).map(|g| g.shown).unwrap_or_default() key=|id| *id children=move |id| view! {
                             <OverlayRow snapshot=snapshot id=id busy=busy toggle=Callback::new(toggle)/>
                         }/>
-                        {move || group(huddle).filter(|g| g.hidden > 0).map(|g| view! {
+                        {move || group(huddle).filter(|g| g.hidden > 0 && !g.shown.is_empty()).map(|g| view! {
                             <div class="overlay-more">{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} more", g.hidden)}</div>
                         })}
                     </div>
                 }/>
-                {move || Some(drawn.with(|d| d.elsewhere)).filter(|n| *n > 0).map(|n| view! {
-                    <div class="overlay-more overlay-elsewhere">{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} in other huddles", n)}</div>
-                })}
                 <Show when=move || layout.get().unlocked && snapshot.with(|s| s.participants.is_empty())>
                     <p class="overlay-placeholder">{move || crate::i18n::t("Voice participants appear here while you are in a call.")}</p>
                 </Show>
@@ -255,9 +261,10 @@ fn OverlayRow(
     };
     view! {
         <div class="overlay-person" class:overlay-self=move || get(|p| p.is_self) class:overlay-speaking=move || get(|p| p.speaking)
-            class:overlay-soundboard=move || get(|p| p.soundboard) class:overlay-away=move || !get(|p| p.audible) aria-label=accessible_name>
-            <crate::avatar::Avatar class="overlay-avatar" name=Signal::derive(name) avatar_id=Signal::derive(move || person.with(|p| p.as_ref().and_then(|p| p.avatar_id)))/>
-            <span class="overlay-label"><span class="truncate">{name}</span>
+            class:overlay-soundboard=move || get(|p| p.soundboard) class:overlay-away=move || !get(|p| p.audible)>
+            <span class="sr-only">{accessible_name}</span>
+            <span class="contents" aria-hidden="true"><crate::avatar::Avatar class="overlay-avatar" name=Signal::derive(name) avatar_id=Signal::derive(move || person.with(|p| p.as_ref().and_then(|p| p.avatar_id)))/></span>
+            <span class="overlay-label" aria-hidden="true"><span class="truncate">{name}</span>
                 {move || own_huddle().map(|huddle| view! {
                     <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span>{huddle_name(huddle)}</span>
                 })}

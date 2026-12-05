@@ -28,15 +28,18 @@ addition to the built-ins, independent of instance roles. Sounds have a 1–32
 character name and an optional emoji.
 
 The dialog decodes the picked file (up to 10 MB and 10 minutes, chosen or dropped) in
-the WebView with an `AudioContext` and draws its waveform. Decoding a long compressed
-file briefly needs a few hundred MB of float PCM in the WebView; longer recordings are
-rejected after decoding. The first five seconds are selected; clicking the waveform
+the WebView with an `AudioContext` and draws its waveform. Before decoding, a media
+element reads the recording's length from its headers, so a longer recording is
+refused without being decoded (a small low-bitrate file can hold far more than 10
+minutes); the decoded length is checked again. Decoding a 10-minute recording briefly
+needs up to about 230 MB of float PCM in the WebView (stereo, 48 kHz). The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
 sets the length (0.3–5 seconds, 100 ms steps). Once a file is picked, clicks outside the
 dialog no longer close it. **Preview clip**
 plays exactly the selection locally, with a moving playhead. On **Add sound** only the
-selection is uploaded, as a mono 16-bit WAV at the file's sample rate, so long or large
+selection is uploaded, as a mono 16-bit WAV at the decoding context's rate (48 kHz,
+or the device rate when the WebView cannot open a 48 kHz context), so long or large
 recordings work without editing them elsewhere. Files the WebView cannot decode are
 uploaded unchanged if they are at most 1 MiB, and the backend keeps their first five
 seconds. The upload contract itself is unchanged: `SoundboardRequest::Upload` accepts
@@ -83,8 +86,10 @@ there. Instance administrators have no implicit access.
    to 32 clips in memory for the call. Clips are dropped when the call ends.
    A clip that arrives more than 3 seconds after its play is cached but not played.
 6. The audio worker hands the clip to the output callback through a fixed-capacity
-   SPSC queue. Up to four clips overlap; finished clips return through a second
-   queue so memory is never freed in the callback. Sounds follow the output device,
+   SPSC queue. Up to four clips overlap, and a clip is accepted only while one of
+   the four mixing slots is free, so it starts at the next device callback; a fifth
+   simultaneous sound is dropped rather than played late. Finished clips return
+   through a second queue so memory is never freed in the callback. Sounds follow the output device,
    master volume and deafen, and are included in the echo reference. They are not
    inserted into anyone's microphone stream.
 
@@ -94,12 +99,18 @@ While someone's sound plays on this device, their row in the voice channel list 
 a cyan ring (`--color-soundboard`) and a note right after their name, and the in-game
 overlay shows the same ring and note on their row. Speaking keeps its green ring, so a person
 who talks over their own sound shows both. The indicator follows what this device
-actually plays: plays it skips (deafened, the person at 0%, or a clip arriving more
-than 3 seconds late) show nothing. Each client records `(account, end time)` for the
-clip's duration in `soundboard::Activity` (at most 16 entries); the desktop reports
-the current players in `AudioStatus.soundboard` and `OverlayParticipant.soundboard`,
-and the browser reads the same list from its call state. The animation respects
-reduced motion.
+actually plays: plays it skips (deafened, the person at 0%, all four mixing slots
+busy, or a clip arriving more than 3 seconds late) show nothing, and deafening clears
+it at once because the mixer discards its clips. On desktop the entry is recorded
+only after the audio worker has accepted the clip for the next device callback; the
+browser records it once the `AudioBuffer` source has started. Each client records
+`(account, end time)` in `soundboard::Activity` (at most 16 entries) for the clip's
+duration, but at least 0.7 s so a very short sound is never missed between polls.
+The desktop reports the current players in `AudioStatus.soundboard` and
+`OverlayParticipant.soundboard`; the overlay polls every 100 ms and the main window
+every 500 ms in a call, so the ring appears within one poll of the sound starting
+and clears within one poll of it ending. The browser reads the same list from its
+call state. The animation respects reduced motion.
 
 ## Per-person soundboard volume
 

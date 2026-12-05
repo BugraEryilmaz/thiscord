@@ -33,7 +33,11 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
     let prompt = move || {
         let outcome = Rc::new(Cell::new(None));
         waiting.update_value(|w| w.push(outcome.clone()));
-        open.set(true);
+        // A second request while the prompt is open shares it; reopening would
+        // clear what the person is typing.
+        if !open.get_untracked() {
+            open.set(true);
+        }
         Box::pin(async move {
             loop {
                 if let Some(result) = outcome.get() {
@@ -103,9 +107,12 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                     } else {
                         refusal.message
                     });
-                    if let Some(input) = field.get_untracked() {
-                        let _ = input.focus();
-                    }
+                    // The field is re-enabled on the next render; focus it then.
+                    request_animation_frame(move || {
+                        if let Some(input) = field.get_untracked() {
+                            let _ = input.focus();
+                        }
+                    });
                 }
             }
         });

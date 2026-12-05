@@ -32,9 +32,7 @@ fn title(page: &str) -> &'static str {
         "shortcuts" if client::web_app() => crate::i18n::t("Keyboard shortcuts"),
         "shortcuts" => crate::i18n::t("Shortcuts & overlay"),
         "devices" => crate::i18n::t("Devices & connections"),
-        "security" | "password" | "delete" | "reauthenticate" => {
-            crate::i18n::t("Password & security")
-        }
+        "security" | "password" | "delete" => crate::i18n::t("Password & security"),
         "desktop" => crate::i18n::t("App behavior"),
         "updates" => crate::i18n::t("Updates"),
         "notifications" => crate::i18n::t("Notifications"),
@@ -65,7 +63,7 @@ fn subtitle(page: &str) -> &'static str {
         }
         "shortcuts" => crate::i18n::t("Stay in control while other apps are focused."),
         "devices" => crate::i18n::t("Manage where you’re signed in and how you log in."),
-        "security" | "password" | "delete" | "reauthenticate" => {
+        "security" | "password" | "delete" => {
             crate::i18n::t("Protect your account and manage your credentials.")
         }
         "desktop" => crate::i18n::t("Make Thiscord fit the way you use your computer."),
@@ -102,7 +100,7 @@ fn NavItem(ui: Ui, page: &'static str, label: &'static str, icon: Glyph) -> impl
             strip.set_scroll_left(strip.scroll_left() + offset as i32 - 16);
         }
     });
-    view! {<button node_ref=item class="settings-nav-item" data-rove aria-current=move ||if ui.page.get()==page || (page=="security" && matches!(ui.page.get(),"password"|"delete"|"reauthenticate")){Some("page")}else{None} disabled=move ||ui.busy.get() on:click=move |_|{
+    view! {<button node_ref=item class="settings-nav-item" data-rove aria-current=move ||if ui.page.get()==page || (page=="security" && matches!(ui.page.get(),"password"|"delete")){Some("page")}else{None} disabled=move ||ui.busy.get() on:click=move |_|{
         navigate(ui,page);
     }><Icon kind=icon/><span>{move || crate::i18n::t(label)}</span></button>}
 }
@@ -203,7 +201,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                         <Show when=move ||ui.page.get()=="language"><section class="settings-card"><crate::i18n::LanguageSelector/></section></Show>
                         <Show when=move ||ui.ticket.get().is_some()><div class="settings-card"><p>{move || crate::i18n::t("Finish connecting Google in your browser.")}</p>{move ||ui.authorization_url.get().map(|url|view!{<a class="settings-link" href=url target="_blank" rel="noopener noreferrer">{move || crate::i18n::t("Continue with Google")}</a>})}<button class="settings-secondary" on:click=move |_|super::cancel_google(ui)>{move || crate::i18n::t("Cancel")}</button></div></Show>
                         <Show when=move ||ui.page.get()=="profile"><Profile ui=ui/></Show>
-                        <Show when=move ||matches!(ui.page.get(),"security"|"password"|"delete"|"reauthenticate")><Security ui=ui/></Show>
+                        <Show when=move ||matches!(ui.page.get(),"security"|"password"|"delete")><Security ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="devices"><Devices ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="audio"><super::audio::AudioSettingsPanel ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="notifications"><super::notifications::Panel ui=ui/></Show>
