@@ -476,6 +476,11 @@ newest attempt, so a cancelled or superseded attempt never disturbs a newer one.
 A wrong password stays in
 the dialog as "That password isn’t right. Try again." with the field cleared and
 refocused. Passwords are only held in the dialog's signal until it closes.
+When the dialog closes (confirmed or cancelled), focus returns to the control that
+asked for it once that control is enabled again, even though the browser had
+already moved focus into the dialog or dropped it while the action was busy. If
+the finished action removed that control (an inline username or email editor
+closes after saving), focus goes to the button that opened the editor.
 
 ### Confirming identity with Google
 

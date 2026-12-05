@@ -265,18 +265,28 @@ pub(super) fn AddSound(
                 file_error.set(crate::i18n::t("This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.").into());
                 return;
             }
-            if bound.is_some_and(|bound| {
-                !thiscord_frontend::soundboard::decodable(bound.seconds, bound.channels)
-            }) {
-                reading.set(false);
-                file_error.set(crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into());
-                return;
-            }
-            let bounded = bound.is_some();
             let context = audio
                 .try_with_value(Clone::clone)
                 .flatten()
                 .or_else(context);
+            // Decoding resamples to the context's rate, which is 48 kHz unless
+            // the WebView refused it and gave its own.
+            let rate = context
+                .as_ref()
+                .map_or(SAMPLE_RATE as f32, |c| c.sample_rate());
+            if let Some(bound) = bound.filter(|bound| {
+                !thiscord_frontend::soundboard::decodable(bound.seconds, bound.channels, rate)
+            }) {
+                reading.set(false);
+                file_error.set(if bound.channels > 2 {
+                    crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into()
+                } else {
+                    crate::i18n::t("This recording is too long to trim on this device. Choose a shorter one.").into()
+                });
+                audio.set_value(context);
+                return;
+            }
+            let bounded = bound.is_some();
             let decoded = match &context {
                 Some(context) if bounded => {
                     while decoding.try_get_value() == Some(true) {

@@ -88,13 +88,18 @@ impl Activity {
     }
 }
 
-/// Most audio the trimmer lets the WebView decode, in channel-seconds: ten
-/// stereo minutes, about 230 MB of 48 kHz float PCM.
-pub const MAX_DECODED_CHANNEL_SECONDS: f64 = 1200.0;
+/// Most audio the trimmer lets the WebView decode, in decoded samples (frames
+/// at the decoder's output rate times channels): ten stereo minutes at 48 kHz,
+/// about 230 MB of float PCM.
+pub const MAX_DECODED_SAMPLES: f64 = 600.0 * 2.0 * 48_000.0;
 
-/// Whether a recording of `seconds` with `channels` fits the decode budget.
-pub fn decodable(seconds: f64, channels: u16) -> bool {
-    channels > 0 && seconds * f64::from(channels) <= MAX_DECODED_CHANNEL_SECONDS
+/// Whether a recording of at most `seconds` with `channels`, decoded to `rate`
+/// (the `AudioContext`'s rate, since decoding resamples to it), fits the
+/// decode budget.
+pub fn decodable(seconds: f64, channels: u16, rate: f32) -> bool {
+    channels > 0
+        && rate > 0.0
+        && seconds * f64::from(channels) * f64::from(rate) <= MAX_DECODED_SAMPLES
 }
 
 /// Shortest clip the trimmer allows.
@@ -256,12 +261,17 @@ mod tests {
     }
 
     #[test]
-    fn the_decode_budget_is_ten_stereo_minutes() {
-        // Ten stereo minutes is the budget; a 10-minute 6-channel file is not.
-        assert!(decodable(600.0, 2));
-        assert!(decodable(1200.0, 1));
-        assert!(!decodable(600.0, 6));
-        assert!(!decodable(1.0, 0));
+    fn the_decode_budget_is_ten_stereo_minutes_at_48_khz() {
+        // Ten stereo minutes at 48 kHz is the budget; a 10-minute 6-channel
+        // file is not.
+        assert!(decodable(600.0, 2, 48_000.0));
+        assert!(decodable(1200.0, 1, 48_000.0));
+        assert!(!decodable(600.0, 6, 48_000.0));
+        assert!(!decodable(1.0, 0, 48_000.0));
+        // A context that runs faster decodes to more samples per second.
+        assert!(decodable(300.0, 2, 96_000.0));
+        assert!(!decodable(600.0, 2, 96_000.0));
+        assert!(!decodable(1.0, 1, 0.0));
     }
 
     #[test]

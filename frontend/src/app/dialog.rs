@@ -50,9 +50,16 @@ pub(super) fn track_focus() {
 /// Focuses `element` once it is enabled again (a busy action re-enables it
 /// when it finishes), unless focus has meanwhile gone somewhere on purpose.
 fn refocus(element: web_sys::HtmlElement, tries: u32) {
-    let lost = document()
-        .active_element()
-        .is_none_or(|active| document().body().is_some_and(|body| active == *body));
+    // Focus still inside a dialog that has closed (its button that was
+    // pressed) is lost too: the browser drops it to the body next.
+    let lost = document().active_element().is_none_or(|active| {
+        document().body().is_some_and(|body| active == *body)
+            || active
+                .closest("dialog:not([open])")
+                .ok()
+                .flatten()
+                .is_some()
+    });
     if !lost || !element.is_connected() {
         return;
     }
@@ -61,6 +68,24 @@ fn refocus(element: web_sys::HtmlElement, tries: u32) {
     } else if tries > 0 {
         gloo_timers::callback::Timeout::new(100, move || refocus(element, tries - 1)).forget();
     }
+}
+
+/// Focuses the element matching `selector` once it is enabled, if focus was
+/// lost to the page body (its control was removed), as [`refocus`]. Looks
+/// after the current render, so the removal has happened by then.
+pub(super) fn refocus_selector(selector: &str) {
+    let selector = selector.to_owned();
+    gloo_timers::callback::Timeout::new(50, move || {
+        if let Some(element) = document()
+            .query_selector(&selector)
+            .ok()
+            .flatten()
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            refocus(element, 30);
+        }
+    })
+    .forget();
 }
 
 /// Opens a native modal dialog. Native modals make the rest of the page inert

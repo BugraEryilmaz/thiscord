@@ -32,8 +32,9 @@ the WebView with an `AudioContext` and draws its waveform. Decoding is bounded b
 it starts, because a small low-bitrate or crafted file can hold far more than
 10 minutes and headers or browser estimates can be wrong. `soundboard::bound` reads,
 in Rust, the format, the channel count and an upper bound on the length from the
-file itself. The format is decided from the start of the file, as a decoder decides
-it: a WAV, FLAC or Ogg signature at offset 0, or a chain of three MPEG audio frames
+file itself. The format is decided from the start of the file the way FFmpeg (the
+decoder behind Chromium and WebView2) decides it, and a file a decoder could read
+differently is refused: a WAV, FLAC or Ogg signature at offset 0, or a chain of three MPEG audio frames
 (each starting where the previous one ends) right at the start or right after the
 ID3v2 tags, skipped by their own sizes. Ogg must hold a single logical stream whose
 first page begins it with an Opus or Vorbis identification header as its first
@@ -47,9 +48,11 @@ valid CRC-8 (decoders require it), and every packet that starts on an Ogg page (
 Opus packet's own duration, at most half a long block for Vorbis). For a recognised
 format it can over-count slightly (about 10% for VBR MP3) but never under-count,
 including for crafted files with lying or missing length fields. The file is
-decoded only when the format is recognised and length × channels is at most ten
-stereo minutes (`MAX_DECODED_CHANNEL_SECONDS`, about 230 MB of 48 kHz float PCM);
-longer recordings and ones with too many channels are refused with a message. An
+decoded only when the format is recognised and its decoded size, length × channels
+× the `AudioContext`'s output rate (decoding resamples to it: 48 kHz, unless the
+WebView refuses that rate and picks its own), is at most `MAX_DECODED_SAMPLES`, ten
+stereo minutes at 48 kHz (about 230 MB of float PCM); longer recordings and ones with
+too many channels are refused with a message. An
 unknown format is not decoded: up to 1 MiB it can still be added as it is (no preview or
 trimming), otherwise the dialog asks for a WAV, MP3, Ogg Vorbis or FLAC file. The
 decoded length is checked again afterwards. Name and emoji problems are explained
@@ -141,7 +144,9 @@ Playback timing and the minimum display time are separate rules:
   context's own clock (`AudioContext.currentTime`, which stands still while the
   context is suspended or interrupted, so a clip that pauses and resumes stays lit
   exactly as long as it plays, and nobody is shown while the context is not
-  running). It skips new clips while the context is suspended (they would play late
+  running). Its end is the start plus the buffer's duration on that same clock; the
+  source plays once at rate 1 and is never stopped early, so this matches the
+  source's `ended` to within the millisecond rounding. It skips new clips while the context is suspended (they would play late
   or not at all), and shows nobody while deafened (it only mutes its master bus, so a clip still
   running is shown again after undeafening, until it ends). The overlay polls every
   100 ms, so its ring appears within one poll of the clip starting and clears

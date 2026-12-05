@@ -230,7 +230,17 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
         let next = value.get().trim().to_ascii_lowercase();
         next.is_empty() || next == current()
     };
-    let close = move || editing.set(None);
+    let id = if username {
+        "identity-username-editor"
+    } else {
+        "identity-email-editor"
+    };
+    // Closing removes the editor and the control that had focus, so focus
+    // returns to the button that opened it (once it is enabled again).
+    let close = move || {
+        editing.set(None);
+        super::dialog::refocus_selector(&format!("[aria-controls={id}]"));
+    };
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if unchanged() {
@@ -267,13 +277,11 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
                     account.email
                 )
             });
-            let _ = editing.try_set(None);
+            // `try_set` gives the value back only if the editor is gone.
+            if editing.try_set(None).is_none() {
+                super::dialog::refocus_selector(&format!("[aria-controls={id}]"));
+            }
         });
-    };
-    let id = if username {
-        "identity-username-editor"
-    } else {
-        "identity-email-editor"
     };
     view! {
         <form id=id class="identity-editor" on:submit=submit

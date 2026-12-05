@@ -316,6 +316,15 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
     )
     .await;
     assert_eq!(taken["reauthenticate"], json!(null));
+    // Renaming a builtin role is never allowed, so it is refused plainly too.
+    let renamed = command(
+        &app,
+        &ot,
+        json!({"action":"set_instance_role_limits","role_id":current["id"],"name":"Basic","revision":current["revision"],"limits":premium}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(renamed["reauthenticate"], json!(null));
     let refused = configure(&app, &ot, &current, premium, StatusCode::FORBIDDEN).await;
     assert_eq!(refused["reauthenticate"], true);
 }

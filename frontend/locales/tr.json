@@ -2111,5 +2111,6 @@
   "{} long": "{} uzunluğunda",
   "Can’t play a preview here. You can still add the sound.": "Önizleme burada çalınamıyor. Sesi yine de ekleyebilirsin.",
   "+{} more": "+{} kişi daha",
-  "This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.": "Bu kayıt 10 dakikadan uzun. Daha kısa bir kayıt seç ya da önce kısalt."
+  "This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.": "Bu kayıt 10 dakikadan uzun. Daha kısa bir kayıt seç ya da önce kısalt.",
+  "This recording is too long to trim on this device. Choose a shorter one.": "Bu kayıt bu cihazda kırpılamayacak kadar uzun. Daha kısa bir kayıt seç."
 }
