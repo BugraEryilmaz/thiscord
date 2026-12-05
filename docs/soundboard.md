@@ -143,10 +143,15 @@ Playback timing and the minimum display time are separate rules:
   within one poll of it ending or of the listener deafening.
 - **Minimum display time.** The main window's voice list refreshes every 500 ms in
   a call, so a sound shorter than 0.5 s stays listed there until 0.5 s after it
-  started (`SHORT_HOLD_MS`; `Activity::held_short` on desktop, `Activity::shown` in
-  the browser), so a refresh always catches it. Longer sounds are not extended, the
-  overlay never holds, and deafening drops the hold (desktop clears it; the browser
-  forgets sounds that ended while deafened).
+  started (`SHORT_HOLD_MS`), so a refresh always catches it. On desktop the hold
+  applies only to a clip the mixer actually started: the callback also records the
+  tags it started in a small ring (`clips::started`), so a clip discarded unplayed
+  (the listener deafened before the next callback) is never held, and deafening or
+  closing the output clears the ring at once (`native_soundboard::Mixing::held_short`).
+  In the browser (`Activity::shown`) the hold is dropped whenever the output is muted
+  for deafening (`Activity::deafen`, called from the call's gain update, not only from
+  a roster refresh), and sounds that ended while deafened are forgotten. Longer
+  sounds are not extended and the overlay never holds.
 
 The desktop reports the voice-list players in
 `AudioStatus.soundboard` and the overlay's in `OverlayParticipant.soundboard`; the
