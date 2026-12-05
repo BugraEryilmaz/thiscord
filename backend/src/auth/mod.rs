@@ -30,8 +30,9 @@ pub(super) enum Failure {
     Capacity(&'static str),
     Forbidden,
     /// Allowed only after recent reauthentication (`store::recent`). Clients
-    /// ask for the password or Google in place and retry the same request.
-    Reauthenticate,
+    /// ask for the password or Google in place and retry the same request,
+    /// on the session named here (`ApiError::session`, `retry_binding`).
+    Reauthenticate(thiscord_shared::SessionId),
     Limited,
     /// Account mail to this recipient is throttled (`store::queue_mail`).
     Throttled(&'static str),
@@ -83,7 +84,11 @@ impl Failure {
         }
     }
     pub(crate) fn response(self, request_id: RequestId) -> Response {
-        let reauthenticate = matches!(self, Self::Reauthenticate);
+        let session = match &self {
+            Self::Reauthenticate(session) => Some(*session),
+            _ => None,
+        };
+        let reauthenticate = session.is_some();
         let (status, code, message) = match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
@@ -107,7 +112,7 @@ impl Failure {
                 ErrorCode::Forbidden,
                 "Operation not permitted; check permissions and ownership",
             ),
-            Self::Reauthenticate => (
+            Self::Reauthenticate(_) => (
                 StatusCode::FORBIDDEN,
                 ErrorCode::Forbidden,
                 "Confirm your identity to continue",
@@ -150,6 +155,7 @@ impl Failure {
                 request_id,
                 fields: vec![],
                 reauthenticate,
+                session,
             }),
         )
             .into_response();
@@ -194,6 +200,63 @@ pub(crate) fn bearer(headers: &HeaderMap) -> String {
         .unwrap_or("")
         .to_owned()
 }
+
+/// A web client's retry after in-place confirmation names the session that was
+/// refused (`RETRY_SESSION_HEADER`, from `ApiError::session`). The cookie is
+/// resolved into this request's bearer header once, so comparing that session
+/// with the named one before any handler runs binds the retry to it: if another
+/// tab replaced the cookie meanwhile, the retry is refused and nothing changes.
+/// Requests without the header, and ones whose credentials fail (the handler
+/// then answers 401 itself), pass through unchanged.
+pub(crate) async fn retry_binding(
+    pool: Option<DbPool>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(named) = request.headers().get(RETRY_SESSION_HEADER) else {
+        return next.run(request).await;
+    };
+    let named = named
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<thiscord_shared::SessionId>().ok());
+    let token = bearer(request.headers());
+    let current = match pool {
+        Some(pool) if !token.is_empty() => crate::performance::blocking(move || {
+            store::authenticate(&mut *store::connection(&pool)?, &token).map(|s| s.id)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok),
+        _ => None,
+    };
+    match current {
+        Some(current) if Some(current) != named => {
+            let request_id = request
+                .extensions()
+                .get::<RequestId>()
+                .copied()
+                .unwrap_or_else(|| RequestId::from_uuid(uuid::Uuid::new_v4()));
+            (
+                StatusCode::CONFLICT,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(ApiError {
+                    code: ErrorCode::Conflict,
+                    message: SESSION_CHANGED.into(),
+                    request_id,
+                    fields: vec![],
+                    reauthenticate: false,
+                    session: None,
+                }),
+            )
+                .into_response()
+        }
+        _ => next.run(request).await,
+    }
+}
+/// The refusal for a retry that arrived on a different session.
+pub(crate) const SESSION_CHANGED: &str =
+    "This browser signed in again while you were confirming, so nothing was changed";
 
 /// Socket credentials: a non-empty token in the first frame always wins. The web
 /// client sends an empty one and relies on the bearer captured at upgrade time,

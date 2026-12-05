@@ -538,6 +538,8 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-bottom .overlay-group-head { order: 1; }
 /* The count follows the rows it summarizes in either direction. */
 .overlay-bottom .overlay-group .overlay-more { order: -1; }
+/* Your own group keeps your row nearest the corner (hit testing): its count goes last. */
+.overlay-bottom .overlay-group .overlay-more-own { order: 0; }
 .overlay-away { height: 32px; }
 .overlay-away .overlay-avatar { flex-basis: 30px; height: 30px; border-width: 2px; font-size: 13px; opacity: .85; }
 .overlay-away .overlay-label { padding: 3px 8px; font-size: 13px; color: color-mix(in srgb, var(--color-content) 50%, var(--color-muted)); }
@@ -1770,7 +1772,7 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .sound-add-fields .sound-add-error, .sound-add-fields .settings-actions { grid-column: 1 / -1; }
 .sound-add-fields .settings-actions { justify-content: flex-end; margin-top: 2px; }
 /* On short or narrow screens the body scrolls under the buttons, which stay in view. */
-.sound-add .sound-add-fields .settings-actions { position: sticky; bottom: -28px; z-index: 1; margin: 2px -28px -28px; padding: 12px 28px 28px; background: var(--color-surface); }
+.sound-add .sound-add-fields .settings-actions { position: sticky; bottom: -28px; z-index: 1; margin: 2px -28px -28px; padding: 12px 28px 28px; background: var(--color-surface); border-top: 1px solid var(--hairline); }
 .sound-add-error { min-height: 1.25em; color: var(--danger-ink); font-size: 13px; }
 .sound-add-error:empty { display: none; }
 .sound-add-field-error { color: var(--danger-ink); font-size: 12px; font-weight: 500; }
@@ -1779,8 +1781,13 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .sound-add-card svg { width: 16px; height: 16px; }
 @media (max-width: 520px) {
   .sound-add { padding: 20px; }
-  .sound-add .sound-add-fields .settings-actions { bottom: -20px; margin: 2px -20px -20px; padding: 12px 20px 20px; border-top: 1px solid var(--hairline); }
-  .sound-trim-sliders, .sound-add-fields { grid-template-columns: 1fr; }
+  .sound-add .sound-add-fields .settings-actions { bottom: -20px; margin: 2px -20px -20px; padding: 12px 20px 20px; }
+  .sound-add-fields { grid-template-columns: 1fr; }
+  /* Stacked: one shared grid, so both sliders start and end at the same x
+     and each value sits right after its slider. */
+  .sound-trim-sliders { grid-template-columns: auto 1fr auto; column-gap: 10px; row-gap: 12px; align-items: center; }
+  .sound-slider { display: contents; }
+  .sound-slider output { min-width: 36px; }
 }
 
 /* In-place identity confirmation (reauth.rs), stacked over any open dialog. */

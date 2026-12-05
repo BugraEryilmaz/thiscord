@@ -432,11 +432,13 @@ pub(super) fn dispatch(
             PermissionRequest::SetInstanceRoleLimits { role_id, name: value, revision, limits } => {
                 let access = instance(c,actor)?;
                 require(access.role == InstanceRole::Owner)?;
-                auth::recent(&session)?;
                 if !limits.valid() { return Err(Failure::Invalid("Limits must be positive: at most 100 owned servers, 100 channels of each kind, 500 members and 100 roles")); }
                 let policy = access.policies.iter().find(|p|p.id==role_id).ok_or(Failure::Conflict)?;
                 let name = name(&value)?;
                 require(!policy.builtin || name == policy.name)?;
+                if policy.revision != revision { return Err(Failure::Conflict); }
+                // Every check that a confirmation cannot fix runs first.
+                auth::recent(&session)?;
                 let changed = execute(c, "UPDATE instance_role_limits SET owned_guilds=$3::integer,text_channels=$4::integer,voice_channels=$5::integer,members=$6::integer,roles=$7::integer,name=$8,revision=revision+1 WHERE id=$1::uuid AND revision=$2::bigint",
                     &[&role_id.to_string(),&revision.to_string(),&limits.owned_guilds.to_string(),&limits.text_channels.to_string(),&limits.voice_channels.to_string(),&limits.members.to_string(),&limits.roles.to_string(),name])?;
                 if changed != 1 { return Err(Failure::Conflict); }
@@ -445,32 +447,33 @@ pub(super) fn dispatch(
             PermissionRequest::CreateInstanceRole { name: value, role, limits } => {
                 let access=instance(c,actor)?;
                 require(access.role == InstanceRole::Owner && role != InstanceRole::Owner)?;
-                auth::recent(&session)?;
                 allocation(access.policies.len() < 32,"Instance role capacity reached (32 roles)")?;
                 if !limits.valid() { return Err(Failure::Invalid("Invalid role limits")); }
+                let value=name(&value)?;
+                auth::recent(&session)?;
                 execute(c,"INSERT INTO instance_role_limits(name,role,owned_guilds,text_channels,voice_channels,members,roles) VALUES($1,$2::jsonb#>>'{}',$3::integer,$4::integer,$5::integer,$6::integer,$7::integer)",
-                    &[name(&value)?,&json(&role)?,&limits.owned_guilds.to_string(),&limits.text_channels.to_string(),&limits.voice_channels.to_string(),&limits.members.to_string(),&limits.roles.to_string()])?;
+                    &[value,&json(&role)?,&limits.owned_guilds.to_string(),&limits.text_channels.to_string(),&limits.voice_channels.to_string(),&limits.members.to_string(),&limits.roles.to_string()])?;
                 Ok(PermissionResponse::Instance { access: public_instance(c,actor)? })
             }
             PermissionRequest::DeleteInstanceRole { role_id, revision } => {
                 let access=instance(c,actor)?;
                 require(access.role == InstanceRole::Owner)?;
-                auth::recent(&session)?;
                 let policy=access.policies.iter().find(|p|p.id==role_id).ok_or(Failure::Conflict)?;
                 require(!policy.builtin)?;
                 if policy.revision != revision { return Err(Failure::Conflict); }
                 let assigned: bool=query(c,"SELECT to_jsonb(EXISTS(SELECT 1 FROM instance_role_assignments WHERE role_id=$1::uuid)) AS data",&[&role_id.to_string()])?.pop().ok_or(Failure::Unavailable)?;
                 if assigned { return Err(Failure::Invalid("Reassign all accounts before deleting this instance role")); }
+                auth::recent(&session)?;
                 execute(c,"DELETE FROM instance_role_limits WHERE id=$1::uuid",&[&role_id.to_string()])?;
                 Ok(PermissionResponse::Instance { access: public_instance(c,actor)? })
             }
             PermissionRequest::SetInstanceRole { account_id, role_id } => {
                 let access=instance(c,actor)?;
                 require(access.role == InstanceRole::Owner && account_id != actor)?;
-                auth::recent(&session)?;
                 verified(c,account_id)?;
                 let policy=access.policies.iter().find(|p|p.id==role_id).ok_or(Failure::Conflict)?;
                 require(policy.role != InstanceRole::Owner)?;
+                auth::recent(&session)?;
                 execute(c,"INSERT INTO instance_role_assignments(account_id,role_id) VALUES($1::uuid,$2::uuid) ON CONFLICT(account_id) DO UPDATE SET role_id=EXCLUDED.role_id",&[&account_id.to_string(),&role_id.to_string()])?;
                 if policy.role == InstanceRole::Admin { execute(c,"INSERT INTO instance_admins(account_id) VALUES($1::uuid) ON CONFLICT DO NOTHING",&[&account_id.to_string()])?; }
                 else { execute(c,"DELETE FROM instance_admins WHERE account_id=$1::uuid",&[&account_id.to_string()])?; }
@@ -479,8 +482,8 @@ pub(super) fn dispatch(
             PermissionRequest::SetInstanceAdmin { account_id, admin } => {
                 execute(c,"SELECT singleton FROM instance FOR UPDATE", &[])?;
                 require(instance(c,actor)?.role == InstanceRole::Owner && account_id!=actor)?;
-                auth::recent(&session)?;
                 verified(c,account_id)?;
+                auth::recent(&session)?;
                 execute(c,"DELETE FROM instance_role_assignments WHERE account_id=$1::uuid", &[&account_id.to_string()])?;
                 if admin { execute(c,"INSERT INTO instance_admins(account_id) VALUES($1::uuid) ON CONFLICT DO NOTHING", &[&account_id.to_string()])?; }
                 else { execute(c,"DELETE FROM instance_admins WHERE account_id=$1::uuid", &[&account_id.to_string()])?; }
@@ -489,8 +492,8 @@ pub(super) fn dispatch(
             PermissionRequest::TransferInstance { account_id } => {
                 execute(c,"SELECT singleton FROM instance FOR UPDATE", &[])?;
                 require(instance(c,actor)?.role == InstanceRole::Owner && account_id!=actor)?;
-                auth::recent(&session)?;
                 verified(c,account_id)?;
+                auth::recent(&session)?;
                 execute(c,"UPDATE instance SET owner_account_id=$1::uuid", &[&account_id.to_string()])?;
                 execute(c,"DELETE FROM instance_admins WHERE account_id=$1::uuid OR account_id=$2::uuid", &[&actor.to_string(),&account_id.to_string()])?;
                 execute(c,"DELETE FROM instance_role_assignments WHERE account_id=$1::uuid OR account_id=$2::uuid", &[&actor.to_string(),&account_id.to_string()])?;
@@ -579,11 +582,9 @@ pub(super) fn dispatch(
                     }
                     PermissionRequest::Change {revision, change,..} => {
                         if state.guild.revision!=revision { return Err(Failure::Conflict); }
-                        // Owner-only: refuse anyone else before asking for a recent confirmation.
-                        if matches!(change,GuildChange::TransferOwner{..}|GuildChange::Delete {}) { require(actor==state.guild.owner)?; auth::recent(&session)?; }
                         let moderation_change=organization::moderation_target(&change).is_some() && !matches!(change,GuildChange::RemoveMember {..});
                         let audit_change=change.clone();
-                        let gone=change_guild(c,&state,actor,change,set,&mut invited)?;
+                        let gone=change_guild(c,&state,actor,change,set,&mut invited,auth::recent(&session))?;
                         if gone { return Ok(PermissionResponse::Done); }
                         organization::audit(c,&state,actor,&audit_change,&reason)?;
                         execute(c,"UPDATE guilds SET revision=revision+1 WHERE id=$1::uuid", &[&guild_id.to_string()])?;
@@ -698,6 +699,9 @@ fn change_guild(
     change: GuildChange,
     set: u8,
     invited: &mut Option<AccountId>,
+    // Whether the session confirmed its identity recently. Ownership changes
+    // check it only after every check a confirmation cannot fix.
+    recent: Result<(), Failure>,
 ) -> Result<bool, Failure> {
     let guild = state.guild.id.to_string();
     let permissions = effective(state, actor, None);
@@ -798,6 +802,7 @@ fn change_guild(
         }
         GuildChange::Delete {} => {
             require(actor == state.guild.owner)?;
+            recent?;
             execute(c, "DELETE FROM guilds WHERE id=$1::uuid", &[&guild])?;
             return Ok(true);
         }
@@ -953,6 +958,7 @@ fn change_guild(
                         <= limits.voice_channels as usize,
                 "Server exceeds the new owner's limits; reduce its channels, members or roles before transferring",
             )?;
+            recent?;
             execute(
                 c,
                 "UPDATE guilds SET owner=$2::uuid WHERE id=$1::uuid",

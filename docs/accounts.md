@@ -416,9 +416,10 @@ instance-role changes) is refused by `store::recent` with `Failure::Reauthentica
 HTTP 403 `forbidden`, message "Confirm your identity to continue", and
 `ApiError.reauthenticate = true` (omitted from the wire when false, so older clients
 see an ordinary 403). The server refuses before changing anything, and only after
-checking that the account may perform the action at all: someone who is not the
-instance or guild owner gets a plain 403 without the flag, since confirming would
-not help.
+every check that a confirmation cannot fix: ownership, the target account being
+verified and a member, revisions, input validation, a name or email already in use,
+and the new owner's limits. Those fail with their own plain error and no flag, so
+nobody is asked for a password for an action that would fail anyway.
 
 The UI never asks ahead of time. `account_client::api_request` recognizes the flag and
 awaits the prompt registered by `app/reauth.rs`: a stacked modal dialog that asks for
@@ -429,18 +430,35 @@ once more with the same body, so the action the person started just finishes; on
 cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
 (a typed new password, a new username or email, instance-role edits) stay in place
 instead of being reloaded; the identity editors report the cancellation in the
-status bar, not as an error. A request is retried at most once. A desktop token
-pins the retry to its session. In the web client another tab can replace the
-session cookie while the prompt is open, so the client notes the cookie's account
-before prompting and retries only if it is still the same account ("This browser is
-now signed in to a different account, so nothing was changed"). Each opening of the
+status bar, not as an error. A request is retried at most once; if the server still
+asks for confirmation (it expired meanwhile), the action fails with "Your
+confirmation didn’t reach this change, so nothing was changed. Try again." and the
+person simply repeats it.
+
+The retry runs only on the session that was refused, enforced by the server. A
+desktop or admin token cannot change, but in the web client another tab can replace
+the session cookie while the prompt is open. So the refusal names its session
+(`ApiError.session`; session ids are not secret, they are listed among the
+account's sessions), and the web client's retry sends it back in
+`x-thiscord-retry-session` (`RETRY_SESSION_HEADER`). The cookie is resolved into the
+request's bearer credential once, at the request boundary, and
+`auth::retry_binding` compares that session with the named one before any handler
+runs: a retry arriving on any other session (or naming an invalid one) gets 409
+"This browser signed in again while you were confirming, so nothing was changed".
+A confirmation itself always applies to the session that sent it, so a retry on a
+session that was not confirmed would also be refused again. Each opening of the
 prompt is its own round: a password or Google check still in flight when the prompt
 is cancelled is ignored and never confirms a later prompt.
+
 Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
 on desktop, confirming with Google replaces the loopback callback, so the link starts
-again with a freshly prepared one. Every Google attempt has a sequence number that
-cancelling advances, so a start still in flight when the person cancels releases its
-ticket (`google_cancel`) instead of opening the browser. A wrong password stays in
+again with a freshly prepared one, bound to the refused session like any retry.
+Every Google attempt has a sequence number that cancelling advances, so a start
+still in flight when the person cancels releases its ticket (`google_cancel`)
+instead of opening the browser. An attempt cleans up only what it owns: it releases
+its own ticket (unless it was redeemed), clears the visible ticket and link only if
+they are still its own, and stops the desktop loopback only while it is still the
+newest attempt, so a cancelled or superseded attempt never disturbs a newer one. A wrong password stays in
 the dialog as "That password isn’t right. Try again." with the field cleared and
 refocused. Passwords are only held in the dialog's signal until it closes.
 

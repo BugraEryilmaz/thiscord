@@ -1046,6 +1046,24 @@ async fn bootstrap_verification_reauthentication_and_revoked_sessions() {
     )
     .await;
     assert_eq!(refused["reauthenticate"], true);
+    // A transfer that would fail anyway (the target is unverified) is refused
+    // plainly, before the confirmation check.
+    diesel::sql_query("UPDATE accounts SET email_verified=FALSE WHERE id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
+    let refused = command(
+        &app,
+        &token,
+        json!({"action":"transfer_instance","account_id":other}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(refused.get("reauthenticate").is_none());
+    diesel::sql_query("UPDATE accounts SET email_verified=TRUE WHERE id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
     // Someone who could not do it anyway is never asked to confirm first.
     diesel::sql_query("UPDATE sessions SET reauthenticated_at=NULL WHERE account_id=$1::uuid")
         .bind::<Text, _>(other.to_string())

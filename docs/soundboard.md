@@ -29,10 +29,16 @@ character name and an optional emoji.
 
 The dialog decodes the picked file (up to 10 MB and 10 minutes, chosen or dropped) in
 the WebView with an `AudioContext` and draws its waveform. Decoding is bounded before
-it starts: a media element reads the recording's length from its headers (a small
-low-bitrate file can hold far more than 10 minutes), and `soundboard::channels` reads
-the channel count from the WAV, FLAC, Ogg Vorbis/Opus or MP3 header. The file is
-decoded only when both are known and length × channels is at most ten stereo minutes
+it starts, because a small low-bitrate or crafted file can hold far more than
+10 minutes and headers or browser estimates can be wrong. `soundboard::longest_seconds`
+reads an upper bound on the length from the frames themselves, in Rust: every byte
+after a PCM WAV `data` header, the samples of every MPEG audio frame header in an
+MP3, the block size of every FLAC frame header with a valid CRC-8 (decoders require
+it), and every packet that starts on an Ogg page (an Opus packet's own duration, at
+most half a long block for Vorbis). It counts every position where a frame could
+start, so it can over-count slightly (about 10% for VBR MP3) but never under-count.
+`soundboard::channels` reads the channel count from the WAV, FLAC, Ogg Vorbis/Opus or
+MP3 header. The file is decoded only when both are known and length × channels is at most ten stereo minutes
 (`MAX_DECODED_CHANNEL_SECONDS`, about 230 MB of 48 kHz float PCM); longer recordings
 and ones with too many channels are refused with a message. When either is unknown,
 the file is not decoded: up to 1 MiB it can still be added as it is (no preview or
@@ -42,8 +48,12 @@ under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
 sets the length (0.3–5 seconds, 100 ms steps). Once a file is picked, clicks outside the
-dialog no longer close it. **Preview clip**
-plays exactly the selection locally, with a moving playhead. On **Add sound** only the
+dialog no longer close it. The waveform is also a **Move clip** slider for the
+keyboard: arrow keys move the whole clip by 0.1 s, Page Up/Down by 1 s, Home/End to
+either end, keeping its length. **Preview clip** plays exactly what will be
+uploaded (the selection mixed down to mono) locally, with a moving playhead. Only
+one file is decoded at a time; a file picked meanwhile waits, and is dropped if it
+is replaced first. On **Add sound** only the
 selection is uploaded, as a mono 16-bit WAV at the decoding context's rate (48 kHz,
 or the device rate when the WebView cannot open a 48 kHz context), so long or large
 recordings work without editing them elsewhere. Files the WebView cannot decode are
@@ -107,18 +117,30 @@ overlay shows the same ring and note on their row. Speaking keeps its green ring
 who talks over their own sound shows both. The indicator follows what this device
 actually plays: plays it skips (deafened, the person at 0%, all four mixing slots
 busy, or a clip arriving more than 3 seconds late) show nothing, and deafening clears
-it at once: the desktop mixer discards its clips, and the browser, which only mutes
-its master bus, shows nobody while deafened. On desktop the entry is recorded
-only after the audio worker has accepted the clip for the next device callback; the
-browser records it once the `AudioBuffer` source has started, and skips clips while
-its `AudioContext` is suspended (they would play late or not at all). Each client
-records `(account, start, end)` in `soundboard::Activity` (at most 16 entries).
-Timing is exact for the overlay (`Activity::active`, polled every 100 ms): the ring
-appears within one poll of the clip starting and clears within one poll of it ending.
-The main window's voice list refreshes every 500 ms in a call, so it uses
-`Activity::shown`, which adds one presentation rule: a sound shorter than 0.5 s stays
-listed until 0.5 s after it started (`SHORT_HOLD_MS`), so a refresh always catches it.
-Longer sounds are not extended. The desktop reports the voice-list players in
+it at once.
+
+Playback timing and the minimum display time are separate rules:
+
+- **Playback timing.** On desktop the device callback publishes which clip each of
+  its four mixing slots is playing (`clips::Playing`: one atomic tag per slot,
+  stored without locks or allocation when the callback starts mixing a clip and
+  cleared when it ends, when the listener deafens or when the output closes). The
+  roster maps those tags to the players (`native_soundboard::Mixing`), so it follows
+  the mixer itself. The browser records `(account, start, end)` in
+  `soundboard::Activity` once the `AudioBuffer` source has started, skips clips
+  while its `AudioContext` is suspended (they would play late or not at all), and
+  shows nobody while deafened (it only mutes its master bus, so a clip still
+  running is shown again after undeafening, until it ends). The overlay polls every
+  100 ms, so its ring appears within one poll of the clip starting and clears
+  within one poll of it ending or of the listener deafening.
+- **Minimum display time.** The main window's voice list refreshes every 500 ms in
+  a call, so a sound shorter than 0.5 s stays listed there until 0.5 s after it
+  started (`SHORT_HOLD_MS`; `Activity::held_short` on desktop, `Activity::shown` in
+  the browser), so a refresh always catches it. Longer sounds are not extended, the
+  overlay never holds, and deafening drops the hold (desktop clears it; the browser
+  forgets sounds that ended while deafened).
+
+The desktop reports the voice-list players in
 `AudioStatus.soundboard` and the overlay's in `OverlayParticipant.soundboard`; the
 browser reads the held list from its call state. The animation respects reduced motion.
 

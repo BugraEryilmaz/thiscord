@@ -8,6 +8,9 @@ pub const ACCOUNT_PATH: &str = "/api/v1/account";
 /// returned `Session::token` is empty; later requests authenticate with that cookie.
 pub const SESSION_MODE_HEADER: &str = "x-thiscord-session";
 pub const SESSION_MODE_COOKIE: &str = "cookie";
+/// A web client retrying a request after in-place confirmation names the session
+/// the server refused (`ApiError::session`); the retry runs only on that session.
+pub const RETRY_SESSION_HEADER: &str = "x-thiscord-retry-session";
 /// Path of the browser web client bundle served by the backend.
 pub const WEB_APP_PATH: &str = "/app";
 pub const AVATAR_PATH: &str = "/api/v1/avatars";

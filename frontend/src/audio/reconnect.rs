@@ -203,6 +203,7 @@ mod tests {
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
                 reauthenticate: false,
+                session: None,
             };
             assert_eq!(Failure::server(error).retryable, expected);
         }
@@ -318,6 +319,7 @@ mod tests {
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
             reauthenticate: false,
+            session: None,
         };
         let duplicate = Failure::server(error.clone());
         assert!(!duplicate.retryable);
@@ -339,6 +341,7 @@ mod tests {
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
                 reauthenticate: false,
+                session: None,
             }),
         ];
         for (error, expected) in errors.into_iter().zip([
@@ -392,6 +395,7 @@ mod tests {
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
             reauthenticate: false,
+            session: None,
         });
         assert!(unavailable.retryable && unavailable.calm() && !unavailable.is_restart());
         let mut fresh = Backoff::default();

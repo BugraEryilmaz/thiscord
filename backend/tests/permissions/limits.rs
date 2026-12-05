@@ -291,7 +291,19 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
         .execute(&mut db.pool.get().unwrap())
         .unwrap();
     assign(&app, &ot, free, &admin_policy, StatusCode::FORBIDDEN).await;
-    configure(&app, &ot, &free_policy, premium, StatusCode::FORBIDDEN).await;
+    // The current revision, so only the missing confirmation refuses it; a
+    // stale revision is refused first, since confirming would not help.
+    let current = policy(&access(&app, &ot).await, "Free");
+    configure(
+        &app,
+        &ot,
+        &free_policy,
+        premium.clone(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let refused = configure(&app, &ot, &current, premium, StatusCode::FORBIDDEN).await;
+    assert_eq!(refused["reauthenticate"], true);
 }
 
 #[tokio::test]

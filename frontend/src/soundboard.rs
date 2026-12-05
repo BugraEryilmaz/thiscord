@@ -3,6 +3,9 @@
 //! clip before upload (docs/soundboard.md).
 use thiscord_shared::{AccountId, soundboard::MAX_DURATION_MS};
 
+mod bound;
+pub use bound::longest_seconds;
+
 /// Plays started on this device, by start and end time on a monotonic
 /// millisecond clock. At most four clips overlap in the mixer; a few more
 /// entries cover clips that just ended but are still held for display.
@@ -44,6 +47,31 @@ impl Activity {
     /// [`Activity::SHORT_HOLD_MS`] after it started.
     pub fn shown(&self, now: u64) -> Vec<AccountId> {
         self.matching(|start, end| Self::held(start, end) > now)
+    }
+
+    /// Only the minimum display time: sounds shorter than
+    /// [`Activity::SHORT_HOLD_MS`], until that long after they started. The
+    /// desktop adds this to what its mixer reports playing.
+    pub fn held_short(&self, now: u64) -> Vec<AccountId> {
+        self.matching(|start, end| {
+            end - start < Self::SHORT_HOLD_MS && start + Self::SHORT_HOLD_MS > now
+        })
+    }
+
+    /// What the browser voice list shows: [`Activity::shown`], or nobody while
+    /// deafened. Deafening there only mutes the master bus, so a clip keeps
+    /// running silently and is heard (and shown) again after undeafening, but
+    /// only until it ends: deafening drops the minimum display time, and a
+    /// sound that ended while deafened is forgotten.
+    pub fn heard(&mut self, now: u64, deafened: bool) -> Vec<AccountId> {
+        if !deafened {
+            return self.shown(now);
+        }
+        self.plays.retain(|&(_, _, end)| end > now);
+        for (_, start, end) in &mut self.plays {
+            *start = (*start).min(end.saturating_sub(Self::SHORT_HOLD_MS));
+        }
+        Vec::new()
     }
 
     fn matching(&self, keep: impl Fn(u64, u64) -> bool) -> Vec<AccountId> {
@@ -243,6 +271,21 @@ mod tests {
         // Long sounds are not extended.
         activity.play(id(4), 2_000, 900);
         assert_eq!(activity.shown(2_900), vec![]);
+        // Deafened in the browser: nobody, then the still-running clip again.
+        assert_eq!(activity.heard(2_500, true), vec![]);
+        assert_eq!(activity.heard(2_500, false), vec![id(4)]);
+        // A short sound loses its hold once deafened: shown again only while
+        // it still plays, and not at all if it ended meanwhile.
+        let mut deafened = Activity::default();
+        deafened.play(id(5), 3_000, 200);
+        deafened.play(id(6), 3_000, 400);
+        assert_eq!(deafened.heard(3_300, true), vec![]);
+        assert_eq!(deafened.heard(3_350, false), vec![id(6)]);
+        assert_eq!(deafened.heard(3_450, false), vec![]);
+        // The desktop's minimum display time covers only the short sound.
+        activity.play(id(3), 2_400, 300);
+        assert_eq!(activity.held_short(2_500), vec![id(3)]);
+        assert_eq!(activity.held_short(2_900), vec![]);
     }
 
     #[test]

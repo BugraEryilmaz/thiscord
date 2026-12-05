@@ -784,6 +784,7 @@ mod tests {
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
                 reauthenticate: false,
+                session: None,
             };
             assert_eq!(Failure::server(&error).retryable, retryable);
             assert!(!Failure::server(&error).resumable(true, false));
@@ -833,6 +834,7 @@ mod tests {
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
             reauthenticate: false,
+            session: None,
         });
         assert!(unavailable.calm());
         assert_eq!(

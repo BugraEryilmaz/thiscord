@@ -373,11 +373,15 @@ fn google(ui: Ui, purpose: GooglePurpose) {
 /// action that needed it waits.
 async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> {
     ui.status.set("Preparing Google sign-in…".into());
+    // What this attempt owns, so its cleanup never touches a newer attempt's
+    // ticket or desktop callback.
+    let attempt = std::cell::Cell::new(next_google_attempt());
+    let own = std::cell::RefCell::new(None::<String>);
     {
         let result = async {
-            let mut attempt = next_google_attempt();
             let token = ui.token.get_untracked();
-            let mut confirmed = false;
+            // `Some` after the user confirmed: the session the server refused.
+            let mut retry: Option<Option<thiscord_shared::SessionId>> = None;
             let (authorization_url, ticket) = loop {
                 let callback = if client::desktop() {
                     Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
@@ -389,10 +393,11 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     callback,
                     device: device_name().into(),
                 };
-                match client::send_once(
+                match client::send_bound(
                     thiscord_shared::account::ACCOUNT_PATH,
                     &start,
                     token.as_deref(),
+                    retry.flatten(),
                 )
                 .await
                 {
@@ -403,25 +408,30 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     Ok(_) => return Err("Unexpected Google response".to_string()),
                     // Linking needs recent reauthentication. Confirming with Google
                     // replaces this attempt's desktop callback, so start over with a
-                    // fresh one instead of resending the old request.
-                    Err(refusal) if refusal.reauthenticate && !confirmed => {
+                    // fresh one instead of resending the old request, bound to the
+                    // refused session like any other retry.
+                    Err(refusal) if refusal.reauthenticate && retry.is_none() => {
                         match client::confirm_identity().await {
                             Some(true) => {
                                 // A Google confirmation ran its own attempt.
-                                confirmed = true;
-                                attempt = next_google_attempt();
+                                retry = Some(refusal.session);
+                                attempt.set(next_google_attempt());
                             }
                             Some(false) => return Err(client::NOT_CONFIRMED.to_string()),
                             None => return Err(refusal.message),
                         }
                         ui.status.set("Preparing Google sign-in…".into());
                     }
+                    Err(refusal) if refusal.reauthenticate => {
+                        return Err(client::CONFIRMATION_LAPSED.to_string());
+                    }
                     Err(refusal) => return Err(refusal.message),
                 }
             };
-            if GOOGLE_ATTEMPT.with(std::cell::Cell::get) != attempt {
-                // Cancelled while starting: release the ticket instead of opening Google.
-                let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+            own.replace(Some(ticket.clone()));
+            if GOOGLE_ATTEMPT.with(std::cell::Cell::get) != attempt.get() {
+                // Cancelled while starting: cleanup releases the ticket instead
+                // of opening Google.
                 return Ok(false);
             }
             ui.ticket.set(Some(ticket.clone()));
@@ -497,14 +507,22 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
             Err("Google sign-in timed out. Try again".to_string())
         }
         .await;
-        if let Some(ticket) = ui.ticket.get_untracked() {
-            let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+        // Release only this attempt's ticket (a redeemed one is already gone),
+        // and clear the shared state only while it is still this attempt's.
+        if let Some(ticket) = own.take() {
+            if ui.ticket.get_untracked().as_deref() == Some(&ticket) {
+                ui.ticket.set(None);
+                ui.authorization_url.set(None);
+            }
+            if !matches!(result, Ok(true)) {
+                let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+            }
         }
-        if client::desktop() {
+        // The desktop loopback serves one attempt at a time; a newer attempt
+        // (or the cancel that bumped the counter) owns it now.
+        if client::desktop() && GOOGLE_ATTEMPT.with(std::cell::Cell::get) == attempt.get() {
             let _ = client::native::<()>("cancel_google", serde_json::json!({})).await;
         }
-        ui.ticket.set(None);
-        ui.authorization_url.set(None);
         result
     }
 }

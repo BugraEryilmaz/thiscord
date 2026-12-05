@@ -157,15 +157,13 @@ fn start(call: &Call, account: AccountId, buffer: &AudioBuffer, gain: f32) {
     }
 }
 
-/// People whose sound is playing in this call right now, with short sounds
-/// held for the voice list's 500 ms refresh. Deafening mutes the master bus,
-/// so a clip still running underneath is not heard and nobody is lit; if it
-/// is still running after undeafening, it is heard and lit again.
+/// People whose sound this listener hears right now, with short sounds held
+/// for the voice list's 500 ms refresh (`Activity::heard`).
 pub(super) fn playing(call: &Call) -> Vec<AccountId> {
-    if call.deafened() {
-        return Vec::new();
-    }
-    call.sounds.activity.borrow().shown(now() as u64)
+    call.sounds
+        .activity
+        .borrow_mut()
+        .heard(now() as u64, call.deafened())
 }
 
 /// Downloads and validates one clip (bounded like the desktop).

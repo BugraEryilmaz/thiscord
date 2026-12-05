@@ -184,6 +184,7 @@ mod tests {
             request_id: "00000000-0000-0000-0000-000000000042".parse().unwrap(),
             fields: vec![],
             reauthenticate: false,
+            session: None,
         };
         let text = api_error(Language::Turkish, &error);
         assert!(text.contains("Bu işlemi yapma iznin yok."));

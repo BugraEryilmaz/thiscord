@@ -462,7 +462,7 @@ fn parse(message: Message) -> Option<ClientEvent> {
 async fn fail(socket: &mut logging::Socket, id: RequestId, failure: Failure) {
     let reason = match &failure {
         Failure::Unauthorized => "unauthorized",
-        Failure::Forbidden | Failure::Reauthenticate => "forbidden",
+        Failure::Forbidden | Failure::Reauthenticate(_) => "forbidden",
         Failure::NotFound => "not_found",
         Failure::Invalid(_) => "invalid_request",
         Failure::Conflict => "conflict",
@@ -2080,7 +2080,7 @@ async fn serve(
                         let _ = send(&mut socket, ServerEvent::Error { error: thiscord_shared::ApiError {
                             code: thiscord_shared::ErrorCode::ServiceUnavailable,
                             message: "Microphone privacy refresh timed out. Rejoin voice to retry.".into(),
-                            request_id: id, fields: vec![], reauthenticate: false,
+                            request_id: id, fields: vec![], reauthenticate: false, session: None,
                         }}).await;
                         break;
                     }
@@ -2241,6 +2241,7 @@ async fn restarting_close(socket: &mut logging::Socket, id: RequestId, notice: b
                 request_id: id,
                 fields: vec![],
                 reauthenticate: false,
+                session: None,
             },
         }
     };

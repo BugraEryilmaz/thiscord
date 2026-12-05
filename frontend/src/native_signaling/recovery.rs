@@ -752,6 +752,7 @@ mod tests {
                         request_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                         fields: vec![],
                         reauthenticate: false,
+ session: None,
                     },
                 },
             )

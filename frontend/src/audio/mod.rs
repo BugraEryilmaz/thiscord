@@ -249,10 +249,11 @@ pub enum Command {
         clip: clips::Clip,
         /// The player's local soundboard level, 0 < gain <= `clips::MAX_GAIN`.
         gain: f32,
-        /// Runs on the control worker once the clip is queued for the output
-        /// (not while deafened or when the queue is full), so rosters light up
-        /// only for sounds this device actually plays.
-        started: Option<Box<dyn FnOnce() + Send>>,
+        /// Runs on the control worker once the clip is accepted for the output
+        /// (not while deafened or when every mixing slot is busy), with the
+        /// slots the device callback publishes while it mixes the clip, so
+        /// rosters light up only while this device actually plays it.
+        started: Option<Box<dyn FnOnce(clips::Started) + Send>>,
     },
     DebugStart(std::path::PathBuf),
     DebugStop,
@@ -2060,9 +2061,12 @@ fn run(
                                 && let Ok(mut sender) = s.devices.control.clips.lock()
                                 && let Some(sender) = sender.as_mut()
                             {
-                                if sender.play(clip, gain) {
+                                if let Some(tag) = sender.play(clip, gain) {
                                     if let Some(started) = started {
-                                        started();
+                                        started(clips::Started {
+                                            tag,
+                                            playing: sender.playing(),
+                                        });
                                     }
                                 } else {
                                     diagnostics::event(

@@ -172,6 +172,7 @@ mod tests {
             request_id,
             fields: vec![],
             reauthenticate: false,
+            session: None,
         });
         let reply = format!("Command failed: {error}");
         assert!(reply.contains("Forbidden"));

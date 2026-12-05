@@ -87,6 +87,7 @@ impl Reason {
             request_id,
             fields: vec![],
             reauthenticate: false,
+            session: None,
         }
     }
 }

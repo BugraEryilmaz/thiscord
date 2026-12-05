@@ -52,6 +52,15 @@ fn database() -> Database {
     }
 }
 async fn call(app: &Router, command: Value, token: Option<&str>, expected: StatusCode) -> Value {
+    call_with(app, command, token, &[], expected).await
+}
+async fn call_with(
+    app: &Router,
+    command: Value,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    expected: StatusCode,
+) -> Value {
     static NEXT: AtomicU16 = AtomicU16::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut builder = Request::builder()
@@ -60,6 +69,9 @@ async fn call(app: &Router, command: Value, token: Option<&str>, expected: Statu
         .header("content-type", "application/json");
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
     }
     let mut request = builder.body(Body::from(command.to_string())).unwrap();
     request
@@ -927,6 +939,26 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     .await;
     assert_eq!(refused["code"], "forbidden");
     assert_eq!(refused["reauthenticate"], true);
+    // The refusal names its session. A retry naming it runs only on that
+    // session: another session (a cookie replaced by another tab) or a bad
+    // value is refused before anything runs; the same session goes ahead.
+    let refused_session = refused["session"].as_str().unwrap().to_owned();
+    let other = token(&call(&app, login("rename_me"), None, StatusCode::OK).await);
+    for (token, named, expected) in [
+        (&other, refused_session.as_str(), StatusCode::CONFLICT),
+        (&session, "not-a-session", StatusCode::CONFLICT),
+        (&session, refused_session.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let body = call_with(
+            &app,
+            rename("new_name"),
+            Some(token),
+            &[(RETRY_SESSION_HEADER, named)],
+            expected,
+        )
+        .await;
+        assert_eq!(body["code"] == "conflict", expected == StatusCode::CONFLICT);
+    }
     // A change that would fail anyway says why, without asking to confirm first.
     for refused in [
         call(
@@ -965,7 +997,15 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
         )
         .await;
     }
-    let renamed = call(&app, rename(" New_Name "), Some(&session), StatusCode::OK).await;
+    // After confirming, the bound retry completes.
+    let renamed = call_with(
+        &app,
+        rename(" New_Name "),
+        Some(&session),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(renamed["account"]["username"], "new_name");
     call(&app, login("rename_me"), None, StatusCode::UNAUTHORIZED).await;
     call(&app, login("new_name"), None, StatusCode::OK).await;

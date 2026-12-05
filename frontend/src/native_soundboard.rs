@@ -7,7 +7,11 @@ use std::{
 };
 use tauri::{Manager, State};
 use thiscord_frontend::{
-    audio::{AudioEngine, Command, clips::Clip, connection::Connection},
+    audio::{
+        AudioEngine, Command,
+        clips::{self, Clip},
+        connection::Connection,
+    },
     soundboard::Activity,
 };
 use thiscord_shared::{
@@ -42,6 +46,36 @@ pub struct SoundboardState {
     /// Who is playing a sound on this device, for rosters and the overlay.
     /// Shared with the audio worker, which records a play once it is queued.
     activity: Arc<Mutex<Activity>>,
+    mixing: Arc<Mutex<Mixing>>,
+}
+
+/// What the output's mixer is playing: the slots its device callback publishes
+/// and who started each recent clip (tags are unique per process).
+#[derive(Default)]
+struct Mixing {
+    slots: Option<clips::Playing>,
+    players: VecDeque<(u64, AccountId)>,
+}
+
+impl Mixing {
+    const PLAYERS: usize = 16;
+    fn playing(&self) -> Vec<AccountId> {
+        let Some(slots) = &self.slots else {
+            return Vec::new();
+        };
+        let mut playing: Vec<AccountId> = clips::tags(slots)
+            .into_iter()
+            .filter_map(|tag| {
+                self.players
+                    .iter()
+                    .find(|(t, _)| *t == tag)
+                    .map(|(_, a)| *a)
+            })
+            .collect();
+        playing.sort_unstable();
+        playing.dedup();
+        playing
+    }
 }
 
 /// Milliseconds on a process-wide monotonic clock, for `Activity`.
@@ -52,8 +86,8 @@ fn now() -> u64 {
 }
 
 impl SoundboardState {
-    /// Starts `clip` for `account` at this device's level. They light up for
-    /// its length once the audio worker has actually queued it.
+    /// Starts `clip` for `account` at this device's level. They light up while
+    /// the output's mixer plays it.
     fn start(
         &self,
         engine: &AudioEngine,
@@ -64,33 +98,45 @@ impl SoundboardState {
     ) {
         let duration = (clip.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
         let activity = self.activity.clone();
+        let mixing = self.mixing.clone();
         engine.notify(Command::Soundboard {
             connection: connection.clone(),
             clip,
             gain,
-            started: Some(Box::new(move || {
+            started: Some(Box::new(move |started: clips::Started| {
+                if let Ok(mut mixing) = mixing.lock() {
+                    mixing.slots = Some(started.playing);
+                    mixing.players.push_back((started.tag, account));
+                    while mixing.players.len() > Mixing::PLAYERS {
+                        mixing.players.pop_front();
+                    }
+                }
+                // Only for the voice list's minimum display time of short sounds.
                 if let Ok(mut activity) = activity.lock() {
                     activity.play(account, now(), duration);
                 }
             })),
         });
     }
-    /// People whose sound is playing right now, exactly (the 100 ms overlay).
+    /// Who this device's mixer is playing a sound for right now, read from the
+    /// slots its device callback publishes (the overlay, polled every 100 ms).
     pub fn playing(&self) -> Vec<AccountId> {
-        let now = now();
-        self.activity
+        self.mixing
             .lock()
-            .map(|activity| activity.active(now))
+            .map(|mixing| mixing.playing())
             .unwrap_or_default()
     }
-    /// The same with short sounds held for the main window's 500 ms refresh
-    /// (`AudioStatus::soundboard`).
+    /// [`Self::playing`], plus sounds shorter than the voice list's 500 ms
+    /// refresh, held until 500 ms after they started.
     pub fn shown(&self) -> Vec<AccountId> {
         let now = now();
-        self.activity
-            .lock()
-            .map(|activity| activity.shown(now))
-            .unwrap_or_default()
+        let mut shown = self.playing();
+        if let Ok(activity) = self.activity.lock() {
+            shown.extend(activity.held_short(now));
+        }
+        shown.sort_unstable();
+        shown.dedup();
+        shown
     }
     fn cached(&self, sound: SoundId) -> Option<Clip> {
         self.cache.lock().ok()?.0.get(&sound).cloned()
@@ -158,6 +204,9 @@ impl SoundboardState {
         }
         if let Ok(mut activity) = self.activity.lock() {
             activity.clear();
+        }
+        if let Ok(mut mixing) = self.mixing.lock() {
+            *mixing = Mixing::default();
         }
     }
 }

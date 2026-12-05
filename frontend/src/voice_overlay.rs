@@ -176,11 +176,26 @@ pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
             .map(|p| p.account_id)
             .collect();
         if huddle.is_none() {
-            space -= members.len() as f64 * (ROW + GAP) - GAP;
+            // Your group is always whole within the room cap. Past it (a layout
+            // that cannot happen today), your own row stays first, where hit
+            // testing expects it, and the rest are counted after the rows.
+            let rows = |count: usize| (count as f64 * (ROW + GAP) - GAP).max(0.0);
+            let more = |shown: usize| {
+                if shown < members.len() {
+                    GAP + MORE
+                } else {
+                    0.0
+                }
+            };
+            let mut shown = members.len();
+            while shown > 1 && rows(shown) + more(shown) > space {
+                shown -= 1;
+            }
+            space -= rows(shown) + more(shown);
             roster.groups.push(RosterGroup {
                 huddle,
-                shown: members,
-                hidden: 0,
+                hidden: members.len() - shown,
+                shown: members[..shown].to_vec(),
             });
             continue;
         }
@@ -440,6 +455,55 @@ mod tests {
                 drawn.groups.iter().all(|g| g.hidden == 0),
                 "{others:?}: {drawn:?}"
             );
+        }
+    }
+
+    /// Height of a drawn roster, mirroring style.css.
+    fn drawn_height(drawn: &Roster, button: bool) -> f64 {
+        let mut height = 2.0 * PAD + if button { BUTTON + GAP } else { 0.0 };
+        for (index, group) in drawn.groups.iter().enumerate() {
+            let partial = !group.shown.is_empty() && group.hidden > 0;
+            height += if index == 0 {
+                (group.shown.len() as f64 * (ROW + GAP) - GAP).max(0.0)
+                    + if partial { GAP + MORE } else { 0.0 }
+            } else {
+                GAP + GROUP_HEAD
+                    + group.shown.len() as f64 * (AWAY_GAP + AWAY_ROW)
+                    + if partial { AWAY_GAP + MORE } else { 0.0 }
+            };
+        }
+        height
+    }
+
+    #[test]
+    fn shapes_past_the_room_cap_still_fit_with_every_heading_and_your_row() {
+        let (_, audio) = fixture();
+        for own in 1..=12usize {
+            for huddles in 0..=4usize {
+                for size in 1..=4usize {
+                    for button in [false, true] {
+                        let mut others = vec![1u8; own - 1];
+                        for room in [2u8, 3, 4, 0].into_iter().take(huddles) {
+                            others.extend(std::iter::repeat_n(room, size));
+                        }
+                        let mut snapshot = snapshot(&split_room(1, &others, true), &audio);
+                        snapshot.layout.visibility_button = button;
+                        let drawn = roster(&snapshot);
+                        let shape = format!("{own} + {huddles}x{size}, button {button}");
+                        assert_eq!(drawn.groups.len(), 1 + huddles, "{shape}");
+                        assert_eq!(
+                            drawn.groups[0].shown.first(),
+                            Some(&snapshot.participants[0].account_id),
+                            "{shape}"
+                        );
+                        let total: usize =
+                            drawn.groups.iter().map(|g| g.shown.len() + g.hidden).sum();
+                        assert_eq!(total, snapshot.participants.len(), "{shape}");
+                        let height = drawn_height(&drawn, button);
+                        assert!(height <= HEIGHT, "{shape}: {height}");
+                    }
+                }
+            }
         }
     }
 

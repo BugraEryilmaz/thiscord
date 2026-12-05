@@ -141,7 +141,7 @@ pub fn VoiceOverlay() -> impl IntoView {
                             <div class="overlay-group-head" id=format!("overlay-huddle-{huddle}")><span class="huddle-dot" aria-hidden="true"></span>{move || huddle_name(huddle)}
                                 // Collapsed: nobody fits, so the heading carries the count.
                                 {move || group(Some(huddle)).filter(|g| g.shown.is_empty() && g.hidden > 0).map(|g| view! {
-                                    <span class="overlay-head-count">"· "{thiscord_frontend::localized_format!(crate::i18n::language(), "{} people", g.hidden)}</span>
+                                    <span class="overlay-head-count">"· "{if g.hidden == 1 { crate::i18n::t("1 person").to_owned() } else { thiscord_frontend::localized_format!(crate::i18n::language(), "{} people", g.hidden) }}</span>
                                 })}
                             </div>
                         })}
@@ -149,7 +149,7 @@ pub fn VoiceOverlay() -> impl IntoView {
                             <OverlayRow snapshot=snapshot id=id busy=busy toggle=Callback::new(toggle)/>
                         }/>
                         {move || group(huddle).filter(|g| g.hidden > 0 && !g.shown.is_empty()).map(|g| view! {
-                            <div class="overlay-more">{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} more", g.hidden)}</div>
+                            <div class="overlay-more" class:overlay-more-own=huddle.is_none()>{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} more", g.hidden)}</div>
                         })}
                     </div>
                 }/>

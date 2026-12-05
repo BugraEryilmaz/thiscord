@@ -126,9 +126,10 @@ pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
 }
 /// What a cancelled identity prompt reports instead of the server's refusal.
 pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed";
-/// What a retry reports when the browser's session now belongs to someone else.
-pub const ACCOUNT_CHANGED: &str =
-    "This browser is now signed in to a different account, so nothing was changed";
+/// What a retry reports when the server still asks for confirmation after the
+/// user confirmed (for example, it expired meanwhile). Nothing was changed.
+pub const CONFIRMATION_LAPSED: &str =
+    "Your confirmation didn’t reach this change, so nothing was changed. Try again.";
 /// A request the server (or the network) refused.
 pub struct Refusal {
     pub message: String,
@@ -136,6 +137,9 @@ pub struct Refusal {
     pub reauthenticate: bool,
     /// The server's error code; `None` when the request never got an answer.
     pub code: Option<ErrorCode>,
+    /// With `reauthenticate`: the session the server refused, which a web
+    /// client's retry names so the server runs it only on that session.
+    pub session: Option<thiscord_shared::SessionId>,
 }
 impl From<&str> for Refusal {
     fn from(message: &str) -> Self {
@@ -143,6 +147,7 @@ impl From<&str> for Refusal {
             message: message.into(),
             reauthenticate: false,
             code: None,
+            session: None,
         }
     }
 }
@@ -157,10 +162,27 @@ pub async fn send_once<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     command: &T,
     token: Option<&str>,
 ) -> Result<R, Refusal> {
+    send_bound(path, command, token, None).await
+}
+/// Sends once, as a retry after confirmation of the refused `session`. Only the
+/// web client's cookie can change between the refusal and the retry, so only
+/// it names the session (`RETRY_SESSION_HEADER`); the server then refuses the
+/// retry if it arrives on another one. Desktop and admin tokens are fixed.
+pub async fn send_bound<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    path: &str,
+    command: &T,
+    token: Option<&str>,
+    session: Option<thiscord_shared::SessionId>,
+) -> Result<R, Refusal> {
     let base = api_base();
     let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
     if let Some(token) = bearer(token) {
         request = request.header("Authorization", &format!("Bearer {token}"));
+    } else if let Some(session) = session.filter(|_| web_app()) {
+        request = request.header(
+            thiscord_shared::account::RETRY_SESSION_HEADER,
+            &session.to_string(),
+        );
     }
     if path == ACCOUNT_PATH && web_app() {
         // Sessions issued to this page become an HttpOnly cookie instead of a token.
@@ -181,6 +203,7 @@ pub async fn send_once<T: serde::Serialize, R: serde::de::DeserializeOwned>(
             message: crate::i18n::api_error(&error),
             reauthenticate: error.reauthenticate,
             code: Some(error.code),
+            session: error.session,
         });
     }
     response
@@ -193,36 +216,24 @@ pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     command: &T,
     token: Option<&str>,
 ) -> Result<R, String> {
-    let mut confirmed = false;
+    // `Some` once the user confirmed: the session the server refused.
+    let mut retry: Option<Option<thiscord_shared::SessionId>> = None;
     loop {
-        match send_once(path, command, token).await {
+        match send_bound(path, command, token, retry.flatten()).await {
             Ok(response) => return Ok(response),
             // The server refused before changing anything, so after the user
-            // confirms their identity the same request is sent once more.
-            Err(refusal) if refusal.reauthenticate && !confirmed => {
-                // A desktop or admin token pins the retry to its session. The web
-                // client's cookie can be replaced by another tab while the prompt
-                // is open, so the retry only goes ahead for the same account.
-                let cookie = bearer(token).is_none() && web_app();
-                let before = if cookie { cookie_account().await } else { None };
+            // confirms their identity the same request is sent once more, bound
+            // to the refused session (see `send_bound`).
+            Err(refusal) if refusal.reauthenticate && retry.is_none() => {
                 match confirm_identity().await {
-                    Some(true) => confirmed = true,
+                    Some(true) => retry = Some(refusal.session),
                     Some(false) => return Err(NOT_CONFIRMED.into()),
                     None => return Err(refusal.message),
                 }
-                if cookie && (before.is_none() || cookie_account().await != before) {
-                    return Err(ACCOUNT_CHANGED.into());
-                }
             }
+            Err(refusal) if refusal.reauthenticate => return Err(CONFIRMATION_LAPSED.into()),
             Err(refusal) => return Err(refusal.message),
         }
-    }
-}
-/// The account the browser's session cookie belongs to right now.
-async fn cookie_account() -> Option<thiscord_shared::AccountId> {
-    match send_once::<_, AccountResponse>(ACCOUNT_PATH, &AccountRequest::Current, None).await {
-        Ok(AccountResponse::Account { account }) => Some(account.id),
-        _ => None,
     }
 }
 /// Web client startup: the browser attaches the HttpOnly session cookie, if

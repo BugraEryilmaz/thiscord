@@ -40,7 +40,9 @@ server mute/deafen and speaking indicators work as usual.
   - Every split of a full room (eight people, up to five groups) fits, even with
     the visibility button. If a group ever would not, it shows as many people as fit
     and a "+N more" line after them; a group with no room left keeps its heading
-    with a count ("Huddle 3 · 4 people"), so every huddle stays visible.
+    with a count ("Huddle 3 · 4 people", or "1 person"), so every huddle stays
+    visible. Past the room cap (which cannot happen today), your own group would
+    trim too, after your own row, with its count farthest from the corner.
   - Screen readers hear each group by name and each person with every state that
     applies. Your own row stays nearest the anchored corner, so its mute/deafen
     buttons keep working.
