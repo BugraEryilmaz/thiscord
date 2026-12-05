@@ -442,7 +442,7 @@ pub(crate) fn recent(session: &Session) -> Result<(), Failure> {
     {
         Ok(())
     } else {
-        Err(Failure::Forbidden)
+        Err(Failure::Reauthenticate)
     }
 }
 pub(super) fn grant(

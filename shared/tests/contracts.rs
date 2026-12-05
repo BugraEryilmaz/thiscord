@@ -225,6 +225,7 @@ fn errors_are_stable_and_do_not_require_field_details() {
         message: "Database is not ready".into(),
         request_id: ID.parse().unwrap(),
         fields: vec![],
+        reauthenticate: false,
     };
     let wire =
         json!({"code":"service_unavailable","message":"Database is not ready","request_id":ID});

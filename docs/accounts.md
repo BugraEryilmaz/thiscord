@@ -47,7 +47,11 @@ in shared models, logs or checked-in configuration.
    The worker removes expired mail files and database codes. Production email
    already delivered to an inbox cannot be recalled.
 4. **Reauthenticate** before changing/adding a password, linking/unlinking Google,
-   or deleting your account. Confirmation lasts five minutes. Setting a password
+   or deleting your account. There is no separate step: when the server refuses an
+   action for lack of recent reauthentication, a **Confirm it’s you** dialog opens
+   in place (see [In-place confirmation](#in-place-confirmation)) and the action
+   finishes once you confirm. Confirmation lasts five minutes. Setting a password
+
    also requires a verified email, and so does linking Google. Changes/reset revoke
    every existing session; a reset also cancels a pending email change.
 5. **Devices & identities** lists active sessions and lets you revoke a device
@@ -403,7 +407,27 @@ address could attach their own Google login and keep it after that person
 recovers the account. Google login, account creation and reauthentication are
 unaffected.
 
+### In-place confirmation
+
+Every action that needs recent reauthentication (password and login-method changes,
+username/email changes, account deletion, guild ownership transfer and deletion,
+instance-role changes) is refused by `store::recent` with `Failure::Reauthenticate`:
+HTTP 403 `forbidden`, message "Confirm your identity to continue", and
+`ApiError.reauthenticate = true` (omitted from the wire when false, so older clients
+see an ordinary 403). The server refuses before changing anything.
+
+The UI never asks ahead of time. `account_client::api_request` recognizes the flag and
+awaits the prompt registered by `app/reauth.rs`: a stacked modal dialog that asks for
+the current password, or offers **Confirm with Google** for linked accounts. Requests
+that hit the flag while the dialog is open share its outcome. On success
+(`reauthenticate` or a completed Google confirmation) the original request is sent
+once more with the same body, so the action the person started just finishes; on
+cancel it fails with "Identity not confirmed, so nothing was changed". A request is
+retried at most once, and wrong passwords stay in the dialog with the error shown and
+the field refocused. Passwords are only held in the dialog's signal until it closes.
+
 ### Confirming identity with Google
+
 
 **Confirm with Google** (`google_start` with purpose `reauthenticate`) is how an
 account without a password proves it is still its owner before changing login

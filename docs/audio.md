@@ -227,7 +227,10 @@ voice and the main window is out of focus (including when minimized). Your entry
 is always the one closest to the anchored corner; hovering it reveals clickable
 Mute/Unmute and Deafen/Undeafen buttons. Other rows and empty space pass mouse
 input through to the game. Initials stand in for missing profile pictures. Green
-rings identify speakers; mute/deafen marks remain visible. Returning to Thiscord,
+rings identify speakers and cyan rings with a note mark someone whose soundboard
+sound is playing (docs/soundboard.md); mute/deafen marks remain visible. While a
+room is split into huddles, people you cannot hear are grouped by huddle below
+yours and never shown as speaking (docs/huddles.md). Returning to Thiscord,
 disconnecting or losing voice access hides the overlay.
 
 Settings → Shortcuts & overlay groups the overlay preferences, saved

@@ -202,6 +202,7 @@ mod tests {
                 message: "failure".into(),
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
+                reauthenticate: false,
             };
             assert_eq!(Failure::server(error).retryable, expected);
         }
@@ -316,6 +317,7 @@ mod tests {
             message: "Already connected to this voice channel".into(),
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
+            reauthenticate: false,
         };
         let duplicate = Failure::server(error.clone());
         assert!(!duplicate.retryable);
@@ -336,6 +338,7 @@ mod tests {
                 message: private.into(),
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
+                reauthenticate: false,
             }),
         ];
         for (error, expected) in errors.into_iter().zip([
@@ -388,6 +391,7 @@ mod tests {
             message: "Thiscord is restarting. Reconnecting shortly.".into(),
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
+            reauthenticate: false,
         });
         assert!(unavailable.retryable && unavailable.calm() && !unavailable.is_restart());
         let mut fresh = Backoff::default();

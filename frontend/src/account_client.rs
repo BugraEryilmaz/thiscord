@@ -113,37 +113,64 @@ pub async fn request(
 ) -> Result<AccountResponse, String> {
     api_request(ACCOUNT_PATH, command, token).await
 }
+/// Asks the user to confirm their identity; resolves `true` once they did.
+pub type Reauthenticator =
+    std::rc::Rc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>>;
+thread_local! {
+    static REAUTHENTICATOR: std::cell::RefCell<Option<Reauthenticator>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Installs (or removes) the in-place identity prompt used by [`api_request`].
+pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
+    REAUTHENTICATOR.with(|slot| *slot.borrow_mut() = prompt);
+}
 pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     path: &str,
     command: &T,
     token: Option<&str>,
 ) -> Result<R, String> {
     let base = api_base();
-    let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
-    if let Some(token) = bearer(token) {
-        request = request.header("Authorization", &format!("Bearer {token}"));
-    }
-    if path == ACCOUNT_PATH && web_app() {
-        // Sessions issued to this page become an HttpOnly cookie instead of a token.
-        request = request.header(SESSION_MODE_HEADER, SESSION_MODE_COOKIE);
-    }
-    let response = request
-        .json(command)
-        .map_err(|_| "Invalid request")?
-        .send()
-        .await
-        .map_err(|_| "Cannot reach Thiscord. Check your connection")?;
-    if !response.ok() {
-        let error = response
-            .json::<ApiError>()
+    let mut confirmed = false;
+    loop {
+        let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
+        if let Some(token) = bearer(token) {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        if path == ACCOUNT_PATH && web_app() {
+            // Sessions issued to this page become an HttpOnly cookie instead of a token.
+            request = request.header(SESSION_MODE_HEADER, SESSION_MODE_COOKIE);
+        }
+        let response = request
+            .json(command)
+            .map_err(|_| "Invalid request")?
+            .send()
             .await
-            .map_err(|_| "Server returned an invalid response")?;
-        return Err(crate::i18n::api_error(&error));
+            .map_err(|_| "Cannot reach Thiscord. Check your connection")?;
+        if !response.ok() {
+            let error = response
+                .json::<ApiError>()
+                .await
+                .map_err(|_| "Server returned an invalid response")?;
+            // The server refused before changing anything, so after the user
+            // confirms their identity the same request is sent once more.
+            let prompt = REAUTHENTICATOR.with(|slot| slot.borrow().clone());
+            if error.reauthenticate
+                && !confirmed
+                && let Some(prompt) = prompt
+            {
+                if prompt().await {
+                    confirmed = true;
+                    continue;
+                }
+                return Err("Identity not confirmed, so nothing was changed".into());
+            }
+            return Err(crate::i18n::api_error(&error));
+        }
+        return response
+            .json()
+            .await
+            .map_err(|_| "Server returned an invalid response".into());
     }
-    response
-        .json()
-        .await
-        .map_err(|_| "Server returned an invalid response".into())
 }
 /// Web client startup: the browser attaches the HttpOnly session cookie, if
 /// any. `Ok(None)` means signed out (401) and is not an error.

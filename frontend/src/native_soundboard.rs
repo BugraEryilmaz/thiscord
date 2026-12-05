@@ -6,10 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Manager, State};
-use thiscord_frontend::audio::{AudioEngine, Command, clips::Clip, connection::Connection};
+use thiscord_frontend::{
+    audio::{AudioEngine, Command, clips::Clip, connection::Connection},
+    soundboard::Activity,
+};
 use thiscord_shared::{
     AccountId, ChannelId, GuildId, SoundId,
-    soundboard::{MAX_PCM_BYTES, audio_path, decode_pcm},
+    soundboard::{MAX_PCM_BYTES, SAMPLE_RATE, audio_path, decode_pcm},
 };
 use tokio::sync::mpsc;
 
@@ -36,9 +39,45 @@ pub struct SoundboardState {
     volumes: Mutex<Option<BTreeMap<AccountId, u16>>>,
     /// Serializes read-modify-write updates of the volumes file.
     file: Mutex<()>,
+    /// Who is playing a sound on this device, for rosters and the overlay.
+    activity: Mutex<Activity>,
+    clock: std::sync::OnceLock<Instant>,
 }
 
 impl SoundboardState {
+    fn now(&self) -> u64 {
+        let origin = self.clock.get_or_init(Instant::now);
+        u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+    /// Starts `clip` for `account` at this device's level and lights them up
+    /// for its length.
+    fn start(
+        &self,
+        engine: &AudioEngine,
+        connection: &Connection,
+        account: AccountId,
+        clip: Clip,
+        gain: f32,
+    ) {
+        let duration = (clip.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+        engine.notify(Command::Soundboard {
+            connection: connection.clone(),
+            clip,
+            gain,
+        });
+        let now = self.now();
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.play(account, now, duration);
+        }
+    }
+    /// People whose sound is playing right now (`AudioStatus::soundboard`).
+    pub fn playing(&self) -> Vec<AccountId> {
+        let now = self.now();
+        self.activity
+            .lock()
+            .map(|activity| activity.active(now))
+            .unwrap_or_default()
+    }
     fn cached(&self, sound: SoundId) -> Option<Clip> {
         self.cache.lock().ok()?.0.get(&sound).cloned()
     }
@@ -96,6 +135,9 @@ impl SoundboardState {
         }
         if let Ok(mut cache) = self.cache.lock() {
             *cache = Default::default();
+        }
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.clear();
         }
     }
 }
@@ -262,11 +304,7 @@ impl Player {
             return;
         }
         if let Some(clip) = state.cached(sound) {
-            engine.notify(Command::Soundboard {
-                connection: connection.clone(),
-                clip,
-                gain,
-            });
+            state.start(engine, connection, account, clip, gain);
             return;
         }
         if let Some(waiting) = self.pending.get_mut(&sound) {
@@ -313,11 +351,7 @@ impl Player {
                 for (at, account) in waiting {
                     let gain = state.gain(account);
                     if listening && at.elapsed() < LATE && gain > 0.0 {
-                        engine.notify(Command::Soundboard {
-                            connection: connection.clone(),
-                            clip: clip.clone(),
-                            gain,
-                        });
+                        state.start(engine, connection, account, clip.clone(), gain);
                     }
                 }
             }

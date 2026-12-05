@@ -2,8 +2,8 @@ use thiscord_shared::{
     AccountId, ChannelId,
     audio::AudioStatus,
     overlay::{
-        MAX_OFFSET, OverlayCorner, OverlayLayout, OverlayParticipant, OverlaySettings,
-        OverlaySnapshot,
+        MAX_OFFSET, OverlayCorner, OverlayHuddles, OverlayLayout, OverlayParticipant,
+        OverlaySettings, OverlaySnapshot,
     },
     voice::VoiceStatus,
 };
@@ -15,6 +15,24 @@ pub fn speaking_in_channel(
     audio: Option<&AudioStatus>,
     channel: ChannelId,
 ) -> std::collections::BTreeSet<AccountId> {
+    in_channel(voice, audio, channel, |p| p.speaking)
+}
+
+/// People in `channel` whose soundboard sound is playing on this device.
+pub fn soundboard_in_channel(
+    voice: &VoiceStatus,
+    audio: Option<&AudioStatus>,
+    channel: ChannelId,
+) -> std::collections::BTreeSet<AccountId> {
+    in_channel(voice, audio, channel, |p| p.soundboard)
+}
+
+fn in_channel(
+    voice: &VoiceStatus,
+    audio: Option<&AudioStatus>,
+    channel: ChannelId,
+    active: impl Fn(&OverlayParticipant) -> bool,
+) -> std::collections::BTreeSet<AccountId> {
     if voice.channel_id != Some(channel) {
         return Default::default();
     }
@@ -23,23 +41,31 @@ pub fn speaking_in_channel(
             snapshot(voice, audio)
                 .participants
                 .into_iter()
-                .filter(|p| p.speaking)
+                .filter(|p| active(p))
                 .map(|p| p.account_id)
                 .collect()
         })
         .unwrap_or_default()
 }
 
+/// Roster for the overlay. While the room is split into huddles, the viewer
+/// comes first, then the people they hear, then each other huddle (main room
+/// last), so the overlay can group them.
 pub fn snapshot(voice: &VoiceStatus, audio: &AudioStatus) -> OverlaySnapshot {
     if !voice.connected || voice.channel_id.is_none() {
         return OverlaySnapshot::default();
     }
+    let own = voice
+        .participants
+        .iter()
+        .find(|p| voice.own_slot == Some(p.slot));
     let mut snapshot = OverlaySnapshot {
         participants: voice
             .participants
             .iter()
             .map(|p| {
-                let activity = if voice.own_slot == Some(p.slot) {
+                let is_self = voice.own_slot == Some(p.slot);
+                let activity = if is_self {
                     audio.transmitting
                 } else {
                     audio.streams.iter().any(|s| {
@@ -48,25 +74,61 @@ pub fn snapshot(voice: &VoiceStatus, audio: &AudioStatus) -> OverlaySnapshot {
                                 .is_some_and(|t| t.account_id == p.account_id && !t.shared_audio)
                     })
                 };
+                let audible = is_self || own.is_none_or(|own| own.hears(p));
                 OverlayParticipant {
-                    is_self: voice.own_slot == Some(p.slot),
+                    is_self,
                     account_id: p.account_id,
                     name: p.display_name().to_owned(),
                     avatar_id: p.avatar_id,
                     speaking: audio.running
+                        && audible
                         && activity
                         && p.can_speak
                         && !p.is_muted()
                         && !p.is_deafened(),
                     muted: p.is_muted() || !p.can_speak,
                     deafened: p.is_deafened(),
+                    huddle: p.huddle,
+                    audible,
+                    soundboard: audio.soundboard.contains(&p.account_id),
                 }
             })
             .collect(),
         layout: OverlayLayout::default(),
+        huddles: own
+            .filter(|own| own.split)
+            .map(|own| OverlayHuddles { own: own.huddle }),
     };
-    snapshot.participants.sort_by_key(|p| !p.is_self);
+    let split = snapshot.huddles.is_some();
+    snapshot.participants.sort_by_key(|p| {
+        let group = if !split || p.audible {
+            0
+        } else if p.huddle == 0 {
+            u8::MAX
+        } else {
+            p.huddle
+        };
+        (!p.is_self, group)
+    });
     snapshot
+}
+
+/// Overlay group of a participant: `None` for you and the people you hear,
+/// otherwise the huddle they are in while the room is split.
+pub fn group(snapshot: &OverlaySnapshot, person: &OverlayParticipant) -> Option<u8> {
+    (snapshot.huddles.is_some() && !person.audible).then_some(person.huddle)
+}
+
+/// Groups in roster order: yours first, then each other huddle.
+pub fn groups(snapshot: &OverlaySnapshot) -> Vec<Option<u8>> {
+    let mut groups = vec![];
+    for person in &snapshot.participants {
+        let group = group(snapshot, person);
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 /// Logical overlay window size and the fixed geometry mirrored in style.css.
@@ -197,6 +259,88 @@ mod tests {
         }))
         .unwrap();
         (voice, audio)
+    }
+
+    /// Self (slot 0) in huddle `own`, then one person per entry of `others`.
+    fn split_room(own: u8, others: &[u8], split: bool) -> VoiceStatus {
+        let mut people = vec![json!({"account_id": "00000000-0000-0000-0000-000000000010",
+            "username": "self", "slot": 0, "muted": false, "deafened": false, "can_speak": true,
+            "huddle": own, "split": split})];
+        for (index, huddle) in others.iter().enumerate() {
+            people.push(json!({"account_id": format!("00000000-0000-0000-0000-0000000000{:02}", index + 11),
+                "username": format!("p{index}"), "slot": index + 1, "muted": false, "deafened": false,
+                "can_speak": true, "huddle": huddle, "split": split}));
+        }
+        serde_json::from_value(json!({"connected": true,
+            "channel_id": "00000000-0000-0000-0000-000000000001", "own_slot": 0,
+            "message": "Connected", "participants": people}))
+        .unwrap()
+    }
+
+    #[test]
+    fn split_rooms_group_by_huddle_with_yours_first_and_main_room_last() {
+        let (_, audio) = fixture();
+        // Order in the roster: main room, huddle 2, huddle 1 (yours), huddle 2.
+        let voice = split_room(1, &[0, 2, 1, 2], true);
+        let snapshot = snapshot(&voice, &audio);
+        assert_eq!(snapshot.huddles, Some(OverlayHuddles { own: 1 }));
+        let names: Vec<_> = snapshot
+            .participants
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["self", "p2", "p1", "p3", "p0"]);
+        let audible: Vec<_> = snapshot.participants.iter().map(|p| p.audible).collect();
+        assert_eq!(audible, [true, true, false, false, false]);
+        assert_eq!(groups(&snapshot), [None, Some(2), Some(0)]);
+        // Your row stays first, where native hit testing expects it.
+        assert!(snapshot.participants[0].is_self);
+    }
+
+    #[test]
+    fn people_you_cannot_hear_never_show_as_speaking() {
+        let (_, mut audio) = fixture();
+        let voice = split_room(1, &[2], true);
+        let other = voice.participants[1].account_id;
+        audio.streams[0].target.as_mut().unwrap().account_id = other;
+        let snapshot = snapshot(&voice, &audio);
+        assert!(!snapshot.participants[1].audible);
+        assert!(!snapshot.participants[1].speaking);
+    }
+
+    #[test]
+    fn a_planned_but_unsplit_room_is_one_group() {
+        let (_, audio) = fixture();
+        let snapshot = snapshot(&split_room(1, &[2, 0], false), &audio);
+        assert_eq!(snapshot.huddles, None);
+        assert!(snapshot.participants.iter().all(|p| p.audible));
+        assert_eq!(groups(&snapshot), [None]);
+        assert_eq!(
+            groups(&OverlaySnapshot::default()),
+            Vec::<Option<u8>>::new()
+        );
+    }
+
+    #[test]
+    fn soundboard_plays_light_up_their_player_in_this_call_only() {
+        let (voice, mut audio) = fixture();
+        let channel = voice.channel_id.unwrap();
+        let other = voice.participants[1].account_id;
+        assert!(soundboard_in_channel(&voice, Some(&audio), channel).is_empty());
+        audio.soundboard = vec![other];
+        assert_eq!(
+            soundboard_in_channel(&voice, Some(&audio), channel),
+            [other].into()
+        );
+        let elsewhere = "00000000-0000-0000-0000-000000000099".parse().unwrap();
+        assert!(soundboard_in_channel(&voice, Some(&audio), elsewhere).is_empty());
+        let row = snapshot(&voice, &audio);
+        assert!(
+            row.participants
+                .iter()
+                .any(|p| p.account_id == other && p.soundboard)
+        );
+        assert!(!row.participants.iter().any(|p| p.is_self && p.soundboard));
     }
 
     #[test]

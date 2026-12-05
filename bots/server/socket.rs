@@ -82,6 +82,7 @@ async fn invalid(socket: &mut WebSocket, id: RequestId, code: ErrorCode, message
                 message: message.into(),
                 request_id: id,
                 fields: vec![],
+                reauthenticate: false,
             },
         },
     )

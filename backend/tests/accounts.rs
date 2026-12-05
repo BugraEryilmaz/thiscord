@@ -916,14 +916,17 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     .await;
     let rename = |username: &str| json!({"action":"change_username","username":username});
     let change = |email: &str| json!({"action":"change_email","email":email});
-    // Both identifiers need recent reauthentication.
-    call(
+    // Both identifiers need recent reauthentication. The refusal says so, so
+    // clients can ask for the password in place and retry.
+    let refused = call(
         &app,
         rename("new_name"),
         Some(&session),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(refused["code"], "forbidden");
+    assert_eq!(refused["reauthenticate"], true);
     call(
         &app,
         change("new@example.com"),

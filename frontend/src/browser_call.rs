@@ -783,6 +783,7 @@ mod tests {
                 message: "failure".into(),
                 request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
                 fields: vec![],
+                reauthenticate: false,
             };
             assert_eq!(Failure::server(&error).retryable, retryable);
             assert!(!Failure::server(&error).resumable(true, false));
@@ -831,6 +832,7 @@ mod tests {
             message: "Thiscord is restarting. Reconnecting shortly.".into(),
             request_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             fields: vec![],
+            reauthenticate: false,
         });
         assert!(unavailable.calm());
         assert_eq!(

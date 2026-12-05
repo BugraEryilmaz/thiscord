@@ -298,6 +298,10 @@ pub struct AudioStatus {
     pub dropped_samples: u64,
     /// Legacy name: per-stream playback starvation samples, never device xruns.
     pub underrun_samples: u64,
+    /// People whose soundboard sound is playing on this device right now, so
+    /// rosters can show who pressed it. Absent from older desktops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soundboard: Vec<crate::AccountId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

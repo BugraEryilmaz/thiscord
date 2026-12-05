@@ -462,7 +462,7 @@ fn parse(message: Message) -> Option<ClientEvent> {
 async fn fail(socket: &mut logging::Socket, id: RequestId, failure: Failure) {
     let reason = match &failure {
         Failure::Unauthorized => "unauthorized",
-        Failure::Forbidden => "forbidden",
+        Failure::Forbidden | Failure::Reauthenticate => "forbidden",
         Failure::NotFound => "not_found",
         Failure::Invalid(_) => "invalid_request",
         Failure::Conflict => "conflict",
@@ -1851,258 +1851,259 @@ async fn serve(
         let mut ice_offered = None::<Instant>;
         loop {
             tokio::select! {biased;
-                _ = async { let _ = replaced.wait_for(|value| *value).await; } => break,
-                // Planned restart: the tail sends the notice and closes with 1012.
-                _ = shutdown.drained() => { restarting = true; break; },
-                Some(mut resume) = resumes.recv() => {
-                    if socket.recovery_expired() {
-                        let _ = send(&mut resume.socket, ServerEvent::ResumeUnavailable {}).await;
-                        break;
-                    }
-                    if !resumption::current(&room, slot, source_id, resume.sequence).await { continue; }
-                    if let Err(error) = access.refresh(&room, slot, &mut changed).await {
-                        let request_id = resume.socket.id;
-                        access.failed(&mut resume.socket, request_id, error).await;
-                        break;
-                    }
-                    authorized_at = Instant::now();
-                    if socket.recovery_expired() {
-                        let _ = send(&mut resume.socket, ServerEvent::ResumeUnavailable {}).await;
-                        break;
-                    }
-                    let challenge = {
-                        let mut members = room.members.write().await;
-                        members.get_mut(&slot)
-                            .filter(|member| member.source_id == source_id && member.active.load(Ordering::Acquire))
-                            .and_then(|member| member.red.resume(socket.detached_at(), Instant::now()))
-                    };
-                    socket.end("signaling_reattached");
-                    tracing::info!(request_id = %resume.socket.id, media_request_id = %id, sequence = resume.sequence, "voice signaling reattached");
-                    // The same media connection continues: keep its main slot.
-                    resume.socket.permit = socket.permit.take();
-                    socket = resume.socket;
-                    socket.stage = "active";
-                    socket.recoverable = true;
-                    budget = 0;
-                    audio_reply_budget = 0;
-                    if let Some(call) = audio_call.take() { call.reject(Failure::Unavailable); }
-                    if send(&mut socket, ServerEvent::Resumed {}).await.is_err() { break; }
-                    if let Some(challenge) = challenge
-                        && send(&mut socket, ServerEvent::MicrophoneRefreshRequired { challenge }).await.is_err() { break; }
-                },
-                hint = profiles.recv() => {
-                    use tokio::sync::broadcast::error::RecvError;
-                    // Missed hints are covered by rechecking now as well.
-                    if matches!(hint, Ok(account) if account == profile_account) || matches!(hint, Err(RecvError::Lagged(_))) {
-                        match access.refresh(&room,slot,&mut changed).await {
-                            Ok(_) => authorized_at = Instant::now(),
-                            Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {}
-                            Err(error) => { access.failed(&mut socket,id,error).await; break; }
-                        }
-                    }
-                },
-                result=changed.changed()=>{
-                    if result.is_err(){socket.end("access_watcher_closed");break;}
-                    match access.refresh(&room,slot,&mut changed).await {
-                        Ok(_) => { authorized_at = Instant::now(); trouble.clear(); recheck_after = None; }
-                        // Media for the old epoch is already refused; the tick retries
-                        // after the backoff.
-                        Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {
-                            recheck_after = trouble.failed().map(|delay| Instant::now() + delay);
-                        }
-                        Err(error) => { access.failed(&mut socket,id,error).await; break; }
-                    }
-                },
-                Some((kind, epoch, layer))=keyframe_rx.recv()=>{
-                    // Revalidate the publisher and generation after queued feedback.
-                    let allowed = connection_access.packet(access.generation.load(Ordering::Acquire), access.generation.load(Ordering::Acquire)).is_some()
-                        && room.members.read().await.get(&slot).is_some_and(|m| m.source_id == source_id && m.feedback_enabled && m.active.load(Ordering::Acquire) && m.info.video_active(kind) && m.info.video_epoch(kind) == epoch);
-                    if allowed && browser_publisher.enabled() {
-                        // Browsers answer RTCP PLI on their media SSRC with an IDR.
-                        match &peer {
-                            MediaPeer::WebRtc(_) => { browser_publisher.keyframe(kind, slot).await; }
-                            MediaPeer::Shard(peer) => peer.keyframe(kind),
-                        }
-                    } else if allowed && send(&mut socket, ServerEvent::ScreenKeyframe { kind, epoch, layer }).await.is_err() { break; }
-                },
-                Some(call)=audio_requests.recv()=>{
-                    if socket.detached() { call.reject(Failure::Unavailable); continue; }
-                    if audio_call.as_ref().is_some_and(|c| !c.expired()) { call.reject(Failure::Limited); continue; }
-                    if call.expired() { continue; }
-                    let Some(_admin_delivery) = call.authorized.clone().deliver() else { call.reject(Failure::Forbidden); continue; };
-                    let epoch = access.generation.load(Ordering::Acquire);
-                    let Some(_target_delivery) = connection_access.packet(epoch, epoch) else { call.reject(Failure::Forbidden); continue; };
-                    if !active.load(Ordering::Acquire) { call.reject(Failure::Conflict); continue; }
-                    if send(&mut socket, ServerEvent::AudioCommand { request_id: call.id, command: call.command.clone() }).await.is_err() { break; }
-                    tracing::info!(request_id = %call.id, connection_id = %id, "admin audio command dispatched");
-                    audio_call = Some(call);
-                },
-                message=socket.recv()=>{
-                    let Some(Ok(message))=message else{break;};
-                    let event = parse(message);
-                    if let Some(ClientEvent::AudioReply { request_id, chunk, done }) = event {
-                        audio_reply_budget += 1;
-                        if audio_reply_budget > 20 { socket.end("audio_reply_rate_limit"); break; }
-                        if let Some(mut call) = audio_call.take() {
-                            if call.id != request_id { audio_call = Some(call); continue; }
-                            if call.expired() { continue; }
-                            if let Err(error) = call.chunk(&chunk) { call.reject(error); }
-                            else if done { call.finish(); }
-                            else { audio_call = Some(call); }
-                        }
-                        continue;
-                    }
-                    budget += 1;
-                    // 14 video subscriptions can each request recovery twice/second,
-                    // alongside state, subscription, keepalive and publication changes.
-                    if budget > 64 { socket.end("signaling_rate_limit"); break; }
-                    if let Some(ClientEvent::Soundboard { sound_id }) = event {
-                        if !soundboard { socket.end("soundboard_not_negotiated"); break; }
-                        if last_sound.is_some_and(|at| at.elapsed() < SOUNDBOARD_INTERVAL) { continue; }
-                        last_sound = Some(Instant::now());
-                        let epoch = access.generation.load(Ordering::Acquire);
-                        let (account_id, huddle) = match room.members.read().await.get(&slot) {
-                            Some(m) if m.source_id == source_id && m.active.load(Ordering::Acquire)
-                                && m.info.can_speak && !m.info.server_muted && !m.info.is_deafened() => (m.info.account_id, m.info.split.then_some(m.info.huddle)),
-                            _ => continue,
-                        };
-                        let (pool, token) = (access.pool.clone(), access.token.clone());
-                        let authorized = crate::performance::blocking(move || {
-                            crate::soundboard::authorize_play(&pool, &token, guild_id, channel_id, sound_id)
-                        }).await.unwrap_or(Err(Failure::Unavailable));
-                        // Revocation during the check closes this epoch; the access
-                        // watcher then ends the connection on its own schedule.
-                        // Hold the access permit through the broadcast so a revocation
-                        // cannot commit between this check and delivery to the room.
-                        if authorized.is_ok() && active.load(Ordering::Acquire)
-                            && let Some(_permit) = connection_access.packet(epoch, access.generation.load(Ordering::Acquire)) {
-                            tracing::info!(request_id = %id, "soundboard sound played");
-                            let _ = room.soundboard.send(SoundPlay { sound_id, account_id, huddle });
-                        }
-                        continue;
-                    }
-                    if let Some(ClientEvent::IceRestart {}) = event {
-                        if !ice_restart { socket.end("ice_restart_not_negotiated"); break; }
-                        // One restart at a time; bursts of requests coalesce.
-                        if ice_pending.is_some() || ice_offered.is_some_and(|at| at.elapsed() < ICE_RESTART_INTERVAL) { continue; }
-                        // Fresh relay credentials: a restart also refreshes them.
-                        let Ok(ice_servers) = ice::servers(profile_account) else { socket.end("ice_configuration_failed"); break; };
-                        let Ok(sdp) = peer.restart_offer(&gathered).await.and_then(|local| serde_json::to_string(&local).map_err(|_| ())) else {
-                            socket.end("ice_restart_failed"); break;
-                        };
-                        ice_offered = Some(Instant::now());
-                        ice_pending = ice_offered;
-                        tracing::info!(request_id = %id, "voice ICE restart offered");
-                        if send(&mut socket, ServerEvent::IceRestart { sdp, ice_servers }).await.is_err() { break; }
-                        continue;
-                    }
-                    if let Some(ClientEvent::IceRestartAnswer { sdp }) = event {
-                        if ice_pending.take().is_none() { socket.end("unexpected_ice_restart_answer"); break; }
-                        let answer = serde_json::from_str::<RTCSessionDescription>(&sdp).ok().filter(|answer| answer.sdp_type == RTCSdpType::Answer);
-                        let Some(answer) = answer else { socket.end("invalid_ice_restart_answer"); break; };
-                        if peer.restart_answer(answer, browser_session).await.is_err() { socket.end("ice_restart_failed"); break; }
-                        tracing::info!(request_id = %id, elapsed_ms = ice_offered.map_or(0, |at| at.elapsed().as_millis()), "voice ICE restart answered");
-                        // Log the new route once it is selected.
-                        route_logged = false;
-                        continue;
-                    }
-                    if let Err(reason)=handle_signal(&mut socket, &room, slot, event, &active).await { socket.end(reason); break; }
-                },
-                play = sound_plays.recv(), if soundboard => {
-                    let SoundPlay { sound_id, account_id, huddle } = match play {
-                        Ok(play) => play,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => { socket.end("soundboard_closed"); break; }
-                    };
-                    if socket.detached() { continue; }
-                    let epoch = access.generation.load(Ordering::Acquire);
-                    let Some(_delivery) = connection_access.packet(epoch, epoch) else { continue; };
-                    let listening = room.members.read().await.get(&slot).is_some_and(|m| m.source_id == source_id
-                        && m.active.load(Ordering::Acquire) && !m.info.is_deafened()
-                        && m.info.hears_from(huddle));
-                    if listening && send(&mut socket, ServerEvent::Soundboard { sound_id, account_id }).await.is_err() { break; }
-                },
-                _=tick.tick()=>{
-                    if audio_call.as_ref().is_some_and(|c| c.expired()) { audio_call = None; }
-                    diagnostic_tick += 1;
-                    viewing::prune_routes(&room, slot).await;
-                    if screen_feedback && diagnostic_tick % 5 == 0 {
-                        let counters = ["sfu_video_ingress_packets", "sfu_video_ingress_dropped", "sfu_video_egress_dropped", "sfu_video_sent_packets", "sfu_video_send_timeouts"].into_iter().enumerate().map(|(i,n)| (n.to_owned(), metrics[i].load(Ordering::Relaxed))).collect();
-                        if send(&mut socket, ServerEvent::MediaDiagnostics { counters }).await.is_err() { break; }
-                    }
-                    budget=0;
-                    audio_reply_budget=0;
-                    if socket.recovery_expired(){socket.end("signaling_recovery_expired");break;}
-                    // An unanswered restart leaves the session without a usable
-                    // path; end it so the client reconnects in full.
-                    if ice_pending.is_some_and(|at| at.elapsed() > ICE_RESTART_ANSWER) { socket.end("ice_restart_timeout"); break; }
-                    if socket.silent_for()>Duration::from_secs(20){socket.detach();}
-                    if !active.load(Ordering::Acquire){socket.end("media_inactive");break;}
-                    // Reuse the current epoch's database result between rechecks.
-                    // Database trouble backs rechecks off; an epoch closed meanwhile
-                    // keeps media paused until a recheck succeeds.
-                    let backing_off = recheck_after.is_some_and(|at| Instant::now() < at);
-                    let reused = if authorized_at.elapsed() < VOICE_AUTHORIZATION_RECHECK || backing_off { access.current_roster(&room).await } else { None };
-                    let members=match reused {
-                        Some(members)=>members,
-                        None if backing_off => continue,
-                        None=>match access.refresh(&room,slot,&mut changed).await {
-                            Ok(members)=>{authorized_at = Instant::now(); trouble.clear(); recheck_after = None; members},
-                            Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {
-                                recheck_after = trouble.failed().map(|delay| Instant::now() + delay);
-                                // Keep the fenced roster while the database recovers.
-                                match access.current_roster(&room).await { Some(members) => members, None => continue }
-                            }
-                            Err(error)=>{access.failed(&mut socket,id,error).await;break;}
-                        }
-                    };
-                    for kind in [MediaKind::ScreenVideo, MediaKind::Camera] {
-                        if let Some((epoch, bitrate)) = viewing::target(&room, slot, kind).await
-                            && send(&mut socket, ServerEvent::ScreenTarget { kind, epoch, bitrate, layers: viewing::layer_target(&room, slot, kind).await, profile: viewing::profile_target(&room, slot, kind).await }).await.is_err() { active.store(false, Ordering::Release); break; }
-                    }
-                    if !route_logged { route_logged=peer.log_selected_route(id).await; }
-                if send(&mut socket,ServerEvent::Participants{members}).await.is_err(){break;}
-                },
-                _=challenge_tick.tick()=>{
-                    // Detached sends are intentionally discarded. Do not spend
-                    // proof attempts or expire Ready while no signaling exists.
-                    if socket.detached() { continue; }
-                    let (expired, challenge) = {
-                        let mut members = room.members.write().await;
-                        if let Some(member) = members.get_mut(&slot).filter(|member| member.source_id == source_id && member.active.load(Ordering::Acquire)) {
-                            let now = Instant::now();
-                            let expired = red::expire(&room, member, now);
-                            (expired, if expired { None } else { red::request(member, now) })
-                        } else { (false, None) }
-                    };
-                    if expired {
-                        socket.end("microphone_refresh_timeout");
-                        let _ = send(&mut socket, ServerEvent::Error { error: thiscord_shared::ApiError {
-                            code: thiscord_shared::ErrorCode::ServiceUnavailable,
-                            message: "Microphone privacy refresh timed out. Rejoin voice to retry.".into(),
-                            request_id: id, fields: vec![],
-                        }}).await;
-                        break;
-                    }
-                    if let Some(challenge) = challenge
-                        && send(&mut socket, ServerEvent::MicrophoneRefreshRequired { challenge }).await.is_err() { break; }
-                },
-                result=room_changed.changed()=>{
-                    if result.is_err(){socket.end("room_watcher_closed");break;}
-                    // Roster/privacy changes do not alter authorization. Reuse only
-                    // the current access epoch; mutations close it before DB commit.
-                    // The independent watcher and periodic DB check remain authoritative.
-                    let members = match access.current_roster(&room).await {
-                        Some(members) => members,
-                        None => match access.refresh(&room,slot,&mut changed).await {
-                            Ok(members)=>{authorized_at = Instant::now(); members},
-                            Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => continue,
-                            Err(error)=>{access.failed(&mut socket,id,error).await;break;}
-                        }
-                    };
-                    if send(&mut socket,ServerEvent::Participants{members}).await.is_err(){break;}
-                }
-            }
+                           _ = async { let _ = replaced.wait_for(|value| *value).await; } => break,
+                           // Planned restart: the tail sends the notice and closes with 1012.
+                           _ = shutdown.drained() => { restarting = true; break; },
+                           Some(mut resume) = resumes.recv() => {
+                               if socket.recovery_expired() {
+                                   let _ = send(&mut resume.socket, ServerEvent::ResumeUnavailable {}).await;
+                                   break;
+                               }
+                               if !resumption::current(&room, slot, source_id, resume.sequence).await { continue; }
+                               if let Err(error) = access.refresh(&room, slot, &mut changed).await {
+                                   let request_id = resume.socket.id;
+                                   access.failed(&mut resume.socket, request_id, error).await;
+                                   break;
+                               }
+                               authorized_at = Instant::now();
+                               if socket.recovery_expired() {
+                                   let _ = send(&mut resume.socket, ServerEvent::ResumeUnavailable {}).await;
+                                   break;
+                               }
+                               let challenge = {
+                                   let mut members = room.members.write().await;
+                                   members.get_mut(&slot)
+                                       .filter(|member| member.source_id == source_id && member.active.load(Ordering::Acquire))
+                                       .and_then(|member| member.red.resume(socket.detached_at(), Instant::now()))
+                               };
+                               socket.end("signaling_reattached");
+                               tracing::info!(request_id = %resume.socket.id, media_request_id = %id, sequence = resume.sequence, "voice signaling reattached");
+                               // The same media connection continues: keep its main slot.
+                               resume.socket.permit = socket.permit.take();
+                               socket = resume.socket;
+                               socket.stage = "active";
+                               socket.recoverable = true;
+                               budget = 0;
+                               audio_reply_budget = 0;
+                               if let Some(call) = audio_call.take() { call.reject(Failure::Unavailable); }
+                               if send(&mut socket, ServerEvent::Resumed {}).await.is_err() { break; }
+                               if let Some(challenge) = challenge
+                                   && send(&mut socket, ServerEvent::MicrophoneRefreshRequired { challenge }).await.is_err() { break; }
+                           },
+                           hint = profiles.recv() => {
+                               use tokio::sync::broadcast::error::RecvError;
+                               // Missed hints are covered by rechecking now as well.
+                               if matches!(hint, Ok(account) if account == profile_account) || matches!(hint, Err(RecvError::Lagged(_))) {
+                                   match access.refresh(&room,slot,&mut changed).await {
+                                       Ok(_) => authorized_at = Instant::now(),
+                                       Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {}
+                                       Err(error) => { access.failed(&mut socket,id,error).await; break; }
+                                   }
+                               }
+                           },
+                           result=changed.changed()=>{
+                               if result.is_err(){socket.end("access_watcher_closed");break;}
+                               match access.refresh(&room,slot,&mut changed).await {
+                                   Ok(_) => { authorized_at = Instant::now(); trouble.clear(); recheck_after = None; }
+                                   // Media for the old epoch is already refused; the tick retries
+                                   // after the backoff.
+                                   Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {
+                                       recheck_after = trouble.failed().map(|delay| Instant::now() + delay);
+                                   }
+                                   Err(error) => { access.failed(&mut socket,id,error).await; break; }
+                               }
+                           },
+                           Some((kind, epoch, layer))=keyframe_rx.recv()=>{
+                               // Revalidate the publisher and generation after queued feedback.
+                               let allowed = connection_access.packet(access.generation.load(Ordering::Acquire), access.generation.load(Ordering::Acquire)).is_some()
+                                   && room.members.read().await.get(&slot).is_some_and(|m| m.source_id == source_id && m.feedback_enabled && m.active.load(Ordering::Acquire) && m.info.video_active(kind) && m.info.video_epoch(kind) == epoch);
+                               if allowed && browser_publisher.enabled() {
+                                   // Browsers answer RTCP PLI on their media SSRC with an IDR.
+                                   match &peer {
+                                       MediaPeer::WebRtc(_) => { browser_publisher.keyframe(kind, slot).await; }
+                                       MediaPeer::Shard(peer) => peer.keyframe(kind),
+                                   }
+                               } else if allowed && send(&mut socket, ServerEvent::ScreenKeyframe { kind, epoch, layer }).await.is_err() { break; }
+                           },
+                           Some(call)=audio_requests.recv()=>{
+                               if socket.detached() { call.reject(Failure::Unavailable); continue; }
+                               if audio_call.as_ref().is_some_and(|c| !c.expired()) { call.reject(Failure::Limited); continue; }
+                               if call.expired() { continue; }
+                               let Some(_admin_delivery) = call.authorized.clone().deliver() else { call.reject(Failure::Forbidden); continue; };
+                               let epoch = access.generation.load(Ordering::Acquire);
+                               let Some(_target_delivery) = connection_access.packet(epoch, epoch) else { call.reject(Failure::Forbidden); continue; };
+                               if !active.load(Ordering::Acquire) { call.reject(Failure::Conflict); continue; }
+                               if send(&mut socket, ServerEvent::AudioCommand { request_id: call.id, command: call.command.clone() }).await.is_err() { break; }
+                               tracing::info!(request_id = %call.id, connection_id = %id, "admin audio command dispatched");
+                               audio_call = Some(call);
+                           },
+                           message=socket.recv()=>{
+                               let Some(Ok(message))=message else{break;};
+                               let event = parse(message);
+                               if let Some(ClientEvent::AudioReply { request_id, chunk, done }) = event {
+                                   audio_reply_budget += 1;
+                                   if audio_reply_budget > 20 { socket.end("audio_reply_rate_limit"); break; }
+                                   if let Some(mut call) = audio_call.take() {
+                                       if call.id != request_id { audio_call = Some(call); continue; }
+                                       if call.expired() { continue; }
+                                       if let Err(error) = call.chunk(&chunk) { call.reject(error); }
+                                       else if done { call.finish(); }
+                                       else { audio_call = Some(call); }
+                                   }
+                                   continue;
+                               }
+                               budget += 1;
+                               // 14 video subscriptions can each request recovery twice/second,
+                               // alongside state, subscription, keepalive and publication changes.
+                               if budget > 64 { socket.end("signaling_rate_limit"); break; }
+                               if let Some(ClientEvent::Soundboard { sound_id }) = event {
+                                   if !soundboard { socket.end("soundboard_not_negotiated"); break; }
+                                   if last_sound.is_some_and(|at| at.elapsed() < SOUNDBOARD_INTERVAL) { continue; }
+                                   last_sound = Some(Instant::now());
+                                   let epoch = access.generation.load(Ordering::Acquire);
+                                   let (account_id, huddle) = match room.members.read().await.get(&slot) {
+                                       Some(m) if m.source_id == source_id && m.active.load(Ordering::Acquire)
+                                           && m.info.can_speak && !m.info.server_muted && !m.info.is_deafened() => (m.info.account_id, m.info.split.then_some(m.info.huddle)),
+                                       _ => continue,
+                                   };
+                                   let (pool, token) = (access.pool.clone(), access.token.clone());
+                                   let authorized = crate::performance::blocking(move || {
+                                       crate::soundboard::authorize_play(&pool, &token, guild_id, channel_id, sound_id)
+                                   }).await.unwrap_or(Err(Failure::Unavailable));
+                                   // Revocation during the check closes this epoch; the access
+                                   // watcher then ends the connection on its own schedule.
+                                   // Hold the access permit through the broadcast so a revocation
+                                   // cannot commit between this check and delivery to the room.
+                                   if authorized.is_ok() && active.load(Ordering::Acquire)
+                                       && let Some(_permit) = connection_access.packet(epoch, access.generation.load(Ordering::Acquire)) {
+                                       tracing::info!(request_id = %id, "soundboard sound played");
+                                       let _ = room.soundboard.send(SoundPlay { sound_id, account_id, huddle });
+                                   }
+                                   continue;
+                               }
+                               if let Some(ClientEvent::IceRestart {}) = event {
+                                   if !ice_restart { socket.end("ice_restart_not_negotiated"); break; }
+                                   // One restart at a time; bursts of requests coalesce.
+                                   if ice_pending.is_some() || ice_offered.is_some_and(|at| at.elapsed() < ICE_RESTART_INTERVAL) { continue; }
+                                   // Fresh relay credentials: a restart also refreshes them.
+                                   let Ok(ice_servers) = ice::servers(profile_account) else { socket.end("ice_configuration_failed"); break; };
+                                   let Ok(sdp) = peer.restart_offer(&gathered).await.and_then(|local| serde_json::to_string(&local).map_err(|_| ())) else {
+                                       socket.end("ice_restart_failed"); break;
+                                   };
+                                   ice_offered = Some(Instant::now());
+                                   ice_pending = ice_offered;
+                                   tracing::info!(request_id = %id, "voice ICE restart offered");
+                                   if send(&mut socket, ServerEvent::IceRestart { sdp, ice_servers }).await.is_err() { break; }
+                                   continue;
+                               }
+                               if let Some(ClientEvent::IceRestartAnswer { sdp }) = event {
+                                   if ice_pending.take().is_none() { socket.end("unexpected_ice_restart_answer"); break; }
+                                   let answer = serde_json::from_str::<RTCSessionDescription>(&sdp).ok().filter(|answer| answer.sdp_type == RTCSdpType::Answer);
+                                   let Some(answer) = answer else { socket.end("invalid_ice_restart_answer"); break; };
+                                   if peer.restart_answer(answer, browser_session).await.is_err() { socket.end("ice_restart_failed"); break; }
+                                   tracing::info!(request_id = %id, elapsed_ms = ice_offered.map_or(0, |at| at.elapsed().as_millis()), "voice ICE restart answered");
+                                   // Log the new route once it is selected.
+                                   route_logged = false;
+                                   continue;
+                               }
+                               if let Err(reason)=handle_signal(&mut socket, &room, slot, event, &active).await { socket.end(reason); break; }
+                           },
+                           play = sound_plays.recv(), if soundboard => {
+                               let SoundPlay { sound_id, account_id, huddle } = match play {
+                                   Ok(play) => play,
+                                   Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                   Err(tokio::sync::broadcast::error::RecvError::Closed) => { socket.end("soundboard_closed"); break; }
+                               };
+                               if socket.detached() { continue; }
+                               let epoch = access.generation.load(Ordering::Acquire);
+                               let Some(_delivery) = connection_access.packet(epoch, epoch) else { continue; };
+                               let listening = room.members.read().await.get(&slot).is_some_and(|m| m.source_id == source_id
+                                   && m.active.load(Ordering::Acquire) && !m.info.is_deafened()
+                                   && m.info.hears_from(huddle));
+                               if listening && send(&mut socket, ServerEvent::Soundboard { sound_id, account_id }).await.is_err() { break; }
+                           },
+                           _=tick.tick()=>{
+                               if audio_call.as_ref().is_some_and(|c| c.expired()) { audio_call = None; }
+                               diagnostic_tick += 1;
+                               viewing::prune_routes(&room, slot).await;
+                               if screen_feedback && diagnostic_tick % 5 == 0 {
+                                   let counters = ["sfu_video_ingress_packets", "sfu_video_ingress_dropped", "sfu_video_egress_dropped", "sfu_video_sent_packets", "sfu_video_send_timeouts"].into_iter().enumerate().map(|(i,n)| (n.to_owned(), metrics[i].load(Ordering::Relaxed))).collect();
+                                   if send(&mut socket, ServerEvent::MediaDiagnostics { counters }).await.is_err() { break; }
+                               }
+                               budget=0;
+                               audio_reply_budget=0;
+                               if socket.recovery_expired(){socket.end("signaling_recovery_expired");break;}
+                               // An unanswered restart leaves the session without a usable
+                               // path; end it so the client reconnects in full.
+                               if ice_pending.is_some_and(|at| at.elapsed() > ICE_RESTART_ANSWER) { socket.end("ice_restart_timeout"); break; }
+                               if socket.silent_for()>Duration::from_secs(20){socket.detach();}
+                               if !active.load(Ordering::Acquire){socket.end("media_inactive");break;}
+                               // Reuse the current epoch's database result between rechecks.
+                               // Database trouble backs rechecks off; an epoch closed meanwhile
+                               // keeps media paused until a recheck succeeds.
+                               let backing_off = recheck_after.is_some_and(|at| Instant::now() < at);
+                               let reused = if authorized_at.elapsed() < VOICE_AUTHORIZATION_RECHECK || backing_off { access.current_roster(&room).await } else { None };
+                               let members=match reused {
+                                   Some(members)=>members,
+                                   None if backing_off => continue,
+                                   None=>match access.refresh(&room,slot,&mut changed).await {
+                                       Ok(members)=>{authorized_at = Instant::now(); trouble.clear(); recheck_after = None; members},
+                                       Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => {
+                                           recheck_after = trouble.failed().map(|delay| Instant::now() + delay);
+                                           // Keep the fenced roster while the database recovers.
+                                           match access.current_roster(&room).await { Some(members) => members, None => continue }
+                                       }
+                                       Err(error)=>{access.failed(&mut socket,id,error).await;break;}
+                                   }
+                               };
+                               for kind in [MediaKind::ScreenVideo, MediaKind::Camera] {
+                                   if let Some((epoch, bitrate)) = viewing::target(&room, slot, kind).await
+                                       && send(&mut socket, ServerEvent::ScreenTarget { kind, epoch, bitrate, layers: viewing::layer_target(&room, slot, kind).await, profile: viewing::profile_target(&room, slot, kind).await }).await.is_err() { active.store(false, Ordering::Release); break; }
+                               }
+                               if !route_logged { route_logged=peer.log_selected_route(id).await; }
+                           if send(&mut socket,ServerEvent::Participants{members}).await.is_err(){break;}
+                           },
+                           _=challenge_tick.tick()=>{
+                               // Detached sends are intentionally discarded. Do not spend
+                               // proof attempts or expire Ready while no signaling exists.
+                               if socket.detached() { continue; }
+                               let (expired, challenge) = {
+                                   let mut members = room.members.write().await;
+                                   if let Some(member) = members.get_mut(&slot).filter(|member| member.source_id == source_id && member.active.load(Ordering::Acquire)) {
+                                       let now = Instant::now();
+                                       let expired = red::expire(&room, member, now);
+                                       (expired, if expired { None } else { red::request(member, now) })
+                                   } else { (false, None) }
+                               };
+                               if expired {
+                                   socket.end("microphone_refresh_timeout");
+                                   let _ = send(&mut socket, ServerEvent::Error { error: thiscord_shared::ApiError {
+                                       code: thiscord_shared::ErrorCode::ServiceUnavailable,
+                                       message: "Microphone privacy refresh timed out. Rejoin voice to retry.".into(),
+                                       request_id: id, fields: vec![],
+            reauthenticate: false,
+                                   }}).await;
+                                   break;
+                               }
+                               if let Some(challenge) = challenge
+                                   && send(&mut socket, ServerEvent::MicrophoneRefreshRequired { challenge }).await.is_err() { break; }
+                           },
+                           result=room_changed.changed()=>{
+                               if result.is_err(){socket.end("room_watcher_closed");break;}
+                               // Roster/privacy changes do not alter authorization. Reuse only
+                               // the current access epoch; mutations close it before DB commit.
+                               // The independent watcher and periodic DB check remain authoritative.
+                               let members = match access.current_roster(&room).await {
+                                   Some(members) => members,
+                                   None => match access.refresh(&room,slot,&mut changed).await {
+                                       Ok(members)=>{authorized_at = Instant::now(); members},
+                                       Err(error) if error.transient() && authorized_at.elapsed() < VOICE_TRANSIENT_GRACE => continue,
+                                       Err(error)=>{access.failed(&mut socket,id,error).await;break;}
+                                   }
+                               };
+                               if send(&mut socket,ServerEvent::Participants{members}).await.is_err(){break;}
+                           }
+                       }
         }
         if let Some(reason) = refusal.reason() {
             // Whichever check noticed the cleared `active` first ended the loop;
@@ -2240,6 +2241,7 @@ async fn restarting_close(socket: &mut logging::Socket, id: RequestId, notice: b
                 message: "Thiscord is restarting. Reconnecting shortly.".into(),
                 request_id: id,
                 fields: vec![],
+                reauthenticate: false,
             },
         }
     };

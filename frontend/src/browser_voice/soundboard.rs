@@ -54,6 +54,8 @@ pub(super) struct Sounds {
     cache: RefCell<SoundCache<AudioBuffer>>,
     pending: RefCell<PendingPlays>,
     last_sent: Cell<Option<f64>>,
+    /// Who is playing a sound here, for rosters (`AudioStatus::soundboard`).
+    activity: RefCell<thiscord_frontend::soundboard::Activity>,
 }
 impl Default for Sounds {
     fn default() -> Self {
@@ -61,6 +63,7 @@ impl Default for Sounds {
             cache: RefCell::default(),
             pending: RefCell::default(),
             last_sent: Cell::new(None),
+            activity: RefCell::default(),
         }
     }
 }
@@ -103,7 +106,7 @@ pub(super) fn played(call: &Rc<Call>, sound: SoundId, account: AccountId) {
     }
     let cached = call.sounds.cache.borrow().get(sound).cloned();
     if let Some(buffer) = cached {
-        call.output.play_clip(&buffer, gain);
+        start(call, account, &buffer, gain);
         return;
     }
     if call
@@ -136,10 +139,27 @@ pub(super) fn played(call: &Rc<Call>, sound: SoundId, account: AccountId) {
         for account in waiting {
             let gain = rules::soundboard_gain(volume(account));
             if gain > 0.0 {
-                call.output.play_clip(&buffer, gain);
+                start(&call, account, &buffer, gain);
             }
         }
     });
+}
+
+/// Plays a clip and lights its player up for its length when it starts.
+fn start(call: &Call, account: AccountId, buffer: &AudioBuffer, gain: f32) {
+    if call.output.play_clip(buffer, gain) {
+        let now = now();
+        call.sounds.activity.borrow_mut().play(
+            account,
+            now as u64,
+            (buffer.duration() * 1000.0) as u64,
+        );
+    }
+}
+
+/// People whose sound is playing in this call right now.
+pub(super) fn playing(call: &Call) -> Vec<AccountId> {
+    call.sounds.activity.borrow().active(now() as u64)
 }
 
 /// Downloads and validates one clip (bounded like the desktop).

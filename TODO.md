@@ -101,6 +101,7 @@ media compatibility spike can happen before chat to expose platform constraints.
 - [x] Pending (unverified) accounts see only a verification screen with automatic detection, resend cooldown, address correction and sign-out; they are hidden from friend search and requests.
 - [ ] Accept the verification screen interactively (desktop and `/app`), including verifying on a phone while the desktop waits.
 - [x] Reauthenticated username changes and link-confirmed email changes with resend/cancel and old-address notice.
+- [x] In-place identity confirmation dialog that retries the refused action.
 - [ ] Future: account export.
 
 ## 2. Membership and detailed permissions
@@ -440,6 +441,8 @@ Personalized speaker isolation and physical acoustic acceptance remain future wo
 - [x] Guild soundboard: bundled CC0 built-in sounds, server-normalized uploads (24 per
   server), Use soundboard permission with channel overrides, signaling-relayed plays,
   native clip mixing and local per-person soundboard volume.
+- [x] Soundboard Add button and dialog with in-app trimming to a 5 s clip and preview;
+  players light up in the voice list and overlay while their sound plays.
 - [ ] Physical Windows/macOS/Linux soundboard acceptance (uploads of real MP3/Ogg/FLAC files, overlap, deafen).
 - [ ] Physical Windows/macOS/Linux acceptance of moderator moves, capture shutdown and self-state preservation.
 - [x] Voice huddles: ManageHuddles permission, drag/keyboard planner, split/regroup button and recordable global shortcut, SFU voice separation without reconnecting, sidebar grouping; drag-to-move between voice channels.
@@ -447,6 +450,7 @@ Personalized speaker isolation and physical acoustic acceptance remain future wo
 - [x] Desktop voice overlay with participant roster, speaking activity and focus visibility.
 - [x] Customizable global mute/deafen shortcuts and clickable self controls on overlay hover.
 - [x] Overlay corner/display/offset settings, drag positioning mode, optional hide/show button and overlay shortcuts.
+- [x] Huddle groups in the overlay: your huddle first, other huddles labelled and dimmed.
 - [ ] Native Windows/macOS/Linux acceptance of overlay dragging, corner rotation and per-display placement.
 - [x] Compact connection-quality UI with local failure attribution and unavailable values.
 - [x] In-app remote speaking indicators in the voice sidebar.

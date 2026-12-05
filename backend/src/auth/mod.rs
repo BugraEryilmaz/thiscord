@@ -29,6 +29,9 @@ pub(super) enum Failure {
     Conflict,
     Capacity(&'static str),
     Forbidden,
+    /// Allowed only after recent reauthentication (`store::recent`). Clients
+    /// ask for the password or Google in place and retry the same request.
+    Reauthenticate,
     Limited,
     /// Account mail to this recipient is throttled (`store::queue_mail`).
     Throttled(&'static str),
@@ -80,6 +83,7 @@ impl Failure {
         }
     }
     pub(crate) fn response(self, request_id: RequestId) -> Response {
+        let reauthenticate = matches!(self, Self::Reauthenticate);
         let (status, code, message) = match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
@@ -102,6 +106,11 @@ impl Failure {
                 StatusCode::FORBIDDEN,
                 ErrorCode::Forbidden,
                 "Operation not permitted; check permissions, ownership and recent reauthentication",
+            ),
+            Self::Reauthenticate => (
+                StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                "Confirm your identity to continue",
             ),
             Self::Limited => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -140,6 +149,7 @@ impl Failure {
                 message: message.into(),
                 request_id,
                 fields: vec![],
+                reauthenticate,
             }),
         )
             .into_response();

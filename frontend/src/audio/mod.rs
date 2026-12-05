@@ -1683,6 +1683,7 @@ impl Session {
                     .reference_dropped
                     .load(Ordering::Relaxed),
             underrun_samples: self.devices.control.underruns.load(Ordering::Relaxed),
+            soundboard: Vec::new(),
         }
     }
 }
@@ -1710,6 +1711,7 @@ fn stopped(message: String) -> AudioStatus {
         streams: vec![],
         dropped_samples: 0,
         underrun_samples: 0,
+        soundboard: Vec::new(),
     }
 }
 type Request = (Command, Option<mpsc::Sender<Result<AudioStatus, String>>>);

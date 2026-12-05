@@ -31,6 +31,7 @@ mod nickname;
 mod notifications;
 mod permissions;
 mod profile;
+mod reauth;
 mod safety;
 mod screen;
 mod screen_player;
@@ -39,6 +40,7 @@ mod search;
 mod servers;
 mod settings;
 mod shortcuts;
+mod sound_upload;
 mod soundboard;
 mod status;
 mod tooltip;
@@ -345,8 +347,21 @@ fn google(ui: Ui, purpose: GooglePurpose) {
         return;
     }
     ui.busy.set(true);
-    ui.status.set("Preparing Google sign-in…".into());
     leptos::task::spawn_local(async move {
+        let result = google_attempt(ui, purpose).await;
+        ui.busy.set(false);
+        if let Err(error) = result {
+            ui.status.set(error);
+        }
+    });
+}
+/// One Google attempt in the system browser, cleaned up however it ends.
+/// `Ok(true)` once Google finished it, `Ok(false)` when it was cancelled.
+/// Does not take `ui.busy`, so the identity prompt can run it while the
+/// action that needed it waits.
+async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> {
+    ui.status.set("Preparing Google sign-in…".into());
+    {
         let result = async {
             let callback = if client::desktop() {
                 Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
@@ -393,7 +408,7 @@ fn google(ui: Ui, purpose: GooglePurpose) {
             for _ in 0..150 {
                 gloo_timers::future::TimeoutFuture::new(2000).await;
                 if ui.ticket.get_untracked().as_deref() != Some(&ticket) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if !notified {
                     let Some(received) = client::native::<Option<LoopbackReceived>>(
@@ -422,7 +437,7 @@ fn google(ui: Ui, purpose: GooglePurpose) {
                         let _ =
                             client::request(&AccountRequest::Logout, Some(&session.token)).await;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
                 match response? {
                     AccountResponse::Pending => {}
@@ -435,7 +450,7 @@ fn google(ui: Ui, purpose: GooglePurpose) {
                         {
                             ui.account.set(Some(account));
                         }
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
@@ -450,11 +465,8 @@ fn google(ui: Ui, purpose: GooglePurpose) {
         }
         ui.ticket.set(None);
         ui.authorization_url.set(None);
-        ui.busy.set(false);
-        if let Err(error) = result {
-            ui.status.set(error);
-        }
-    });
+        result
+    }
 }
 #[component]
 fn Field(
@@ -552,7 +564,7 @@ pub fn App() -> impl IntoView {
     provide_context(enlarge);
     if crate::account_client::admin_page() {
         return view! {
-            <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><dialog::AvatarHost enlarge/>
+            <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><reauth::Host ui=ui/><dialog::AvatarHost enlarge/>
             <Show when=move ||ui.account.get().is_some() fallback=move ||view!{<login::Login ui=ui admin=true/>}>
                 <admin::Dashboard ui=ui/>
             </Show>
@@ -625,7 +637,7 @@ pub fn App() -> impl IntoView {
             .with(|a| a.as_ref().is_some_and(|a| a.email_verified))
     });
     view! {
-        <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><dialog::AvatarHost enlarge/>
+        <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><reauth::Host ui=ui/><dialog::AvatarHost enlarge/>
         <invites::Host ui=ui/><nickname::Host ui=ui/>
         <updates::Host ui=ui/><activity::Host ui=ui/>
         <notifications::Host ui=ui/>

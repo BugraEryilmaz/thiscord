@@ -27,6 +27,8 @@
   --color-huddle-2: #e2a93b;
   --color-huddle-3: #e2608d;
   --color-huddle-4: #6f8ff5;
+  /* Soundboard plays (docs/soundboard.md): rings in a hue apart from speaking. */
+  --color-soundboard: #4cc4f2;
   --color-welcome-cloud: #edf3ff;
   --color-welcome-cobalt: #2449d8;
   --color-welcome-ink: #17264a;
@@ -90,6 +92,7 @@
   --brand-ink: color-mix(in srgb, var(--color-brand) 45%, var(--color-white));
   --success-ink: color-mix(in srgb, var(--color-success) 45%, var(--color-white));
   --speaking-ink: color-mix(in srgb, var(--color-speaking) 45%, var(--color-white));
+  --soundboard-ink: color-mix(in srgb, var(--color-soundboard) 50%, var(--color-white));
   --warning-ink: color-mix(in srgb, var(--color-warning) 45%, var(--color-white));
   --danger-ink: color-mix(in srgb, var(--color-danger) 55%, var(--color-white));
 }
@@ -462,6 +465,7 @@ dialog header > button.icon-button:last-child svg { width: 18px; height: 18px; }
 .soundboard-name { display: -webkit-box; min-width: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .soundboard-empty, .soundboard-notice { font-size: 14px; color: var(--tint-60); }
 .soundboard-notice { margin-top: 10px; color: color-mix(in srgb, var(--color-danger) 40%, var(--color-white)); }
+.soundboard-notice.soundboard-success { color: var(--success-ink); }
 @media (max-width: 800px) {
   .app-shell { --sidebar-width: 216px; }
   .channel-sidebar { padding-left: 8px; padding-right: 8px; }
@@ -518,6 +522,25 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-speaking .overlay-avatar { border-color: var(--color-speaking); box-shadow: 0 0 8px color-mix(in srgb, var(--color-speaking) 40%, transparent); }
 .overlay-speaking .overlay-label { color: var(--color-white); }
 .overlay-speaking .overlay-status { color: var(--color-speaking); }
+/* Soundboard plays light the player in their own hue, with a note icon. */
+.overlay-soundboard .overlay-avatar { border-color: var(--color-soundboard); box-shadow: 0 0 10px color-mix(in srgb, var(--color-soundboard) 55%, transparent); }
+.overlay-soundboard .overlay-label { color: var(--color-white); }
+.overlay-speaking.overlay-soundboard .overlay-avatar { border-color: var(--color-speaking); box-shadow: 0 0 0 3px var(--color-soundboard), 0 0 10px color-mix(in srgb, var(--color-soundboard) 55%, transparent); }
+.overlay-icon { display: inline-flex; }
+.overlay-icon svg { width: 14px; height: 14px; }
+.overlay-note { color: var(--color-soundboard); }
+/* Huddles: groups stack from the anchored corner; your group (you first) is
+   nearest it, other huddles follow as compact, dimmed rows under a label. */
+.overlay-group { display: flex; flex-direction: column; align-items: inherit; gap: 10px; max-width: 100%; }
+.overlay-bottom .overlay-group { flex-direction: column-reverse; }
+.overlay-away-group { gap: 4px; }
+.overlay-group-head { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-popover) 88%, transparent); color: color-mix(in srgb, var(--huddle) 45%, var(--color-white)); font-size: 11px; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; text-shadow: 0 1px 2px #000; box-shadow: 0 1px 4px #0006; }
+.overlay-bottom .overlay-group-head { order: 1; }
+.overlay-away { height: 34px; }
+.overlay-away .overlay-avatar { flex-basis: 30px; height: 30px; border-width: 2px; font-size: 13px; opacity: .7; }
+.overlay-away .overlay-label { padding: 3px 8px; font-size: 13px; color: color-mix(in srgb, var(--color-content) 50%, var(--color-muted)); }
+.overlay-huddle { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--huddle) 24%, var(--color-popover)); color: color-mix(in srgb, var(--huddle) 40%, var(--color-white)); font-size: 11px; font-weight: 700; text-shadow: none; }
+.overlay-huddle .huddle-dot { width: 6px; height: 6px; }
 
 /* Content-sized native banners and the matching in-app fallback. */
 html:has(.notification-window), body:has(.notification-window) { margin: 0; background: transparent; overflow: hidden; }
@@ -905,6 +928,15 @@ html:has(.notification-window), body:has(.notification-window) { margin: 0; back
 .voice-avatar { display: flex; flex-shrink: 0; border: 2px solid transparent; border-radius: 50%; transition: border-color .12s, box-shadow .12s; }
 .voice-speaking .voice-avatar { border-color: var(--color-speaking); box-shadow: 0 0 8px color-mix(in srgb, var(--color-speaking) 27%, transparent); }
 .voice-speaking .voice-person { color: var(--speaking-ink); }
+.voice-soundboard .voice-avatar { border-color: var(--color-soundboard); box-shadow: 0 0 8px color-mix(in srgb, var(--color-soundboard) 40%, transparent); }
+.voice-soundboard .voice-person { color: var(--soundboard-ink); }
+.voice-speaking.voice-soundboard .voice-avatar { border-color: var(--color-speaking); box-shadow: 0 0 0 2px var(--color-soundboard); }
+.soundboard-playing { display: inline-flex; flex-shrink: 0; color: var(--soundboard-ink); }
+.soundboard-playing svg { width: 14px; height: 14px; }
+@media (prefers-reduced-motion: no-preference) {
+  .soundboard-playing svg { animation: soundboard-bob .6s ease-in-out infinite alternate; }
+  @keyframes soundboard-bob { from { transform: translateY(1px); } to { transform: translateY(-2px); } }
+}
 .stream-live-badge { display: inline-flex; align-items: center; flex-shrink: 0; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--color-danger) 80%, black); color: #fff; font-size: 11px; font-weight: 750; letter-spacing: .04em; line-height: 1.5; }
 button.stream-live-badge { cursor: pointer; }
 button.stream-live-badge:hover { background: color-mix(in srgb, var(--color-danger) 25%, transparent); }
@@ -1689,3 +1721,65 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .voice-member.voice-moving .voice-avatar { opacity: .6; }
 .voice-moving-label { flex-shrink: 0; color: var(--color-muted); font-size: 12px; font-weight: 600; }
 .channel-item.drop-over { background: var(--brand-soft); box-shadow: inset 0 0 0 2px var(--brand-ink); color: var(--color-white); }
+
+/* Soundboard: Add button in the popover header and the "Add a sound" dialog
+   (sound_upload.rs). The waveform is SVG, so its colors follow the theme. */
+.soundboard-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.soundboard-head .soundboard-title { margin-bottom: 0; }
+.soundboard-add { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 12px 4px 8px; border-radius: var(--radius-md); background: var(--brand-soft); color: var(--brand-ink); font-size: 13px; font-weight: 650; cursor: pointer; transition: background .12s; }
+.soundboard-add:hover { background: color-mix(in srgb, var(--color-brand) 28%, transparent); }
+.soundboard-add:focus-visible { outline: 2px solid var(--brand-lighter); outline-offset: 2px; }
+.soundboard-add svg { width: 16px; height: 16px; }
+.sound-add { width: min(560px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 14px; }
+.sound-add:not([open]) { display: none; }
+.sound-add-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sound-add-head .icon-button { margin-right: -8px; }
+.sound-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; width: 100%; min-height: 148px; padding: 20px; border: 2px dashed color-mix(in srgb, var(--color-brand) 45%, var(--tint-15)); border-radius: var(--radius-lg); background: color-mix(in srgb, var(--color-brand) 6%, transparent); color: var(--color-muted); font-size: 13px; text-align: center; cursor: pointer; transition: background .12s, border-color .12s; }
+.sound-drop strong { color: var(--color-content); font-size: 15px; font-weight: 650; }
+.sound-drop:hover, .sound-drop.over { border-color: var(--brand-light); background: color-mix(in srgb, var(--color-brand) 13%, transparent); }
+.sound-drop:focus-visible { outline: 2px solid var(--brand-lighter); outline-offset: 2px; }
+.sound-drop[aria-busy="true"] { cursor: progress; }
+.sound-drop-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--color-brand); color: var(--color-on-brand); box-shadow: var(--shadow-1); }
+.sound-drop-icon svg { width: 22px; height: 22px; }
+.sound-add-file { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--tint-8); border-radius: var(--radius-lg); background: var(--tint-2); }
+.sound-add-file .settings-hint { display: block; margin: 0; }
+.sound-add-file .settings-secondary { flex-shrink: 0; }
+.sound-add-file-icon { display: grid; flex-shrink: 0; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-md); background: var(--brand-soft); color: var(--brand-ink); }
+.sound-trim { display: flex; flex-direction: column; gap: 10px; }
+.sound-trim-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; }
+.sound-trim-title { font-size: 14px; font-weight: 650; }
+.sound-trim-range { color: var(--brand-ink); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.sound-wave { display: block; width: 100%; height: 88px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--color-rail) 55%, var(--color-surface)); cursor: pointer; touch-action: none; }
+.sound-wave.dragging { cursor: grabbing; }
+.sound-wave-window { fill: color-mix(in srgb, var(--color-brand) 22%, transparent); stroke: var(--brand-light); stroke-width: 0.35; vector-effect: non-scaling-stroke; }
+.sound-wave-bar { fill: color-mix(in srgb, var(--color-muted) 45%, transparent); }
+.sound-wave-bar.inside { fill: var(--brand-ink); }
+.sound-wave-playhead { fill: var(--color-white); }
+.sound-trim-scale { display: flex; justify-content: space-between; margin-top: -6px; color: var(--color-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.sound-trim-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.sound-slider { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.sound-slider input { width: 100%; min-width: 0; accent-color: var(--brand-light); cursor: pointer; }
+.sound-slider output { min-width: 42px; color: var(--color-muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.sound-trim-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sound-trim-actions .settings-hint { flex: 1 1 220px; margin: 0; font-size: 12px; }
+.sound-preview svg { width: 16px; height: 16px; }
+.sound-preview[aria-pressed="true"] { border-color: var(--brand-light); color: var(--brand-ink); }
+.sound-add-fields { display: grid; grid-template-columns: 1fr 140px; gap: 12px; }
+.sound-add-fields .sound-add-error, .sound-add-fields .settings-actions { grid-column: 1 / -1; }
+.sound-add-fields .settings-actions { justify-content: flex-end; margin-top: 2px; }
+.sound-add-error { min-height: 1.25em; color: var(--danger-ink); font-size: 13px; }
+.sound-add-error:empty { display: none; }
+.sound-add-card { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.sound-add-card .settings-primary { display: inline-flex; align-items: center; gap: 6px; }
+.sound-add-card svg { width: 16px; height: 16px; }
+@media (max-width: 520px) {
+  .sound-add { padding: 20px; }
+  .sound-trim-sliders, .sound-add-fields { grid-template-columns: 1fr; }
+}
+
+/* In-place identity confirmation (reauth.rs), stacked over any open dialog. */
+.reauth-dialog { width: min(420px, calc(100vw - 32px)); }
+.reauth-icon { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 14px; border-radius: 50%; background: var(--brand-soft); color: var(--brand-ink); }
+.reauth-icon svg { width: 22px; height: 22px; }
+.reauth-actions { flex-wrap: wrap; }
+.reauth-actions .reauth-google { margin-right: auto; }

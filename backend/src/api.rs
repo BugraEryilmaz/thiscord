@@ -195,6 +195,7 @@ fn error_response(
             message: message.into(),
             request_id,
             fields: vec![],
+            reauthenticate: false,
         }),
     )
         .into_response()

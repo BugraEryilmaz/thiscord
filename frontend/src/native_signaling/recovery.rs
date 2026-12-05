@@ -751,6 +751,7 @@ mod tests {
                         message: "Voice stopped because your microphone sent audio faster than real time. Check or change your microphone, then join again.".into(),
                         request_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                         fields: vec![],
+                        reauthenticate: false,
                     },
                 },
             )
