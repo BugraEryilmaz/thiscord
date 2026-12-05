@@ -153,7 +153,7 @@ fn record(
     let ticket = secret();
     let browser = callback.is_none().then(secret);
     c.transaction::<_,Failure,_>(|c| {
-        if let Some(s) = &session { lock_session(c,token,s)?; if purpose==GooglePurpose::Link { recent(s)?; verified(c,s.account_id)?; } }
+        if let Some(s) = &session { lock_session(c,token,s)?; if purpose==GooglePurpose::Link { verified(c,s.account_id)?; recent(s)?; } }
         execute(c,"DELETE FROM oauth_attempts WHERE expires_at<now()", &[])?;
         execute(c,"INSERT INTO oauth_attempts(state_hash,ticket_hash,verifier,nonce,purpose,session_id,account_id,device,callback,browser_hash) VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,NULLIF($7,'')::uuid,$8,NULLIF($9,''),NULLIF($10,''))", &[state_hash,&digest(&ticket),verifier,nonce,match purpose {GooglePurpose::Login=>"login",GooglePurpose::Link=>"link",GooglePurpose::Reauthenticate=>"reauthenticate"},&session.as_ref().map(|s|s.id.to_string()).unwrap_or_default(),&session.as_ref().map(|s|s.account_id.to_string()).unwrap_or_default(),name,callback.unwrap_or(""),&browser.as_deref().map(digest).unwrap_or_default()])?;
         Ok(())

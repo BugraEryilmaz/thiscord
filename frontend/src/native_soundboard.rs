@@ -75,12 +75,21 @@ impl SoundboardState {
             })),
         });
     }
-    /// People whose sound is playing right now (`AudioStatus::soundboard`).
+    /// People whose sound is playing right now, exactly (the 100 ms overlay).
     pub fn playing(&self) -> Vec<AccountId> {
         let now = now();
         self.activity
             .lock()
             .map(|activity| activity.active(now))
+            .unwrap_or_default()
+    }
+    /// The same with short sounds held for the main window's 500 ms refresh
+    /// (`AudioStatus::soundboard`).
+    pub fn shown(&self) -> Vec<AccountId> {
+        let now = now();
+        self.activity
+            .lock()
+            .map(|activity| activity.shown(now))
             .unwrap_or_default()
     }
     fn cached(&self, sound: SoundId) -> Option<Clip> {

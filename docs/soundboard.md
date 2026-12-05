@@ -28,11 +28,17 @@ addition to the built-ins, independent of instance roles. Sounds have a 1–32
 character name and an optional emoji.
 
 The dialog decodes the picked file (up to 10 MB and 10 minutes, chosen or dropped) in
-the WebView with an `AudioContext` and draws its waveform. Before decoding, a media
-element reads the recording's length from its headers, so a longer recording is
-refused without being decoded (a small low-bitrate file can hold far more than 10
-minutes); the decoded length is checked again. Decoding a 10-minute recording briefly
-needs up to about 230 MB of float PCM in the WebView (stereo, 48 kHz). The first five seconds are selected; clicking the waveform
+the WebView with an `AudioContext` and draws its waveform. Decoding is bounded before
+it starts: a media element reads the recording's length from its headers (a small
+low-bitrate file can hold far more than 10 minutes), and `soundboard::channels` reads
+the channel count from the WAV, FLAC, Ogg Vorbis/Opus or MP3 header. The file is
+decoded only when both are known and length × channels is at most ten stereo minutes
+(`MAX_DECODED_CHANNEL_SECONDS`, about 230 MB of 48 kHz float PCM); longer recordings
+and ones with too many channels are refused with a message. When either is unknown,
+the file is not decoded: up to 1 MiB it can still be added as it is (no preview or
+trimming), otherwise the dialog asks for a WAV, MP3, Ogg Vorbis or FLAC file. The
+decoded length is checked again afterwards. Name and emoji problems are explained
+under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
 sets the length (0.3–5 seconds, 100 ms steps). Once a file is picked, clicks outside the
@@ -101,16 +107,20 @@ overlay shows the same ring and note on their row. Speaking keeps its green ring
 who talks over their own sound shows both. The indicator follows what this device
 actually plays: plays it skips (deafened, the person at 0%, all four mixing slots
 busy, or a clip arriving more than 3 seconds late) show nothing, and deafening clears
-it at once because the mixer discards its clips. On desktop the entry is recorded
+it at once: the desktop mixer discards its clips, and the browser, which only mutes
+its master bus, shows nobody while deafened. On desktop the entry is recorded
 only after the audio worker has accepted the clip for the next device callback; the
-browser records it once the `AudioBuffer` source has started. Each client records
-`(account, end time)` in `soundboard::Activity` (at most 16 entries) for the clip's
-duration, but at least 0.7 s so a very short sound is never missed between polls.
-The desktop reports the current players in `AudioStatus.soundboard` and
-`OverlayParticipant.soundboard`; the overlay polls every 100 ms and the main window
-every 500 ms in a call, so the ring appears within one poll of the sound starting
-and clears within one poll of it ending. The browser reads the same list from its
-call state. The animation respects reduced motion.
+browser records it once the `AudioBuffer` source has started, and skips clips while
+its `AudioContext` is suspended (they would play late or not at all). Each client
+records `(account, start, end)` in `soundboard::Activity` (at most 16 entries).
+Timing is exact for the overlay (`Activity::active`, polled every 100 ms): the ring
+appears within one poll of the clip starting and clears within one poll of it ending.
+The main window's voice list refreshes every 500 ms in a call, so it uses
+`Activity::shown`, which adds one presentation rule: a sound shorter than 0.5 s stays
+listed until 0.5 s after it started (`SHORT_HOLD_MS`), so a refresh always catches it.
+Longer sounds are not extended. The desktop reports the voice-list players in
+`AudioStatus.soundboard` and the overlay's in `OverlayParticipant.soundboard`; the
+browser reads the held list from its call state. The animation respects reduced motion.
 
 ## Per-person soundboard volume
 

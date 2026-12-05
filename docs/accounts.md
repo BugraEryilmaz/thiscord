@@ -428,7 +428,14 @@ that hit the flag while the dialog is open share its outcome. On success
 once more with the same body, so the action the person started just finishes; on
 cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
 (a typed new password, a new username or email, instance-role edits) stay in place
-instead of being reloaded. A request is retried at most once.
+instead of being reloaded; the identity editors report the cancellation in the
+status bar, not as an error. A request is retried at most once. A desktop token
+pins the retry to its session. In the web client another tab can replace the
+session cookie while the prompt is open, so the client notes the cookie's account
+before prompting and retries only if it is still the same account ("This browser is
+now signed in to a different account, so nothing was changed"). Each opening of the
+prompt is its own round: a password or Google check still in flight when the prompt
+is cancelled is ignored and never confirms a later prompt.
 Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
 on desktop, confirming with Google replaces the loopback callback, so the link starts
 again with a freshly prepared one. Every Google attempt has a sequence number that

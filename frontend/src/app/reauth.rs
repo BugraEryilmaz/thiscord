@@ -25,6 +25,9 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
     // Requests waiting for this prompt; all share its outcome.
     let waiting = StoredValue::new_local(Vec::<Rc<Cell<Option<bool>>>>::new());
     let confirmed = StoredValue::new(false);
+    // Each opening of the prompt is its own round: a verification still in
+    // flight when the prompt closes never confirms a later one.
+    let round = StoredValue::new(0_u64);
     let has = move |provider: IdentityProvider| {
         ui.account
             .with(|a| a.as_ref().is_some_and(|a| a.identities.contains(&provider)))
@@ -85,6 +88,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         busy.set(true);
         error.set(String::new());
         let token = ui.token.get_untracked();
+        let mine = round.get_value();
         leptos::task::spawn_local(async move {
             let result = client::send_once::<_, AccountResponse>(
                 ACCOUNT_PATH,
@@ -92,7 +96,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                 token.as_deref(),
             )
             .await;
-            if busy.is_disposed() {
+            if round.try_get_value() != Some(mine) {
                 return;
             }
             busy.set(false);
@@ -124,9 +128,10 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         busy.set(true);
         google.set(true);
         error.set(String::new());
+        let mine = round.get_value();
         leptos::task::spawn_local(async move {
             let result = super::google_attempt(ui, GooglePurpose::Reauthenticate).await;
-            if busy.is_disposed() {
+            if round.try_get_value() != Some(mine) {
                 return;
             }
             busy.set(false);
@@ -151,6 +156,9 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
             on:keydown=move |e: leptos::ev::KeyboardEvent| if e.key() == "Tab" { super::dialog::wrap_tab(&e); }
             on:cancel=move |e: web_sys::Event| { e.prevent_default(); cancel(); }
             on:close=move |_| {
+                round.update_value(|r| *r += 1);
+                busy.set(false);
+                google.set(false);
                 open.set(false);
                 password.set(String::new());
                 let result = confirmed.get_value();

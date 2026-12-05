@@ -747,14 +747,16 @@ pub(super) fn dispatch(
                         Ok(done("Verification email queued"))
                     },
                     AccountRequest::ChangeEmail { email: address } => {
-                        recent(&session)?;
+                        // Refusals that confirming could not fix come before the
+                        // recent-reauthentication check, so nobody is asked in vain.
                         let address = email(&address)?;
                         let current = account(c,id)?;
                         // Like registration, this reveals whether an address is taken
                         // (bounded by the per-address rate limit); a race still fails as 409.
                         if taken(c,"email",&address,id)? { return Err(Failure::Invalid("That email address is already in use")); }
+                        if current.email_verified && current.email == address { return Err(Failure::Invalid("That is already your email address")); }
+                        recent(&session)?;
                         if current.email_verified {
-                            if current.email == address { return Err(Failure::Invalid("That is already your email address")); }
                             // The verified address stays until the new one is confirmed.
                             enqueue_email_change(c,&current,&address)?;
                             return Ok(AccountResponse::Account { account: account(c,id)? });
@@ -772,12 +774,12 @@ pub(super) fn dispatch(
                         Ok(AccountResponse::Account { account: account(c,id)? })
                     }
                     AccountRequest::ChangeUsername { username: value } => {
-                        recent(&session)?;
                         let value = username(&value)?;
                         if account(c,id)?.username == value { return Err(Failure::Invalid("That is already your username")); }
                         // Reveals availability like registration, bounded by the
                         // per-username rate limit; a concurrent claim still fails as 409.
                         if taken(c,"username",&value,id)? { return Err(Failure::Invalid("That username is taken")); }
+                        recent(&session)?;
                         execute(c,"UPDATE accounts SET username=$2 WHERE id=$1::uuid", &[&id.to_string(), &value])?;
                         // Friends, member lists and this account's other devices show it.
                         related = crate::friends::store::related(c,id)?;
@@ -792,8 +794,8 @@ pub(super) fn dispatch(
                         Ok(done("Reauthenticated for five minutes"))
                     }
                     AccountRequest::ChangePassword { password } => {
-                        recent(&session)?;
                         if !account(c,id)?.email_verified { return Err(Failure::Invalid("Verify your email first")); }
+                        recent(&session)?;
                         let hash = password_hash(&password)?;
                         set_password(c,id,&hash)?; revoke_all(c,id)?;
                         Ok(done("Password changed. Sign in again on each device"))
@@ -820,18 +822,18 @@ pub(super) fn dispatch(
                         Ok(AccountResponse::Account { account: account(c,id)? })
                     }
                     AccountRequest::UnlinkIdentity { provider } => {
-                        recent(&session)?;
                         let a = account(c,id)?;
                         if a.identities.len()<2 || (provider==IdentityProvider::Google && !a.email_verified) { return Err(Failure::Forbidden); }
+                        recent(&session)?;
                         execute(c,"DELETE FROM identities WHERE account_id=$1::uuid AND provider=$2", &[&id.to_string(), if provider==IdentityProvider::Google {"google"} else {"password"}])?;
                         revoke_all(c,id)?;
                         Ok(done("Identity removed. Sign in again"))
                     }
                     AccountRequest::DeleteAccount { confirmation } => {
-                        recent(&session)?;
                         if confirmation!=account(c,id)?.username { return Err(Failure::Invalid("Enter your username to confirm permanent deletion")); }
                         let owns: Vec<bool> = query(c,"SELECT to_jsonb(EXISTS(SELECT 1 FROM instance WHERE owner_account_id=$1::uuid) OR EXISTS(SELECT 1 FROM guilds WHERE owner=$1::uuid)) AS data", &[&id.to_string()])?;
                         if owns == [true] { return Err(Failure::Invalid("Transfer instance ownership and transfer or delete owned guilds before deleting your account")); }
+                        recent(&session)?;
                         // Membership cascades also invalidate editor revisions. Lock in UUID order.
                         execute(c,"SELECT id FROM guilds WHERE id IN (SELECT guild_id FROM guild_members WHERE account_id=$1::uuid) ORDER BY id FOR UPDATE", &[&id.to_string()])?;
                         execute(c,"UPDATE guilds SET revision=revision+1 WHERE id IN (SELECT guild_id FROM guild_members WHERE account_id=$1::uuid)", &[&id.to_string()])?;

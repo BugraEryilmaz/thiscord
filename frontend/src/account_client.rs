@@ -126,6 +126,9 @@ pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
 }
 /// What a cancelled identity prompt reports instead of the server's refusal.
 pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed";
+/// What a retry reports when the browser's session now belongs to someone else.
+pub const ACCOUNT_CHANGED: &str =
+    "This browser is now signed in to a different account, so nothing was changed";
 /// A request the server (or the network) refused.
 pub struct Refusal {
     pub message: String,
@@ -197,14 +200,29 @@ pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
             // The server refused before changing anything, so after the user
             // confirms their identity the same request is sent once more.
             Err(refusal) if refusal.reauthenticate && !confirmed => {
+                // A desktop or admin token pins the retry to its session. The web
+                // client's cookie can be replaced by another tab while the prompt
+                // is open, so the retry only goes ahead for the same account.
+                let cookie = bearer(token).is_none() && web_app();
+                let before = if cookie { cookie_account().await } else { None };
                 match confirm_identity().await {
                     Some(true) => confirmed = true,
                     Some(false) => return Err(NOT_CONFIRMED.into()),
                     None => return Err(refusal.message),
                 }
+                if cookie && (before.is_none() || cookie_account().await != before) {
+                    return Err(ACCOUNT_CHANGED.into());
+                }
             }
             Err(refusal) => return Err(refusal.message),
         }
+    }
+}
+/// The account the browser's session cookie belongs to right now.
+async fn cookie_account() -> Option<thiscord_shared::AccountId> {
+    match send_once::<_, AccountResponse>(ACCOUNT_PATH, &AccountRequest::Current, None).await {
+        Ok(AccountResponse::Account { account }) => Some(account.id),
+        _ => None,
     }
 }
 /// Web client startup: the browser attaches the HttpOnly session cookie, if

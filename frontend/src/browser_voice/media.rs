@@ -450,6 +450,11 @@ impl Output {
         if self.clips.get() >= rules::SOUND_OVERLAP {
             return false;
         }
+        // A suspended context (autoplay policy, device change) would accept the
+        // source and play it late, or never: skip it, so nobody is shown playing.
+        if graph.context.state() != AudioContextState::Running {
+            return false;
+        }
         let started = start(&graph.context, buffer, gain, &graph.soundboard);
         if started.is_some() {
             let clips = self.clips.clone();

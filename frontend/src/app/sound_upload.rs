@@ -143,6 +143,8 @@ pub(super) fn AddSound(
     let name = RwSignal::new(String::new());
     let emoji = RwSignal::new(String::new());
     let error = RwSignal::new(String::new());
+    // Problems with the picked file or its preview, shown by the file picker.
+    let file_error = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let reading = RwSignal::new(false);
     let dragging = RwSignal::new(false);
@@ -165,6 +167,7 @@ pub(super) fn AddSound(
         name.set(String::new());
         emoji.set(String::new());
         error.set(String::new());
+        file_error.set(String::new());
         reading.set(false);
         if let Some(context) = audio.try_update_value(Option::take).flatten() {
             let _ = context.close();
@@ -230,7 +233,7 @@ pub(super) fn AddSound(
 
     let accept = move |file: web_sys::File| {
         stop();
-        error.set(String::new());
+        file_error.set(String::new());
         // The previous clip is gone as soon as another file is chosen, valid or
         // not, so Add sound can never upload it; any read still running is ignored.
         generation.update_value(|g| *g += 1);
@@ -238,21 +241,20 @@ pub(super) fn AddSound(
         picked.set(None);
         reading.set(false);
         if file.size() == 0.0 || file.size() > MAX_SOURCE_BYTES {
-            error.set(crate::i18n::t("Choose a sound file up to 10 MB").into());
+            file_error.set(crate::i18n::t("Choose a sound file up to 10 MB").into());
             return;
         }
         let filename = file.name();
         let size = file.size();
         reading.set(true);
         leptos::task::spawn_local(async move {
-            // Refuse long recordings before decoding them at all.
-            if probe_seconds(&file)
-                .await
-                .is_some_and(|seconds| seconds * 1000.0 > MAX_SOURCE_MS)
-            {
+            // Refuse long recordings before reading or decoding them at all.
+            let seconds = probe_seconds(&file).await;
+            if seconds.is_some_and(|seconds| seconds * 1000.0 > MAX_SOURCE_MS) {
                 if generation.try_get_value() == Some(current) {
                     reading.set(false);
-                    error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                    file_error
+                        .set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
                 }
                 return;
             }
@@ -263,7 +265,7 @@ pub(super) fn AddSound(
                 Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
                 Err(_) => {
                     if generation.try_get_value() == Some(current) {
-                        error.set(
+                        file_error.set(
                             crate::i18n::t("Cannot read this file. Please choose it again").into(),
                         );
                         reading.set(false);
@@ -271,13 +273,31 @@ pub(super) fn AddSound(
                     return;
                 }
             };
+            // Decode only with a known length and channel count inside the
+            // budget, so the float PCM it produces is bounded before it exists.
+            // Otherwise a small file is still added as it is (no trimming).
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
+            let channels = thiscord_frontend::soundboard::channels(&bytes);
+            let bounded = match (seconds, channels) {
+                (Some(seconds), Some(channels)) => {
+                    if !thiscord_frontend::soundboard::decodable(seconds, channels) {
+                        reading.set(false);
+                        file_error.set(crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into());
+                        return;
+                    }
+                    true
+                }
+                _ => false,
+            };
             let context = audio
                 .try_with_value(Clone::clone)
                 .flatten()
                 .or_else(context);
             let decoded = match &context {
-                Some(context) => decode(context, &bytes).await,
-                None => None,
+                Some(context) if bounded => decode(context, &bytes).await,
+                _ => None,
             };
             if picked.is_disposed() || generation.try_get_value() != Some(current) {
                 return;
@@ -286,7 +306,8 @@ pub(super) fn AddSound(
             reading.set(false);
             let decoded = match decoded {
                 Some(buffer) if buffer.duration() * 1000.0 > MAX_SOURCE_MS => {
-                    error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                    file_error
+                        .set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
                     return;
                 }
                 other => other,
@@ -310,7 +331,7 @@ pub(super) fn AddSound(
                     peaks: vec![],
                 },
                 None => {
-                    error.set(crate::i18n::t("This file can’t be read here. Choose a WAV, MP3, Ogg Vorbis or FLAC file.").into());
+                    file_error.set(crate::i18n::t("This file can’t be read here. Choose a WAV, MP3, Ogg Vorbis or FLAC file.").into());
                     return;
                 }
             };
@@ -335,6 +356,8 @@ pub(super) fn AddSound(
                 .is_some_and(|s| s.sounds.iter().filter(|s| !s.builtin).count() >= s.limit as usize)
         })
     };
+    let unnamed = move || picked.with(Option::is_some) && name.with(|n| n.trim().is_empty());
+    let bad_emoji = move || emoji.with(|e| !e.trim().is_empty() && !valid_emoji(e.trim()));
     let ready = move || {
         let emoji = emoji.get();
         picked.with(Option::is_some)
@@ -356,11 +379,11 @@ pub(super) fn AddSound(
         ) else {
             return;
         };
-        error.set(String::new());
+        file_error.set(String::new());
         let range = selection.get_untracked();
         let _ = context.resume();
         let Ok(node) = context.create_buffer_source() else {
-            error.set(PREVIEW_FAILED.into());
+            file_error.set(PREVIEW_FAILED.into());
             return;
         };
         node.set_buffer(Some(&buffer));
@@ -368,7 +391,7 @@ pub(super) fn AddSound(
             .connect_with_audio_node(&context.destination())
             .is_err()
         {
-            error.set(PREVIEW_FAILED.into());
+            file_error.set(PREVIEW_FAILED.into());
             return;
         }
         let begin = context.current_time();
@@ -378,7 +401,7 @@ pub(super) fn AddSound(
             .start_with_when_and_grain_offset_and_grain_duration(0.0, start_s, length_s)
             .is_err()
         {
-            error.set(PREVIEW_FAILED.into());
+            file_error.set(PREVIEW_FAILED.into());
             return;
         }
         preview.set_value(Some(node.clone()));
@@ -405,7 +428,7 @@ pub(super) fn AddSound(
                     let _ = node.stop();
                     preview.set_value(None);
                     playhead.set(None);
-                    let _ = error.try_set(PREVIEW_FAILED.into());
+                    let _ = file_error.try_set(PREVIEW_FAILED.into());
                     return;
                 }
                 if elapsed >= length_s {
@@ -557,10 +580,11 @@ pub(super) fn AddSound(
                         <strong class="block truncate">{move || picked.with(|p| p.as_ref().map(|p| p.file.clone()).unwrap_or_default())}</strong>
                         <span class="settings-hint">{move || if trimmable() { thiscord_frontend::localized_format!(crate::i18n::language(), "{} long", seconds(duration())) } else { crate::i18n::t("Preview and trimming aren’t available for this file. Its first 5 seconds will be used.").to_owned() }}</span>
                     </div>
-                    <button node_ref=change_button type="button" class="settings-secondary" disabled=move || busy.get() on:click=move |_| if let Some(input) = input.get_untracked() { input.click(); }>{move || crate::i18n::t("Change file")}</button>
+                    <button node_ref=change_button type="button" class="settings-secondary" aria-describedby=move || file_error.with(|e| !e.is_empty()).then_some("sound-add-file-error") disabled=move || busy.get() on:click=move |_| if let Some(input) = input.get_untracked() { input.click(); }>{move || crate::i18n::t("Change file")}</button>
                 </div>
             }>
                 <button node_ref=choose_button type="button" class="sound-drop" class:over=move || over.get() aria-busy=move || reading.get().to_string()
+                    aria-describedby=move || file_error.with(|e| !e.is_empty()).then_some("sound-add-file-error")
                     on:click=move |_| if let Some(input) = input.get_untracked() { input.click(); }
                     on:dragover=move |e: web_sys::DragEvent| { e.prevent_default(); over.set(true); }
                     on:dragleave=move |_| over.set(false)
@@ -574,6 +598,8 @@ pub(super) fn AddSound(
                     <span>{move || crate::i18n::t("or drop it here · WAV, MP3, Ogg Vorbis or FLAC, up to 10 MB")}</span>
                 </button>
             </Show>
+            // File and preview problems sit by the picker that caused them.
+            <p id="sound-add-file-error" class="sound-add-error" role="alert">{move || crate::i18n::message(file_error.get())}</p>
             <Show when=trimmable>
                 <div class="sound-trim">
                     <div class="sound-trim-head">
@@ -620,10 +646,15 @@ pub(super) fn AddSound(
                 </div>
             </Show>
             <form class="sound-add-fields" on:submit=move |e: leptos::ev::SubmitEvent| { e.prevent_default(); submit(); }>
+                // Each field says why Add sound is unavailable, tied to its input.
                 <label class="settings-field"><span>{move || crate::i18n::t("Name")}</span>
-                    <input class="field-input" type="text" maxlength=MAX_NAME_CHARS.to_string() prop:value=move || name.get() on:input=move |e| name.set(event_target_value(&e)) disabled=move || busy.get()/></label>
+                    <input class="field-input" type="text" maxlength=MAX_NAME_CHARS.to_string() prop:value=move || name.get() on:input=move |e| name.set(event_target_value(&e)) disabled=move || busy.get()
+                        aria-invalid=move || unnamed().to_string() aria-describedby=move || unnamed().then_some("sound-add-name-hint")/>
+                    <Show when=unnamed><span id="sound-add-name-hint" class="sound-add-field-error">{move || crate::i18n::t("Give the sound a name")}</span></Show></label>
                 <label class="settings-field sound-add-emoji"><span>{move || crate::i18n::t("Emoji (optional)")}</span>
-                    <input class="field-input" type="text" maxlength="8" placeholder="🦆" prop:value=move || emoji.get() on:input=move |e| emoji.set(event_target_value(&e)) disabled=move || busy.get()/></label>
+                    <input class="field-input" type="text" maxlength="8" placeholder="🦆" prop:value=move || emoji.get() on:input=move |e| emoji.set(event_target_value(&e)) disabled=move || busy.get()
+                        aria-invalid=move || bad_emoji().to_string() aria-describedby=move || bad_emoji().then_some("sound-add-emoji-hint")/>
+                    <Show when=bad_emoji><span id="sound-add-emoji-hint" class="sound-add-field-error">{move || crate::i18n::t("Use one emoji, not letters or numbers")}</span></Show></label>
                 <p class="sound-add-error" role="alert">{move || {
                     if full() { crate::i18n::t("This server has used all its custom sound slots. Delete one in Server settings → Soundboard first.").to_owned() } else { crate::i18n::message(error.get()) }
                 }}</p>

@@ -150,7 +150,7 @@ pub struct Roster {
 
 /// Compact geometry of other huddles, mirrored in style.css.
 const GROUP_HEAD: f64 = 22.0;
-const AWAY_ROW: f64 = 34.0;
+const AWAY_ROW: f64 = 32.0;
 const AWAY_GAP: f64 = 4.0;
 const MORE: f64 = 20.0;
 
@@ -417,10 +417,30 @@ mod tests {
                 .iter()
                 .map(|g| {
                     let partial = !g.shown.is_empty() && g.hidden > 0;
-                    32.0 + g.shown.len() as f64 * 38.0 + if partial { 24.0 } else { 0.0 }
+                    32.0 + g.shown.len() as f64 * 36.0 + if partial { 24.0 } else { 0.0 }
                 })
                 .sum::<f64>();
         assert!(used <= HEIGHT - 6.0, "{used}");
+    }
+
+    #[test]
+    fn every_full_room_split_fits_even_with_the_visibility_button() {
+        let (_, audio) = fixture();
+        // You and seven others, each in the main room or huddles 1-4: every
+        // possible split of a full room (your huddle's number does not matter).
+        let rooms = u32::from(thiscord_shared::huddles::MAX_HUDDLES) + 1;
+        for code in 0..rooms.pow(7) {
+            let others: Vec<u8> = (0..7)
+                .map(|i| (code / rooms.pow(i) % rooms) as u8)
+                .collect();
+            let mut snapshot = snapshot(&split_room(1, &others, true), &audio);
+            snapshot.layout.visibility_button = true;
+            let drawn = roster(&snapshot);
+            assert!(
+                drawn.groups.iter().all(|g| g.hidden == 0),
+                "{others:?}: {drawn:?}"
+            );
+        }
     }
 
     #[test]

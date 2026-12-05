@@ -349,7 +349,7 @@ pub async fn audio_status(
     result.ui_performance = crate::native_performance::snapshot();
     result.soundboard = app
         .state::<crate::native_soundboard::SoundboardState>()
-        .playing();
+        .shown();
     if !result.running
         && crate::native_voice::voice_status(app.state()).is_ok_and(|s| s.channel_id.is_none())
     {

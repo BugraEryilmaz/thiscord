@@ -3,36 +3,55 @@
 //! clip before upload (docs/soundboard.md).
 use thiscord_shared::{AccountId, soundboard::MAX_DURATION_MS};
 
-/// Plays started on this device, by end time on a monotonic millisecond clock.
-/// At most four clips overlap in the mixer; a few more entries cover queueing.
+/// Plays started on this device, by start and end time on a monotonic
+/// millisecond clock. At most four clips overlap in the mixer; a few more
+/// entries cover clips that just ended but are still held for display.
 #[derive(Debug, Default)]
 pub struct Activity {
-    plays: Vec<(AccountId, u64)>,
+    plays: Vec<(AccountId, u64, u64)>,
 }
 
 impl Activity {
     const MAX: usize = 16;
-    /// Shortest time a player stays lit. Longer than the main window's 500 ms
-    /// status poll, so even a 0.3 s sound is always seen.
-    pub const MIN_VISIBLE_MS: u64 = 700;
+    /// Presentation hold for rosters that refresh every 500 ms (the main
+    /// window's voice list): a sound shorter than this stays lit until this long
+    /// after it started, so one refresh always sees it. Longer sounds are
+    /// unaffected. The 100 ms overlay uses exact timing ([`Activity::active`]).
+    pub const SHORT_HOLD_MS: u64 = 500;
 
     /// `account`'s sound started playing at `now` and lasts `duration` ms.
     pub fn play(&mut self, account: AccountId, now: u64, duration: u64) {
-        self.plays.retain(|(_, end)| *end > now);
+        self.plays
+            .retain(|&(_, start, end)| Self::held(start, end) > now);
         if self.plays.len() >= Self::MAX {
             self.plays.remove(0);
         }
-        let shown = duration.max(Self::MIN_VISIBLE_MS);
-        self.plays.push((account, now.saturating_add(shown)));
+        self.plays
+            .push((account, now, now.saturating_add(duration)));
     }
 
-    /// Everyone with a sound still playing at `now`, sorted and without repeats.
+    fn held(start: u64, end: u64) -> u64 {
+        end.max(start.saturating_add(Self::SHORT_HOLD_MS))
+    }
+
+    /// Everyone whose sound is playing at `now` (exact timing), sorted and
+    /// without repeats.
     pub fn active(&self, now: u64) -> Vec<AccountId> {
+        self.matching(|_, end| end > now)
+    }
+
+    /// Like [`Activity::active`], but a short sound stays listed for
+    /// [`Activity::SHORT_HOLD_MS`] after it started.
+    pub fn shown(&self, now: u64) -> Vec<AccountId> {
+        self.matching(|start, end| Self::held(start, end) > now)
+    }
+
+    fn matching(&self, keep: impl Fn(u64, u64) -> bool) -> Vec<AccountId> {
         let mut active: Vec<_> = self
             .plays
             .iter()
-            .filter(|(_, end)| *end > now)
-            .map(|(account, _)| *account)
+            .filter(|&&(_, start, end)| keep(start, end))
+            .map(|(account, _, _)| *account)
             .collect();
         active.sort_unstable();
         active.dedup();
@@ -42,6 +61,51 @@ impl Activity {
     pub fn clear(&mut self) {
         self.plays.clear();
     }
+}
+
+/// Most audio the trimmer lets the WebView decode, in channel-seconds: ten
+/// stereo minutes, about 230 MB of 48 kHz float PCM.
+pub const MAX_DECODED_CHANNEL_SECONDS: f64 = 1200.0;
+
+/// Whether a recording of `seconds` with `channels` fits the decode budget.
+pub fn decodable(seconds: f64, channels: u16) -> bool {
+    channels > 0 && seconds * f64::from(channels) <= MAX_DECODED_CHANNEL_SECONDS
+}
+
+/// Channel count from a WAV, FLAC, Ogg Vorbis/Opus or MP3 header, without
+/// decoding; `None` for anything else. MP3 never carries more than two.
+pub fn channels(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut at = 12usize;
+        while let Some(header) = bytes.get(at..at.checked_add(8)?) {
+            let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+            if &header[..4] == b"fmt " {
+                let format = bytes.get(at + 8..at + 12)?;
+                return Some(u16::from_le_bytes([format[2], format[3]]));
+            }
+            at = at
+                .checked_add(8)?
+                .checked_add(size)?
+                .checked_add(size & 1)?;
+        }
+        return None;
+    }
+    if bytes.starts_with(b"fLaC") {
+        // STREAMINFO is always the first block: channels - 1 in bits 3..1 of byte 12.
+        let info = bytes.get(8..42)?;
+        return Some(u16::from((info[12] >> 1) & 0x07) + 1);
+    }
+    if bytes.starts_with(b"OggS") {
+        let head = &bytes[..bytes.len().min(4096)];
+        let find = |magic: &[u8]| head.windows(magic.len()).position(|w| w == magic);
+        if let Some(at) = find(b"\x01vorbis") {
+            return head.get(at + 11).map(|c| u16::from(*c));
+        }
+        return find(b"OpusHead").and_then(|at| head.get(at + 9).map(|c| u16::from(*c)));
+    }
+    let mp3 = bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0);
+    mp3.then_some(2)
 }
 
 /// Shortest clip the trimmer allows.
@@ -167,11 +231,43 @@ mod tests {
     }
 
     #[test]
-    fn short_sounds_stay_lit_long_enough_to_be_seen() {
+    fn short_sounds_are_held_only_for_slow_rosters() {
         let mut activity = Activity::default();
-        activity.play(id(3), 0, 300);
-        assert_eq!(activity.active(600), vec![id(3)]);
-        assert_eq!(activity.active(Activity::MIN_VISIBLE_MS), vec![]);
+        activity.play(id(3), 1_000, 300);
+        // Exact timing ends with the clip.
+        assert_eq!(activity.active(1_299), vec![id(3)]);
+        assert_eq!(activity.active(1_300), vec![]);
+        // A 500 ms roster refresh at any phase still sees it once.
+        assert_eq!(activity.shown(1_499), vec![id(3)]);
+        assert_eq!(activity.shown(1_500), vec![]);
+        // Long sounds are not extended.
+        activity.play(id(4), 2_000, 900);
+        assert_eq!(activity.shown(2_900), vec![]);
+    }
+
+    #[test]
+    fn channel_counts_are_read_from_headers_without_decoding() {
+        let mut wav = b"RIFF\0\0\0\0WAVEJUNK\x03\0\0\0abc\0fmt \x10\0\0\0\x01\0\x06\0".to_vec();
+        wav.extend([0; 12]);
+        assert_eq!(channels(&wav), Some(6));
+        let mut flac = b"fLaC\0\0\0\x22".to_vec();
+        let mut info = [0u8; 34];
+        info[12] = 0b0000_0010; // two channels
+        flac.extend(info);
+        assert_eq!(channels(&flac), Some(2));
+        let mut ogg = b"OggS".to_vec();
+        ogg.extend([0; 24]);
+        ogg.extend(b"\x01vorbis\0\0\0\0\x01");
+        assert_eq!(channels(&ogg), Some(1));
+        assert_eq!(channels(b"ID3\x04"), Some(2));
+        assert_eq!(channels(b"\xff\xfb\x90"), Some(2));
+        assert_eq!(channels(b"ftypM4A "), None);
+        assert_eq!(channels(b"RIFF\0\0\0\0WAVEfmt \xff\xff\xff\xff"), None);
+        // Ten stereo minutes is the budget; a 10-minute 6-channel file is not.
+        assert!(decodable(600.0, 2));
+        assert!(decodable(1200.0, 1));
+        assert!(!decodable(600.0, 6));
+        assert!(!decodable(1.0, 0));
     }
 
     #[test]

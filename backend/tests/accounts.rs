@@ -927,6 +927,25 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     .await;
     assert_eq!(refused["code"], "forbidden");
     assert_eq!(refused["reauthenticate"], true);
+    // A change that would fail anyway says why, without asking to confirm first.
+    for refused in [
+        call(
+            &app,
+            rename("taken_name"),
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        call(
+            &app,
+            change("taken@example.com"),
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+    ] {
+        assert!(refused.get("reauthenticate").is_none());
+    }
     call(
         &app,
         change("new@example.com"),

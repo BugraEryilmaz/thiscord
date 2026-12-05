@@ -41,7 +41,8 @@ async fn send(ui: Ui, commands: Vec<AccountRequest>) -> Result<Option<Account>, 
 }
 
 /// Runs an identity command under the shared busy flag. `done` receives the
-/// updated account; errors stay inline in `error`.
+/// updated account; errors stay inline in `error`. A cancelled identity prompt
+/// is not an error: it is reported in the status bar and the draft stays.
 fn perform(
     ui: Ui,
     error: RwSignal<String>,
@@ -58,6 +59,7 @@ fn perform(
         ui.busy.set(false);
         match result {
             Ok(account) => done(account),
+            Err(message) if message == client::NOT_CONFIRMED => ui.status.set(message),
             Err(message) => {
                 let _ = error.try_set(message);
             }
