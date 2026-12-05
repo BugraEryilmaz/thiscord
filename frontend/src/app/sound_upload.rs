@@ -13,7 +13,9 @@ use super::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use leptos::{prelude::*, wasm_bindgen::JsCast};
-use thiscord_frontend::soundboard::{Selection, peaks, wav};
+use thiscord_frontend::soundboard::{
+    MIN_CLIP_MS, Selection, decimals, peaks, slider_key, slider_snap, wav,
+};
 use thiscord_shared::{GuildId, soundboard::*};
 use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 
@@ -41,13 +43,13 @@ struct Picked {
     peaks: Vec<f32>,
 }
 
-/// A millisecond position as seconds with one decimal, in the interface
-/// language ("3.0 s", "3,0 sn").
+/// A millisecond position as seconds in the interface language ("3.0 s",
+/// "3,0 sn"), with more decimals only when needed to be exact ("7.95 s").
 fn seconds(ms: u32) -> String {
     thiscord_frontend::localized_format!(
         crate::i18n::language(),
         "{} s",
-        crate::i18n::number(f64::from(ms) / 1000.0, 1)
+        crate::i18n::number(f64::from(ms) / 1000.0, decimals(ms))
     )
 }
 
@@ -279,19 +281,20 @@ pub(super) fn AddSound(
                 .try_with_value(Clone::clone)
                 .flatten()
                 .or_else(context);
-            // Decoding resamples to the context's rate, which is 48 kHz unless
-            // the WebView refused it and gave its own.
+            // Decoding fills a buffer at the file's own rate, then resamples it
+            // to the context's rate (48 kHz unless the WebView refused it and
+            // gave its own); the budget counts both.
             let rate = context
                 .as_ref()
                 .map_or(SAMPLE_RATE as f32, |c| c.sample_rate());
-            if let Some(bound) = bound.filter(|bound| {
-                !thiscord_frontend::soundboard::decodable(bound.seconds, bound.channels, rate)
-            }) {
+            if let Some(bound) =
+                bound.filter(|bound| !thiscord_frontend::soundboard::decodable(*bound, rate))
+            {
                 reading.set(false);
                 file_error.set(if bound.channels > 2 {
                     crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into()
                 } else {
-                    crate::i18n::t("This recording is too long to trim on this device. Choose a shorter one.").into()
+                    crate::i18n::t("This recording is too large to trim here. Choose a shorter one, or save it at a lower sample rate.").into()
                 });
                 audio.set_value(context);
                 return;
@@ -666,15 +669,30 @@ pub(super) fn AddSound(
                     <div class="sound-trim-scale" aria-hidden="true"><span>{move || seconds(0)}</span><span>{move || seconds(duration())}</span></div>
                     <div class="sound-trim-sliders">
                         <label class="sound-slider"><span>{move || crate::i18n::t("Start")}</span>
-                            <input type="range" min="0" max=move || duration().to_string() step=STEP_MS.to_string()
+                            // Any millisecond, so limits between 100 ms steps are reachable;
+                            // the keys still step 100 ms (`slider_key`).
+                            <input type="range" min="0" max=move || duration().to_string() step="1"
                                 prop:value=move || selection.get().start.to_string() aria-valuetext=move || seconds(selection.get().start)
-                                on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
+                                on:keydown=move |e: leptos::ev::KeyboardEvent| {
+                                    let s = selection.get_untracked();
+                                    if let Some(value) = slider_key(&e.key(), s.start, 0, duration().saturating_sub(MIN_CLIP_MS)) {
+                                        e.prevent_default(); stop(); selection.update(|s| *s = s.beginning_at(value, duration()));
+                                    }
+                                }
+                                on:input=move |e| { stop(); let value = slider_snap(event_target_value(&e).parse().unwrap_or(0), 0, duration().saturating_sub(MIN_CLIP_MS)); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
                             <output aria-hidden="true">{move || seconds(selection.get().start)}</output></label>
                         <label class="sound-slider"><span>{move || crate::i18n::t("End")}</span>
                             // Only the ends the selection allows (0.3–5 s after Start).
-                            <input type="range" min=move || selection.get().end_range(duration()).0.to_string() max=move || selection.get().end_range(duration()).1.to_string() step=STEP_MS.to_string()
+                            <input type="range" min=move || selection.get().end_range(duration()).0.to_string() max=move || selection.get().end_range(duration()).1.to_string() step="1"
                                 prop:value=move || selection.get().end.to_string() aria-valuetext=move || seconds(selection.get().end)
-                                on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.ending_at(value, duration())); }/>
+                                on:keydown=move |e: leptos::ev::KeyboardEvent| {
+                                    let s = selection.get_untracked();
+                                    let (min, max) = s.end_range(duration());
+                                    if let Some(value) = slider_key(&e.key(), s.end, min, max) {
+                                        e.prevent_default(); stop(); selection.update(|s| *s = s.ending_at(value, duration()));
+                                    }
+                                }
+                                on:input=move |e| { stop(); let (min, max) = selection.get_untracked().end_range(duration()); let value = slider_snap(event_target_value(&e).parse().unwrap_or(0), min, max); selection.update(|s| *s = s.ending_at(value, duration())); }/>
                             <output aria-hidden="true">{move || seconds(selection.get().end)}</output></label>
                     </div>
                     <div class="sound-trim-actions">

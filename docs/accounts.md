@@ -479,7 +479,12 @@ they are still its own, and stops the desktop loopback only while it is still th
 newest attempt, so a cancelled or superseded attempt never disturbs a newer one.
 A wrong password stays in
 the dialog as "That password isn’t right. Try again." with the field cleared and
-refocused. Passwords are only held in the dialog's signal until it closes.
+refocused. The backend answers a wrong password and an ended session with the same
+401, so on a 401 the dialog asks for the current account (`AccountRequest::Current`):
+if that is refused too, the session itself ended (signed out or revoked elsewhere),
+and the dialog says "You’re signed out on this device, so this can’t be confirmed.
+Sign in again, then try the change once more." instead of blaming the password.
+Passwords are only held in the dialog's signal until it closes.
 When the dialog closes (confirmed or cancelled), focus returns to the control that
 asked for it once that control is enabled again, even though the browser had
 already moved focus into the dialog or dropped it while the action was busy. If

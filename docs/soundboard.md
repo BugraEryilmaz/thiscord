@@ -56,11 +56,16 @@ checked against FFmpeg (the decoder behind Chromium and WebView2) on a crafted
 corpus with conflicting STREAMINFO rates and channels, an OpusHead channel count
 over mono packets, a Vorbis header rate and the WAV cases above: every file was
 either refused or bounded at or above what FFmpeg decoded. The file is
-decoded only when the format is recognised and its decoded size, length × channels
-× the `AudioContext`'s output rate (decoding resamples to it: 48 kHz, unless the
-WebView refuses that rate and picks its own), is at most `MAX_DECODED_SAMPLES`, ten
-stereo minutes at 48 kHz (about 230 MB of float PCM); longer recordings and ones with
-too many channels are refused with a message. An
+decoded only when the format is recognised and the float PCM the WebView holds while
+decoding fits `MAX_DECODED_SAMPLES` (`soundboard::decodable`). A WebView decodes into a
+buffer at the file's own rate and then resamples it into a second one at the
+`AudioContext`'s rate (48 kHz, unless the WebView refuses that rate and picks its own),
+so both count: (the file's frames at its own rate + its length × the context's rate) ×
+channels, where the preflight bounds the frames too (`bound::Bound::frames`). The
+budget is ten stereo minutes decoded at 48 kHz and kept at 48 kHz, about 460 MB at the
+peak; a stereo 192 kHz file is therefore limited to about four minutes. Longer
+recordings, high-rate ones that would exceed it, and ones with too many channels are
+refused with a message. An
 unknown format is not decoded: up to 1 MiB it can still be added as it is (no preview or
 trimming), otherwise the dialog asks for a WAV, MP3, Ogg (Vorbis or Opus) or FLAC
 file. The
@@ -68,8 +73,14 @@ decoded length is checked again afterwards. Name and emoji problems are explaine
 under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
-sets the length (0.3–5 seconds, 100 ms steps; its range is exactly the ends the
-selection allows, so assistive technology reports real limits). Once a file is picked, clicks outside the
+sets where the clip ends, between 0.3 and 5 seconds after its start (and never past
+the end of the file). Both sliders work in milliseconds: their ranges are exactly the
+ends the selection allows, so assistive technology reports real limits even when a
+limit falls between 100 ms steps. Arrow keys move by 100 ms and Page Up/Down by 1 s,
+clamped to the limits; Home/End reach them exactly (`soundboard::slider_key`).
+Dragging snaps to 100 ms, or to a limit within 50 ms of it (`slider_snap`), and the
+value is read out with as many decimals as it needs, so a limit such as 3.27 s is
+never rounded to a value the slider cannot take (`decimals`). Once a file is picked, clicks outside the
 dialog no longer close it. The waveform is also a **Move clip** slider for the
 keyboard: arrow keys move the whole clip by 0.1 s, Page Up/Down by 1 s, Home/End to
 either end, keeping its length. **Preview clip** plays exactly what will be
@@ -148,8 +159,8 @@ Playback timing and the minimum display time are separate rules:
   stored without locks or allocation when the callback starts mixing a clip and
   cleared when it ends, when the listener deafens or when the output closes). The
   roster maps those tags to the players (`native_soundboard::Mixing`), so it follows
-  the mixer itself. The browser records `(account, start, end)` in
-  `soundboard::Activity` once the `AudioBuffer` source has started, on the
+  the mixer itself. The browser records each play (who, its end, and how long it stays
+  shown) in `soundboard::Activity` once the `AudioBuffer` source has started, on the
   context's own clock (`AudioContext.currentTime`, which stands still while the
   context is suspended or interrupted, so a clip that pauses and resumes stays lit
   exactly as long as it plays, and nobody is shown while the context is not
@@ -167,8 +178,10 @@ Playback timing and the minimum display time are separate rules:
   tags it started in a small ring (`clips::started`), so a clip discarded unplayed
   (the listener deafened before the next callback) is never held, and deafening or
   closing the output clears the ring at once (`native_soundboard::Mixing::held_short`).
-  The desktop measures the hold from when the mixer accepted the clip, which starts
-  at the next device callback (about 10 ms later at most).
+  The desktop holds a short clip for 500 ms from the first roster poll that sees the
+  mixer started it (`native_soundboard::Play::held`), so the poll after one that ran
+  between acceptance and the first device callback still catches it; the hold never
+  lasts past a second after acceptance, since polls come every 500 ms.
   In the browser (`Activity::shown`) each play keeps its own "shown until" time,
   which a deafen brings back to the clip's end (`Activity::deafen`, called from the
   call's gain update, not only from a roster refresh), so the hold never returns

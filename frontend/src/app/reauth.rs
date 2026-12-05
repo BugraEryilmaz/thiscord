@@ -12,6 +12,7 @@ use thiscord_shared::{
 };
 
 const WRONG_PASSWORD: &str = "That password isn’t right. Try again.";
+const SESSION_ENDED: &str = "You’re signed out on this device, so this can’t be confirmed. Sign in again, then try the change once more.";
 
 #[component]
 pub(super) fn Host(ui: Ui) -> impl IntoView {
@@ -97,6 +98,21 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                 token.as_deref(),
             )
             .await;
+            // The server answers a wrong password and a session that ended
+            // the same way (401); ask whether the session is still signed in
+            // to tell them apart.
+            let ended = match &result {
+                Err(refusal) if refusal.code == Some(ErrorCode::Unauthorized) => {
+                    client::send_once::<_, AccountResponse>(
+                        ACCOUNT_PATH,
+                        &AccountRequest::Current,
+                        token.as_deref(),
+                    )
+                    .await
+                    .is_err_and(|current| current.code == Some(ErrorCode::Unauthorized))
+                }
+                _ => false,
+            };
             if round.try_get_value() != Some(mine) {
                 return;
             }
@@ -106,8 +122,12 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                 Err(refusal) => {
                     password.set(String::new());
                     // A wrong password is the usual case: say so plainly,
-                    // without the request id other refusals carry.
-                    error.set(if refusal.code == Some(ErrorCode::Unauthorized) {
+                    // without the request id other refusals carry. A session
+                    // that ended cannot be confirmed: say what to do instead;
+                    // the change and its draft stay where they are.
+                    error.set(if ended {
+                        SESSION_ENDED.into()
+                    } else if refusal.code == Some(ErrorCode::Unauthorized) {
                         WRONG_PASSWORD.into()
                     } else {
                         refusal.message

@@ -171,19 +171,12 @@ fn huddle_name(huddle: u8) -> String {
     }
 }
 
-#[component]
-fn SpeakerOffIcon() -> impl IntoView {
-    view! {
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="m23 9-6 6"/><path d="m17 9 6 6"/>
-        </svg>
-    }
-}
-
 const MIC_OFF: &str = "m3 3 18 18M9 9v3a3 3 0 0 0 5 2M15 9V5a3 3 0 0 0-5-2M5 10v2a7 7 0 0 0 12 5M19 10v2M12 19v3M8 22h8";
+/// "Can't hear you": the speaker-off the voice list shows for other huddles.
+const SPEAKER_OFF: &str = "M3 9h4l5-4v14l-5-4H3V9Zm13 0 6 6M16 15l6-6";
 const DEAFEN: &str = "m3 3 18 18M3 14v-3a9 9 0 0 1 1-4M8 3a9 9 0 0 1 13 8v3M3 13h4v8H5a2 2 0 0 1-2-2v-6ZM17 13h4v5M17 17v4h2";
 
-/// Muted and deafened marks, the same glyphs as the main window's voice list.
+/// Speaker-off, muted and deafened marks, the same glyphs as the main window’s voice list.
 #[component]
 fn StrokeIcon(path: &'static str) -> impl IntoView {
     view! {
@@ -273,7 +266,7 @@ fn OverlayRow(
                 // Marks combine: mute/deafen stay visible for people in other huddles.
                 <Show when=move || get(|p| !p.audible || p.soundboard || p.deafened || p.muted || p.speaking)>
                     <span class="overlay-status" aria-hidden="true">
-                        <Show when=move || !get(|p| p.audible)><span class="overlay-icon"><SpeakerOffIcon/></span></Show>
+                        <Show when=move || !get(|p| p.audible)><span class="overlay-icon"><StrokeIcon path=SPEAKER_OFF/></span></Show>
                         <Show when=move || get(|p| p.soundboard)><span class="overlay-icon overlay-note"><NoteIcon/></span></Show>
                         <Show when=move || get(|p| p.deafened)><span class="overlay-icon"><StrokeIcon path=DEAFEN/></span></Show>
                         <Show when=move || get(|p| p.muted && !p.deafened)><span class="overlay-icon"><StrokeIcon path=MIC_OFF/></span></Show>

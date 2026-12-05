@@ -58,13 +58,35 @@ struct Mixing {
 }
 
 /// A clip the mixer accepted: its tag, who played it, when it was accepted
-/// (it starts at the next device callback) and how long it lasts, in ms.
+/// (it starts at the next device callback), how long it lasts, and when a
+/// status poll first saw that the mixer had started it, in ms.
 #[derive(Clone, Copy)]
 struct Play {
     tag: u64,
     account: AccountId,
     accepted: u64,
     duration: u64,
+    seen: Option<u64>,
+}
+
+impl Play {
+    /// The minimum display time for a sound shorter than the voice list's
+    /// refresh: once the mixer has started it (`started`), it stays shown
+    /// until 500 ms after the first poll that saw it started, so the poll
+    /// after the one that missed it still catches it, even when a poll fell
+    /// between acceptance and the first device callback. Never later than a
+    /// second after acceptance (a poll comes every 500 ms), and never once the
+    /// mixer forgot it (a deafen or a closed output clears `started`).
+    fn held(&mut self, started: bool, now: u64) -> bool {
+        if self.duration >= SHORT_HOLD_MS
+            || !started
+            || now >= self.accepted.saturating_add(2 * SHORT_HOLD_MS)
+        {
+            return false;
+        }
+        let seen = *self.seen.get_or_insert(now);
+        now < seen.saturating_add(SHORT_HOLD_MS)
+    }
 }
 
 impl Mixing {
@@ -94,16 +116,24 @@ impl Mixing {
     fn playing(&self) -> Vec<AccountId> {
         self.who(|slots, play| clips::tags(slots).contains(&play.tag))
     }
-    /// The minimum display time: a sound shorter than the voice list's refresh
-    /// that the mixer actually started (`clips::started`, so never one it
-    /// discarded, and never past a deafen) stays shown until 500 ms after it
-    /// was accepted.
-    fn held_short(&self, now: u64) -> Vec<AccountId> {
-        self.who(|slots, play| {
-            play.duration < SHORT_HOLD_MS
-                && now < play.accepted.saturating_add(SHORT_HOLD_MS)
-                && clips::started(slots, play.tag)
-        })
+    /// The minimum display time ([`Play::held`]) for sounds the mixer
+    /// actually started (`clips::started`, so never one it discarded, and
+    /// never past a deafen).
+    fn held_short(&mut self, now: u64) -> Vec<AccountId> {
+        let Some(slots) = self.slots.clone() else {
+            return Vec::new();
+        };
+        let mut held: Vec<AccountId> = self
+            .players
+            .iter_mut()
+            .filter_map(|play| {
+                let started = clips::started(&slots, play.tag);
+                play.held(started, now).then_some(play.account)
+            })
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
     }
 }
 
@@ -140,6 +170,7 @@ impl SoundboardState {
                             account,
                             accepted: now(),
                             duration,
+                            seen: None,
                         },
                     );
                 }
@@ -158,7 +189,7 @@ impl SoundboardState {
     /// refresh, held until 500 ms after they started.
     pub fn shown(&self) -> Vec<AccountId> {
         let now = now();
-        let Ok(mixing) = self.mixing.lock() else {
+        let Ok(mut mixing) = self.mixing.lock() else {
             return Vec::new();
         };
         let mut shown = mixing.playing();
@@ -486,4 +517,40 @@ async fn fetch(client: reqwest::Client, url: String, token: String) -> Result<Cl
     decode_pcm(&body)
         .map(Clip::from)
         .ok_or_else(|| "invalid_pcm".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(duration: u64) -> Play {
+        Play {
+            tag: 1,
+            account: serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap(),
+            accepted: 1_000,
+            duration,
+            seen: None,
+        }
+    }
+
+    #[test]
+    fn a_short_clip_is_caught_by_the_poll_after_one_that_missed_it() {
+        // Accepted at 1000 ms; a poll at 1005 ms comes before the first device
+        // callback, so the mixer has not started it yet.
+        let mut short = play(200);
+        assert!(!short.held(false, 1_005));
+        // It played from about 1010 to 1210 ms. The next poll, at 1505 ms, is
+        // past 500 ms after acceptance but still sees it.
+        assert!(short.held(true, 1_505));
+        assert!(short.held(true, 1_900));
+        assert!(!short.held(true, 2_005));
+        // Never a second after acceptance, however late the first poll.
+        let mut late = play(200);
+        assert!(!late.held(true, 2_000));
+        // Not once the mixer forgot it (deafened), nor a long sound.
+        let mut forgotten = play(200);
+        assert!(forgotten.held(true, 1_100));
+        assert!(!forgotten.held(false, 1_200));
+        assert!(!play(800).held(true, 1_100));
+    }
 }

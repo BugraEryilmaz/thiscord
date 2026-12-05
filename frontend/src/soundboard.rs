@@ -96,18 +96,20 @@ impl Activity {
     }
 }
 
-/// Most audio the trimmer lets the WebView decode, in decoded samples (frames
-/// at the decoder's output rate times channels): ten stereo minutes at 48 kHz,
-/// about 230 MB of float PCM.
-pub const MAX_DECODED_SAMPLES: f64 = 600.0 * 2.0 * 48_000.0;
+/// Most float samples the trimmer lets the WebView hold while decoding. A
+/// WebView decodes into a buffer at the file's own rate and then resamples it
+/// into a second one at the `AudioContext`'s rate, so both count: ten stereo
+/// minutes decoded at 48 kHz and kept at 48 kHz, about 460 MB at the peak.
+pub const MAX_DECODED_SAMPLES: f64 = 2.0 * 600.0 * 2.0 * 48_000.0;
 
-/// Whether a recording of at most `seconds` with `channels`, decoded to `rate`
-/// (the `AudioContext`'s rate, since decoding resamples to it), fits the
-/// decode budget.
-pub fn decodable(seconds: f64, channels: u16, rate: f32) -> bool {
-    channels > 0
+/// Whether a file with this [`Bound`], decoded for a context at `rate`, fits
+/// the decode budget: its frames at the file's own rate plus its length at
+/// the context's rate, times its channels.
+pub fn decodable(bound: Bound, rate: f32) -> bool {
+    bound.channels > 0
         && rate > 0.0
-        && seconds * f64::from(channels) * f64::from(rate) <= MAX_DECODED_SAMPLES
+        && (bound.frames + bound.seconds * f64::from(rate)) * f64::from(bound.channels)
+            <= MAX_DECODED_SAMPLES
 }
 
 /// Shortest clip the trimmer allows.
@@ -167,6 +169,49 @@ impl Selection {
             start: self.start,
             end: end.clamp(shortest, longest),
         }
+    }
+}
+
+/// A trim slider's next value for a key: arrows move 100 ms, Page Up/Down
+/// 1 s, Home/End to the limits, always within `min..=max`. The sliders take
+/// any millisecond (so a limit between 100 ms steps, such as the end of a
+/// 7.95 s file, is reachable and the value matches the clip), which makes the
+/// browser's own arrow step 1 ms; this keeps keyboard steps useful.
+pub fn slider_key(key: &str, value: u32, min: u32, max: u32) -> Option<u32> {
+    let next = match key {
+        "ArrowLeft" | "ArrowDown" => value.saturating_sub(100),
+        "ArrowRight" | "ArrowUp" => value.saturating_add(100),
+        "PageDown" => value.saturating_sub(1000),
+        "PageUp" => value.saturating_add(1000),
+        "Home" => min,
+        "End" => max,
+        _ => return None,
+    };
+    Some(next.clamp(min, max.max(min)))
+}
+
+/// A dragged trim slider's value: the nearest 100 ms step, or a limit when it
+/// is closer than half a step (limits may fall between steps).
+pub fn slider_snap(value: u32, min: u32, max: u32) -> u32 {
+    let max = max.max(min);
+    if value <= min.saturating_add(50) {
+        return min;
+    }
+    if value.saturating_add(50) >= max {
+        return max;
+    }
+    ((value + 50) / 100 * 100).clamp(min, max)
+}
+
+/// Decimals that show a millisecond position exactly: one on the 100 ms
+/// grid, more for a limit between steps (the end of a 7.95 s file).
+pub fn decimals(ms: u32) -> u8 {
+    if ms.is_multiple_of(100) {
+        1
+    } else if ms.is_multiple_of(10) {
+        2
+    } else {
+        3
     }
 }
 
@@ -272,17 +317,50 @@ mod tests {
     }
 
     #[test]
-    fn the_decode_budget_is_ten_stereo_minutes_at_48_khz() {
-        // Ten stereo minutes at 48 kHz is the budget; a 10-minute 6-channel
-        // file is not.
-        assert!(decodable(600.0, 2, 48_000.0));
-        assert!(decodable(1200.0, 1, 48_000.0));
-        assert!(!decodable(600.0, 6, 48_000.0));
-        assert!(!decodable(1.0, 0, 48_000.0));
-        // A context that runs faster decodes to more samples per second.
-        assert!(decodable(300.0, 2, 96_000.0));
-        assert!(!decodable(600.0, 2, 96_000.0));
-        assert!(!decodable(1.0, 1, 0.0));
+    fn slider_keys_step_100_ms_and_reach_limits_between_steps() {
+        // End of a 7.95 s file with the clip starting at 3 s.
+        let (min, max) = (3_300, 7_950);
+        assert_eq!(slider_key("ArrowRight", 7_900, min, max), Some(7_950));
+        assert_eq!(slider_key("ArrowLeft", 7_950, min, max), Some(7_850));
+        assert_eq!(slider_key("PageUp", 7_000, min, max), Some(7_950));
+        assert_eq!(slider_key("PageDown", 3_900, min, max), Some(3_300));
+        assert_eq!(slider_key("Home", 5_000, min, max), Some(3_300));
+        assert_eq!(slider_key("End", 5_000, min, max), Some(7_950));
+        assert_eq!(slider_key("ArrowLeft", 0, 0, 7_650), Some(0));
+        assert_eq!(slider_key("Tab", 5_000, min, max), None);
+        // Dragging lands on 100 ms steps, or on a limit within half a step.
+        assert_eq!(slider_snap(7_930, min, max), 7_950);
+        assert_eq!(slider_snap(7_880, min, max), 7_900);
+        assert_eq!(slider_snap(3_320, min, max), 3_300);
+        assert_eq!(slider_snap(5_049, min, max), 5_000);
+        // Shown exactly, so the announced value is the clip's end.
+        assert_eq!(
+            (decimals(7_900), decimals(7_950), decimals(7_953)),
+            (1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn the_decode_budget_counts_the_source_and_the_resampled_buffer() {
+        let file = |seconds: f64, rate: f64, channels: u16| Bound {
+            seconds,
+            frames: seconds * rate,
+            channels,
+        };
+        // Ten stereo minutes at 48 kHz, kept at 48 kHz, is the budget.
+        assert!(decodable(file(600.0, 48_000.0, 2), 48_000.0));
+        assert!(decodable(file(1200.0, 48_000.0, 1), 48_000.0));
+        assert!(decodable(file(600.0, 44_100.0, 2), 48_000.0));
+        assert!(!decodable(file(600.0, 48_000.0, 6), 48_000.0));
+        // A high-rate file decodes into a larger buffer before resampling:
+        // five stereo minutes at 192 kHz is over, two and a half are not.
+        assert!(!decodable(file(300.0, 192_000.0, 2), 48_000.0));
+        assert!(decodable(file(150.0, 192_000.0, 2), 48_000.0));
+        // A context that runs faster keeps more samples per second.
+        assert!(decodable(file(300.0, 48_000.0, 2), 96_000.0));
+        assert!(!decodable(file(600.0, 48_000.0, 2), 96_000.0));
+        assert!(!decodable(file(1.0, 48_000.0, 0), 48_000.0));
+        assert!(!decodable(file(1.0, 48_000.0, 1), 0.0));
     }
 
     #[test]

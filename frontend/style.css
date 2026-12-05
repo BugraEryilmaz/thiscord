@@ -88,11 +88,20 @@
   --shadow-2: 0 10px 30px -6px color-mix(in srgb, var(--shadow-ink) 42%, transparent), 0 2px 6px color-mix(in srgb, var(--shadow-ink) 22%, transparent);
   --shadow-3: 0 28px 80px -12px color-mix(in srgb, var(--shadow-ink) 64%, transparent), 0 4px 16px color-mix(in srgb, var(--shadow-ink) 28%, transparent);
   --hairline: var(--tint-6);
+  /* The game overlay floats over arbitrary game frames, so its shadows stay
+     dark in every theme to keep labels legible on bright scenes. */
+  --overlay-text-shadow: 0 1px 2px var(--shadow-ink);
+  --overlay-lift: 0 2px 5px color-mix(in srgb, var(--shadow-ink) 53%, transparent);
+  --overlay-chip-shadow: 0 1px 4px color-mix(in srgb, var(--shadow-ink) 40%, transparent);
+  --overlay-edge-shadow: 0 0 4px color-mix(in srgb, var(--shadow-ink) 53%, transparent);
   --brand-soft: color-mix(in srgb, var(--color-brand) 16%, transparent);
   --brand-ink: color-mix(in srgb, var(--color-brand) 45%, var(--color-white));
   --success-ink: color-mix(in srgb, var(--color-success) 45%, var(--color-white));
   --speaking-ink: color-mix(in srgb, var(--color-speaking) 45%, var(--color-white));
   --soundboard-ink: color-mix(in srgb, var(--color-soundboard) 50%, var(--color-white));
+  /* The sound ring's outer edge: toward the strongest text color, so it keeps
+     3:1 against light surfaces (darker cyan) as well as dark ones (paler cyan). */
+  --soundboard-ring: color-mix(in srgb, var(--color-soundboard) 60%, var(--color-white));
   --warning-ink: color-mix(in srgb, var(--color-warning) 45%, var(--color-white));
   --danger-ink: color-mix(in srgb, var(--color-danger) 55%, var(--color-white));
 }
@@ -502,13 +511,13 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
   display: grid; place-items: center; flex: 0 0 48px; height: 48px;
   border: 3px solid color-mix(in srgb, var(--color-muted) 55%, transparent); border-radius: 50%; background: var(--color-raised);
   color: var(--color-white); font-size: 21px; font-weight: 700;
-  box-shadow: 0 2px 5px #0008;
+  box-shadow: var(--overlay-lift);
 }
 .overlay-label {
   display: flex; align-items: center; gap: 8px; min-width: 0;
   padding: 5px 10px; margin-left: 8px; border-radius: 5px;
   background: color-mix(in srgb, var(--color-popover) 90%, transparent); color: color-mix(in srgb, var(--color-content) 55%, var(--color-muted)); font-size: 14px; font-weight: 600;
-  text-shadow: 0 1px 2px #000;
+  text-shadow: var(--overlay-text-shadow);
 }
 .overlay-self { width: 268px; pointer-events: auto; }
 .overlay-actions { display: flex; gap: 4px; position: absolute; left: 56px; right: 0; height: 100%; align-items: center; opacity: 0; pointer-events: none; }
@@ -534,7 +543,7 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-group { display: flex; flex-direction: column; align-items: inherit; gap: 10px; max-width: 100%; }
 .overlay-bottom .overlay-group { flex-direction: column-reverse; }
 .overlay-away-group { gap: 4px; }
-.overlay-group-head { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-popover) 88%, transparent); color: color-mix(in srgb, var(--huddle) 45%, var(--color-white)); font-size: 12px; font-weight: 700; text-shadow: 0 1px 2px #000; box-shadow: 0 1px 4px #0006; }
+.overlay-group-head { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-popover) 88%, transparent); color: color-mix(in srgb, var(--huddle) 45%, var(--color-white)); font-size: 12px; font-weight: 700; text-shadow: var(--overlay-text-shadow); box-shadow: var(--overlay-chip-shadow); }
 .overlay-bottom .overlay-group-head { order: 1; }
 /* The count follows the rows it summarizes in either direction. */
 .overlay-bottom .overlay-group .overlay-more { order: -1; }
@@ -931,9 +940,9 @@ html:has(.notification-window), body:has(.notification-window) { margin: 0; back
 .voice-avatar { display: flex; flex-shrink: 0; border: 2px solid transparent; border-radius: 50%; transition: border-color .12s, box-shadow .12s; }
 .voice-speaking .voice-avatar { border-color: var(--color-speaking); box-shadow: 0 0 8px color-mix(in srgb, var(--color-speaking) 27%, transparent); }
 .voice-speaking .voice-person { color: var(--speaking-ink); }
-.voice-soundboard .voice-avatar { border-color: var(--color-soundboard); box-shadow: 0 0 0 1px var(--color-soundboard), 0 0 10px color-mix(in srgb, var(--color-soundboard) 55%, transparent); }
+.voice-soundboard .voice-avatar { border-color: var(--color-soundboard); box-shadow: 0 0 0 1px var(--soundboard-ring), 0 0 10px color-mix(in srgb, var(--color-soundboard) 55%, transparent); }
 .voice-soundboard .voice-person { color: var(--soundboard-ink); }
-.voice-speaking.voice-soundboard .voice-avatar { border-color: var(--color-speaking); box-shadow: 0 0 0 2px var(--color-soundboard), 0 0 10px color-mix(in srgb, var(--color-soundboard) 45%, transparent); }
+.voice-speaking.voice-soundboard .voice-avatar { border-color: var(--color-speaking); box-shadow: 0 0 0 2px var(--soundboard-ring), 0 0 10px color-mix(in srgb, var(--color-soundboard) 45%, transparent); }
 .soundboard-playing { display: inline-flex; flex-shrink: 0; color: var(--soundboard-ink); }
 .soundboard-playing { align-self: center; margin-left: -2px; line-height: 0; }
 .soundboard-playing svg { width: 16px; height: 16px; stroke-width: 2.25; }
@@ -1815,8 +1824,8 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 /* Overlay: your group's rail while split, and summaries when other huddles
    would not fit in the window (voice_overlay::roster mirrors these heights). */
 .overlay-own-group { position: relative; }
-.overlay-own-group::before { content: ""; position: absolute; top: 6px; bottom: 6px; left: -4px; width: 3px; border-radius: 2px; background: var(--huddle); box-shadow: 0 0 4px #0008; }
+.overlay-own-group::before { content: ""; position: absolute; top: 6px; bottom: 6px; left: -4px; width: 3px; border-radius: 2px; background: var(--huddle); box-shadow: var(--overlay-edge-shadow); }
 .overlay-right .overlay-own-group::before { left: auto; right: -4px; }
-.overlay-more { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-popover) 88%, transparent); color: color-mix(in srgb, var(--color-content) 60%, var(--color-muted)); font-size: 12px; font-weight: 600; text-shadow: 0 1px 2px #000; }
+.overlay-more { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-popover) 88%, transparent); color: color-mix(in srgb, var(--color-content) 60%, var(--color-muted)); font-size: 12px; font-weight: 600; text-shadow: var(--overlay-text-shadow); }
 .overlay-group-head { box-sizing: border-box; height: 22px; }
 .overlay-head-count { margin-left: -2px; color: color-mix(in srgb, var(--color-content) 60%, var(--color-muted)); font-weight: 600; }

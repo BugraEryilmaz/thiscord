@@ -20,6 +20,9 @@
 pub struct Bound {
     /// Longest the recording can be, in seconds.
     pub seconds: f64,
+    /// Most sample frames the decoder produces at the file's own rate, before
+    /// any resampling (the buffer a WebView decodes into first).
+    pub frames: f64,
     /// Channels the decoder produces.
     pub channels: u16,
 }
@@ -89,6 +92,7 @@ fn wav(bytes: &[u8]) -> Option<Bound> {
                 let frames = (bytes.len() - body) / usize::from(align);
                 return Some(Bound {
                     seconds: frames as f64 / f64::from(rate),
+                    frames: frames as f64,
                     channels,
                 });
             }
@@ -189,12 +193,14 @@ fn mp3(bytes: &[u8]) -> Option<Bound> {
         }
         next += mp3_header(bytes.get(next..)?)?.length?;
     }
-    let seconds = (0..bytes.len())
-        .filter_map(|at| mp3_header(&bytes[at..]))
-        .map(|frame| f64::from(frame.samples) / f64::from(frame.rate))
-        .sum();
+    let (mut seconds, mut frames) = (0.0, 0.0);
+    for frame in (0..bytes.len()).filter_map(|at| mp3_header(&bytes[at..])) {
+        seconds += f64::from(frame.samples) / f64::from(frame.rate);
+        frames += f64::from(frame.samples);
+    }
     Some(Bound {
         seconds,
+        frames,
         channels: 2,
     })
 }
@@ -217,17 +223,19 @@ fn flac(bytes: &[u8]) -> Option<Bound> {
     if rate == 0 {
         return None;
     }
-    let (mut seconds, mut most) = (0.0, channels);
+    let (mut seconds, mut frames, mut most) = (0.0, 0.0, channels);
     for frame in (0..bytes.len().saturating_sub(1))
         .filter(|&at| bytes[at] == 0xFF && bytes[at + 1] & 0xFE == 0xF8)
         .filter_map(|at| flac_frame(&bytes[at..]))
     {
         let own = frame.rate.filter(|&own| own > 0).unwrap_or(rate);
         seconds += f64::from(frame.block) / f64::from(own.min(rate));
+        frames += f64::from(frame.block);
         most = most.max(frame.channels);
     }
     Some(Bound {
         seconds,
+        frames,
         channels: most,
     })
 }
@@ -362,7 +370,7 @@ fn ogg(bytes: &[u8]) -> Option<Bound> {
     if channels == 0 {
         return None;
     }
-    let mut seconds = 0.0;
+    let (mut seconds, mut frames) = (0.0, 0.0);
     for at in 0..bytes.len().saturating_sub(27) {
         if &bytes[at..at + 4] != b"OggS" {
             continue;
@@ -374,18 +382,22 @@ fn ogg(bytes: &[u8]) -> Option<Bound> {
             return None;
         }
         for packet in packets {
-            seconds += match vorbis {
+            let (rate, count) = match vorbis {
                 // Header packets have an odd type byte.
                 Some((rate, long)) if packet.first().is_some_and(|b| b & 1 == 0) => {
-                    f64::from(long / 2) / f64::from(rate)
+                    (rate, f64::from(long / 2))
                 }
-                Some(_) => 0.0,
-                None => opus_ms(packet) / 1000.0,
+                Some(_) => continue,
+                // Opus always decodes at 48 kHz.
+                None => (48_000, opus_ms(packet) * 48.0),
             };
+            seconds += count / f64::from(rate);
+            frames += count;
         }
     }
     Some(Bound {
         seconds,
+        frames,
         channels: u16::from(channels),
     })
 }
@@ -507,6 +519,7 @@ mod tests {
             bound(&bytes),
             Some(Bound {
                 seconds: 1.0,
+                frames: 48_000.0,
                 channels: 1
             })
         );
@@ -555,6 +568,7 @@ mod tests {
             bound(&extensible(1)),
             Some(Bound {
                 seconds: 1.0,
+                frames: 48_000.0,
                 channels: 6
             })
         );
@@ -632,6 +646,7 @@ mod tests {
         let expected = 10.0 * 4096.0 / 44_100.0;
         assert!(close(&bytes, expected));
         assert_eq!(bound(&bytes).unwrap().channels, 2);
+        assert_eq!(bound(&bytes).unwrap().frames, 40_960.0);
         // A sync code without a matching CRC is not a frame.
         bytes.extend([0xFF, 0xF8, 0xC0, 0x18, 0x00, 0x00]);
         assert!(close(&bytes, expected));
@@ -650,6 +665,8 @@ mod tests {
         }
         assert!(close(&bytes, expected + 10.0 * 4096.0 / 8_000.0));
         assert_eq!(bound(&bytes).unwrap().channels, 6);
+        // The decoder's own buffer holds every block, whatever the rate.
+        assert_eq!(bound(&bytes).unwrap().frames, 81_920.0);
         // A frame stating a higher rate still counts at STREAMINFO's.
         let mut header = vec![0xFF, 0xF8, 0xCB, 0x18, 20];
         header.push(crc8(&header));
@@ -680,6 +697,8 @@ mod tests {
         bytes.extend(page(0, 7, &[&[0xFB, 6, 0]]));
         assert!(close(&bytes, 1.12));
         assert_eq!(bound(&bytes).unwrap().channels, 2);
+        // Opus always decodes at 48 kHz.
+        assert!((bound(&bytes).unwrap().frames - 1.12 * 48_000.0).abs() < 1e-6);
         // A page cut short is not a page.
         let mut cut = page(0, 7, &audio);
         cut.truncate(cut.len() - 1);
