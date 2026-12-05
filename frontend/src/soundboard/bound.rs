@@ -1,16 +1,32 @@
-//! An upper bound on how much audio a file can decode to, read from the
-//! compressed frames themselves rather than from a header's or the WebView's
-//! estimate (a variable-bitrate MP3 without a seek header, or a crafted file,
-//! can claim minutes while holding hours).
+//! What a picked file can decode to, read from the compressed frames themselves
+//! rather than from a header's or the WebView's estimate (a variable-bitrate MP3
+//! without a seek header, or a crafted file, can claim minutes while holding
+//! hours).
 //!
-//! Every format's decoder emits at most one frame or packet per position where
-//! a valid frame header starts. Counting the samples of *every* such position,
-//! including ones a decoder would skip as false matches, therefore over-counts
-//! slightly but can never under-count, however the file is built.
+//! The format is decided the way a decoder decides it, from the start of the
+//! file only: a WAV, FLAC or Ogg signature at offset 0 (Ogg also needs its codec
+//! header in the first packet of the first page), or a chain of MPEG audio
+//! frames right at the start or right after the ID3v2 tags. Anything else,
+//! including an ID3 tag followed by other audio (such as AAC) and an Ogg file
+//! with more than one logical stream, is unknown and never decoded.
+//!
+//! Within a recognised format, every decoder emits at most one frame or packet
+//! per position where a valid frame header starts. Counting the samples of
+//! *every* such position, including ones a decoder would skip as false matches,
+//! therefore over-counts slightly but never under-counts.
 
-/// Longest the recording can decode to, in seconds; `None` for formats this
-/// does not understand (the caller then treats the length as unknown).
-pub fn longest_seconds(bytes: &[u8]) -> Option<f64> {
+/// Upper bound on what a file decodes to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bound {
+    /// Longest the recording can be, in seconds.
+    pub seconds: f64,
+    /// Channels the decoder produces.
+    pub channels: u16,
+}
+
+/// `None` for formats this does not recognise with certainty (the caller then
+/// treats the length as unknown and does not decode).
+pub fn bound(bytes: &[u8]) -> Option<Bound> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return wav(bytes);
     }
@@ -20,15 +36,12 @@ pub fn longest_seconds(bytes: &[u8]) -> Option<f64> {
     if bytes.starts_with(b"OggS") {
         return ogg(bytes);
     }
-    if bytes.starts_with(b"ID3") || mp3_header(bytes).is_some() {
-        return Some(mp3(bytes));
-    }
-    None
+    mp3(bytes)
 }
 
 /// Uncompressed WAV: every byte after the `data` chunk header is at most
 /// `1 / block_align` of a frame, whatever the chunk claims its size is.
-fn wav(bytes: &[u8]) -> Option<f64> {
+fn wav(bytes: &[u8]) -> Option<Bound> {
     let mut at = 12usize;
     let mut format = None;
     while let Some(header) = bytes.get(at..at.checked_add(8)?) {
@@ -38,19 +51,31 @@ fn wav(bytes: &[u8]) -> Option<f64> {
             b"fmt " => {
                 let fmt = bytes.get(body..body + 16)?;
                 let tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
                 let rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
                 let align = u16::from_le_bytes([fmt[12], fmt[13]]);
-                // PCM, IEEE float or extensible (which wraps one of them);
-                // compressed WAV codecs are not bounded by their byte count.
-                if !matches!(tag, 1 | 3 | 0xFFFE) || rate == 0 || align == 0 {
+                // Extensible wraps another format, named by the first two
+                // bytes of its sub-format GUID.
+                let tag = if tag == 0xFFFE {
+                    let sub = bytes.get(body + 24..body + 26)?;
+                    u16::from_le_bytes([sub[0], sub[1]])
+                } else {
+                    tag
+                };
+                // PCM or IEEE float only; compressed WAV codecs are not
+                // bounded by their byte count.
+                if !matches!(tag, 1 | 3) || rate == 0 || align == 0 || channels == 0 {
                     return None;
                 }
-                format = Some((rate, align));
+                format = Some((rate, align, channels));
             }
             b"data" => {
-                let (rate, align) = format?;
+                let (rate, align, channels) = format?;
                 let frames = (bytes.len() - body) / usize::from(align);
-                return Some(frames as f64 / f64::from(rate));
+                return Some(Bound {
+                    seconds: frames as f64 / f64::from(rate),
+                    channels,
+                });
             }
             _ => {}
         }
@@ -59,18 +84,24 @@ fn wav(bytes: &[u8]) -> Option<f64> {
     None
 }
 
-/// Samples and sample rate of the MPEG audio frame header at the start of
-/// `bytes`. Free-format frames (bitrate index 0) count too: their length is
-/// unknown, but the bound does not need it.
-fn mp3_header(bytes: &[u8]) -> Option<(u32, u32)> {
+/// An MPEG audio frame header: samples, sample rate and frame length in
+/// bytes (`None` for free-format frames, whose length is not in the header).
+struct Frame {
+    samples: u32,
+    rate: u32,
+    length: Option<usize>,
+}
+
+fn mp3_header(bytes: &[u8]) -> Option<Frame> {
     let [a, b, c, ..] = *bytes else { return None };
     if a != 0xFF || b & 0xE0 != 0xE0 {
         return None;
     }
     let version = (b >> 3) & 3; // 0: 2.5, 1: reserved, 2: MPEG-2, 3: MPEG-1
     let layer = (b >> 1) & 3; // 0: reserved, 1: III, 2: II, 3: I
+    let bitrate_index = usize::from(c >> 4);
     let rate_index = (c >> 2) & 3;
-    if version == 1 || layer == 0 || c >> 4 == 15 || rate_index == 3 {
+    if version == 1 || layer == 0 || bitrate_index == 15 || rate_index == 3 {
         return None;
     }
     let base = [44_100, 48_000, 32_000][usize::from(rate_index)];
@@ -84,23 +115,86 @@ fn mp3_header(bytes: &[u8]) -> Option<(u32, u32)> {
         (1, 2 | 0) => 576,
         _ => 1152,
     };
-    Some((samples, rate))
+    // kbit/s by (version, layer); index 0 is free format.
+    let kbps: [u32; 15] = match (version == 3, layer) {
+        (true, 3) => [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+        ],
+        (true, 2) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+        ],
+        (true, _) => [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ],
+        (false, 3) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+        ],
+        (false, _) => [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    };
+    let padding = u32::from((c >> 1) & 1);
+    let bits = kbps[bitrate_index] * 1000;
+    let length = (bits > 0).then(|| {
+        if layer == 3 {
+            (12 * bits / rate + padding) * 4
+        } else {
+            samples / 8 * bits / rate + padding
+        }
+    });
+    Some(Frame {
+        samples,
+        rate,
+        length: length.map(|l| l as usize),
+    })
 }
 
-fn mp3(bytes: &[u8]) -> f64 {
-    (0..bytes.len())
+/// Frames in a row that make a file MP3, as decoders require before they
+/// trust a sync word.
+const MP3_CHAIN: usize = 3;
+
+/// MP3: ID3v2 tags (skipped by their own sizes), then a chain of frames that
+/// each start where the previous one ends. The bound counts every frame header
+/// anywhere in the file.
+fn mp3(bytes: &[u8]) -> Option<Bound> {
+    let mut at = 0usize;
+    while bytes.get(at..)?.starts_with(b"ID3") {
+        let tag = bytes.get(at..at + 10)?;
+        if tag[6..10].iter().any(|b| b & 0x80 != 0) {
+            return None;
+        }
+        let size = tag[6..10]
+            .iter()
+            .fold(0usize, |size, b| (size << 7) | usize::from(*b));
+        let footer = if tag[5] & 0x10 != 0 { 10 } else { 0 };
+        at += 10 + size + footer;
+    }
+    let mut next = at;
+    for _ in 0..MP3_CHAIN {
+        if next == bytes.len() && next > at {
+            break; // a short file that ends right after its last frame
+        }
+        next += mp3_header(bytes.get(next..)?)?.length?;
+    }
+    let seconds = (0..bytes.len())
         .filter_map(|at| mp3_header(&bytes[at..]))
-        .map(|(samples, rate)| f64::from(samples) / f64::from(rate))
-        .sum()
+        .map(|frame| f64::from(frame.samples) / f64::from(frame.rate))
+        .sum();
+    Some(Bound {
+        seconds,
+        channels: 2,
+    })
 }
 
 /// FLAC: the sum of the block sizes of every frame header with a valid sync
 /// code and CRC-8, at the stream's own sample rate (decoders reject a header
 /// whose CRC does not match).
-fn flac(bytes: &[u8]) -> Option<f64> {
-    // STREAMINFO is always the first metadata block.
+fn flac(bytes: &[u8]) -> Option<Bound> {
+    // STREAMINFO is always the first metadata block (type 0, 34 bytes).
+    if bytes.get(4)? & 0x7F != 0 || bytes.get(5..8)? != [0, 0, 34] {
+        return None;
+    }
     let info = bytes.get(8..42)?;
     let rate = (u32::from(info[10]) << 12) | (u32::from(info[11]) << 4) | u32::from(info[12] >> 4);
+    let channels = u16::from((info[12] >> 1) & 0x07) + 1;
     if rate == 0 {
         return None;
     }
@@ -109,7 +203,10 @@ fn flac(bytes: &[u8]) -> Option<f64> {
         .filter_map(|at| flac_block(&bytes[at..]))
         .map(u64::from)
         .sum();
-    Some(samples as f64 / f64::from(rate))
+    Some(Bound {
+        seconds: samples as f64 / f64::from(rate),
+        channels,
+    })
 }
 
 /// Block size of the FLAC frame header at the start of `bytes`, if it is one.
@@ -174,26 +271,36 @@ fn crc8(bytes: &[u8]) -> u8 {
     })
 }
 
-/// Ogg Opus or Vorbis: every page, every packet that starts in it. Checksums
-/// are not required, since a decoder that skips them would play the page. Opus packets state their own duration (at most 120 ms);
-/// a Vorbis audio packet yields at most half the long block size.
-fn ogg(bytes: &[u8]) -> Option<f64> {
-    let head = &bytes[..bytes.len().min(4096)];
-    let find = |magic: &[u8]| head.windows(magic.len()).position(|w| w == magic);
-    let vorbis = match (find(b"OpusHead"), find(b"\x01vorbis")) {
-        (Some(_), _) => None,
-        (None, Some(at)) => {
-            // "\x01vorbis", version (4), channels (1), rate (4), three bitrates
-            // (12), then the short and long block sizes as two log2 nibbles.
-            let rate = u32::from_le_bytes(head.get(at + 12..at + 16)?.try_into().ok()?);
-            let long = 1u32 << (head.get(at + 28)? >> 4);
-            if rate == 0 {
-                return None;
-            }
-            Some((rate, long))
+/// Ogg Opus or Vorbis with a single logical stream: the first page must begin
+/// it (BOS) with the codec's identification header as its first packet, and
+/// every page must carry that stream's serial number (a second stream, chained
+/// or multiplexed, could be another codec). Every page and every packet that
+/// starts in it counts; checksums are not required, since a decoder that skips
+/// them would play the page. Opus packets state their own duration (at most
+/// 120 ms); a Vorbis audio packet yields at most half the long block size.
+fn ogg(bytes: &[u8]) -> Option<Bound> {
+    if bytes.get(5)? & 2 == 0 {
+        return None;
+    }
+    let serial = bytes.get(14..18)?;
+    let first = *ogg_page(bytes)?.first()?;
+    let (vorbis, channels) = if first.starts_with(b"OpusHead") {
+        (None, *first.get(9)?)
+    } else if first.starts_with(b"\x01vorbis") {
+        // "\x01vorbis", version (4), channels (1), rate (4), three bitrates
+        // (12), then the short and long block sizes as two log2 nibbles.
+        let rate = u32::from_le_bytes(first.get(12..16)?.try_into().ok()?);
+        let long = 1u32 << (first.get(28)? >> 4);
+        if rate == 0 {
+            return None;
         }
-        (None, None) => return None,
+        (Some((rate, long)), *first.get(11)?)
+    } else {
+        return None;
     };
+    if channels == 0 {
+        return None;
+    }
     let mut seconds = 0.0;
     for at in 0..bytes.len().saturating_sub(27) {
         if &bytes[at..at + 4] != b"OggS" {
@@ -202,6 +309,9 @@ fn ogg(bytes: &[u8]) -> Option<f64> {
         let Some(packets) = ogg_page(&bytes[at..]) else {
             continue;
         };
+        if &bytes[at + 14..at + 18] != serial {
+            return None;
+        }
         for packet in packets {
             seconds += match vorbis {
                 // Header packets have an odd type byte.
@@ -213,7 +323,10 @@ fn ogg(bytes: &[u8]) -> Option<f64> {
             };
         }
     }
-    Some(seconds)
+    Some(Bound {
+        seconds,
+        channels: u16::from(channels),
+    })
 }
 
 /// The starts of the packets that begin on the page at the start of `bytes`
@@ -270,7 +383,16 @@ fn opus_ms(packet: &[u8]) -> f64 {
 mod tests {
     use super::*;
 
-    fn ogg_page_bytes(continued: bool, packets: &[&[u8]]) -> Vec<u8> {
+    fn seconds(bytes: &[u8]) -> Option<f64> {
+        bound(bytes).map(|bound| bound.seconds)
+    }
+
+    fn close(bytes: &[u8], expected: f64) -> bool {
+        seconds(bytes).is_some_and(|seconds| (seconds - expected).abs() < 1e-9)
+    }
+
+    /// One Ogg page of `serial` (`flags`: 1 continued, 2 first page).
+    fn page(flags: u8, serial: u32, packets: &[&[u8]]) -> Vec<u8> {
         let mut table = Vec::new();
         let mut body = Vec::new();
         for packet in packets {
@@ -283,57 +405,143 @@ mod tests {
             body.extend_from_slice(packet);
         }
         let mut page = b"OggS\0".to_vec();
-        page.push(u8::from(continued));
-        page.extend([0; 20]);
+        page.push(flags);
+        page.extend([0; 8]);
+        page.extend(serial.to_le_bytes());
+        page.extend([0; 8]);
         page.push(table.len() as u8);
         page.extend(&table);
         page.extend(&body);
         page
     }
 
+    fn opus_head(channels: u8) -> Vec<u8> {
+        let mut head = b"OpusHead\x01".to_vec();
+        head.push(channels);
+        head.extend([0; 9]);
+        head
+    }
+
+    fn vorbis_ident(channels: u8) -> Vec<u8> {
+        let mut ident = b"\x01vorbis\0\0\0\0".to_vec();
+        ident.push(channels);
+        ident.extend(44_100u32.to_le_bytes());
+        ident.extend([0; 12]);
+        ident.push(0xB8); // short 256, long 2048
+        ident.push(1);
+        ident
+    }
+
+    /// MPEG-1 Layer III, 128 kbit/s, 44.1 kHz: 417-byte frames of 1152 samples.
+    fn mp3_frames(count: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        frame.repeat(count)
+    }
+
     #[test]
     fn wav_length_follows_the_bytes_not_the_declared_size() {
         let bytes = super::super::wav(&vec![0.0; 48_000], 48_000);
-        assert_eq!(longest_seconds(&bytes), Some(1.0));
+        assert_eq!(
+            bound(&bytes),
+            Some(Bound {
+                seconds: 1.0,
+                channels: 1
+            })
+        );
         // A data chunk that claims to be tiny still counts every byte after it.
         let mut lying = bytes.clone();
         lying[40..44].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(longest_seconds(&lying), Some(1.0));
+        assert_eq!(seconds(&lying), Some(1.0));
         // Compressed WAV (ADPCM) is not bounded by its size.
         let mut adpcm = bytes;
         adpcm[20] = 2;
-        assert_eq!(longest_seconds(&adpcm), None);
+        assert_eq!(bound(&adpcm), None);
+    }
+
+    #[test]
+    fn extensible_wav_is_bounded_only_when_it_wraps_pcm() {
+        let extensible = |sub: u16| {
+            let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x28\0\0\0\xfe\xff\x06\0".to_vec();
+            bytes.extend(48_000u32.to_le_bytes());
+            bytes.extend((48_000u32 * 12).to_le_bytes());
+            bytes.extend([12, 0, 16, 0, 22, 0, 16, 0, 0x3F, 0, 0, 0]);
+            bytes.extend(sub.to_le_bytes());
+            bytes.extend([0; 14]);
+            bytes.extend(b"data\0\0\0\0");
+            bytes.extend(vec![0; 48_000 * 12]);
+            bytes
+        };
+        assert_eq!(
+            bound(&extensible(1)),
+            Some(Bound {
+                seconds: 1.0,
+                channels: 6
+            })
+        );
+        assert_eq!(bound(&extensible(2)), None);
     }
 
     #[test]
     fn mp3_counts_every_frame_whatever_the_bitrate_claims() {
-        // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz: 417-byte frames of 1152 samples.
-        let mut frame = vec![0u8; 417];
-        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
-        let honest: Vec<u8> = frame.repeat(100);
+        let honest = mp3_frames(100);
         let expected = 100.0 * 1152.0 / 44_100.0;
-        assert!((longest_seconds(&honest).unwrap() - expected).abs() < 1e-9);
+        assert!(close(&honest, expected));
+        assert_eq!(bound(&honest).unwrap().channels, 2);
         // An 8 kbit/s MPEG-2.5 stream (72-byte frames, 576 samples at 8 kHz)
         // packs ~8 s into 8 KB; each frame is counted.
         let mut small = [0u8; 72];
         small[..4].copy_from_slice(&[0xFF, 0xE3, 0x18, 0x00]);
-        let tiny = small.repeat(111);
-        assert!((longest_seconds(&tiny).unwrap() - 111.0 * 0.072).abs() < 1e-9);
-        // An ID3 tag in front does not hide the frames.
+        assert!(close(&small.repeat(111), 111.0 * 0.072));
+        // ID3 tags in front (one with a footer) are skipped by their sizes.
         let mut tagged = b"ID3\x04\0\0\0\0\0\x0a".to_vec();
         tagged.extend([0; 10]);
+        tagged.extend(b"ID3\x04\0\x10\0\0\0\x02");
+        tagged.extend([0; 12]);
         tagged.extend(&honest);
-        assert!((longest_seconds(&tagged).unwrap() - expected).abs() < 1e-9);
+        assert!(close(&tagged, expected));
+        // Two whole frames make a short file.
+        assert!(close(&mp3_frames(2), 2.0 * 1152.0 / 44_100.0));
+    }
+
+    #[test]
+    fn mp3_needs_a_frame_chain_right_after_its_tags() {
+        // ID3-tagged ADTS AAC: decoders play it as AAC, whose length this
+        // cannot bound, so it is unknown even with chance MPEG sync words.
+        let mut adts = vec![0xFFu8, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC];
+        adts.extend([0; 9]);
+        let mut aac = b"ID3\x04\0\0\0\0\0\0".to_vec();
+        for _ in 0..1000 {
+            aac.extend(&adts);
+        }
+        aac.extend(&mp3_frames(1));
+        assert_eq!(bound(&aac), None);
+        // A single sync word is not a chain.
+        let mut lone = mp3_frames(1);
+        lone.extend([1; 1000]);
+        assert_eq!(bound(&lone), None);
+        // Garbage right after the tag, even with real frames later.
+        let mut late = b"ID3\x04\0\0\0\0\0\0junk".to_vec();
+        late.extend(mp3_frames(10));
+        assert_eq!(bound(&late), None);
+        // A tag size with its high bits set is not ID3v2.
+        let mut bad = b"ID3\x04\0\0\x80\0\0\0".to_vec();
+        bad.extend(mp3_frames(10));
+        assert_eq!(bound(&bad), None);
+        // Free-format frames have no length to chain.
+        let mut free = vec![0u8; 400];
+        free[..4].copy_from_slice(&[0xFF, 0xFB, 0x00, 0x64]);
+        assert_eq!(bound(&free.repeat(5)), None);
     }
 
     #[test]
     fn flac_sums_block_sizes_of_frames_with_a_valid_crc() {
         let mut bytes = b"fLaC\x80\0\0\x22".to_vec();
         let mut info = [0u8; 34];
-        // 44.1 kHz (0x0AC44 in 20 bits), one channel, 16 bits.
+        // 44.1 kHz (0x0AC44 in 20 bits), two channels, 16 bits.
         info[10] = 0x0A;
         info[11] = 0xC4;
-        info[12] = 0x40;
+        info[12] = 0x42;
         bytes.extend(info);
         for n in 0..10u8 {
             // 4096-sample blocks (code 12), rate from STREAMINFO, mono, 16-bit.
@@ -343,53 +551,73 @@ mod tests {
             bytes.extend([0u8; 64]);
         }
         let expected = 10.0 * 4096.0 / 44_100.0;
-        assert!((longest_seconds(&bytes).unwrap() - expected).abs() < 1e-9);
+        assert!(close(&bytes, expected));
+        assert_eq!(bound(&bytes).unwrap().channels, 2);
         // A sync code without a matching CRC is not a frame.
         bytes.extend([0xFF, 0xF8, 0xC0, 0x08, 0x00, 0x00]);
-        assert!((longest_seconds(&bytes).unwrap() - expected).abs() < 1e-9);
+        assert!(close(&bytes, expected));
+        // The first metadata block must be STREAMINFO.
+        bytes[4] = 0x84;
+        assert_eq!(bound(&bytes), None);
     }
 
     #[test]
     fn opus_reads_each_packet_duration() {
-        let mut head = b"OpusHead\x01\x02".to_vec();
-        head.extend([0; 9]);
-        let mut bytes = ogg_page_bytes(false, &[&head]);
-        bytes.extend(ogg_page_bytes(false, &[b"OpusTags\0\0\0\0\0\0\0\0"]));
+        let mut bytes = page(2, 7, &[&opus_head(2)]);
+        bytes.extend(page(0, 7, &[b"OpusTags\0\0\0\0\0\0\0\0"]));
         // 20 ms CELT packets (config 31, one frame), 50 of them per page.
         let packet = [0xF8u8, 1, 2, 3];
         let audio: Vec<&[u8]> = vec![&packet; 50];
-        bytes.extend(ogg_page_bytes(false, &audio));
+        bytes.extend(page(0, 7, &audio));
         // Code 3 with 6 frames of 20 ms is 120 ms.
-        bytes.extend(ogg_page_bytes(false, &[&[0xFB, 6, 0]]));
-        assert!((longest_seconds(&bytes).unwrap() - 1.12).abs() < 1e-9);
+        bytes.extend(page(0, 7, &[&[0xFB, 6, 0]]));
+        assert!(close(&bytes, 1.12));
+        assert_eq!(bound(&bytes).unwrap().channels, 2);
         // A page cut short is not a page.
-        let mut cut = ogg_page_bytes(false, &audio);
+        let mut cut = page(0, 7, &audio);
         cut.truncate(cut.len() - 1);
         bytes.extend(cut);
-        assert!((longest_seconds(&bytes).unwrap() - 1.12).abs() < 1e-9);
+        assert!(close(&bytes, 1.12));
         // A page that only continues a packet starts none.
-        let continued = ogg_page_bytes(true, &[&packet]);
+        let continued = page(1, 7, &[&packet]);
         assert_eq!(ogg_page(&continued).unwrap().len(), 0);
     }
 
     #[test]
     fn vorbis_counts_half_a_long_block_per_audio_packet() {
-        let mut ident = b"\x01vorbis\0\0\0\0\x01".to_vec();
-        ident.extend(44_100u32.to_le_bytes());
-        ident.extend([0; 12]);
-        ident.push(0xB8); // short 256, long 2048
-        ident.push(1);
-        let mut bytes = ogg_page_bytes(false, &[&ident]);
+        let mut bytes = page(2, 3, &[&vorbis_ident(1)]);
+        // "OpusHead" inside a comment does not make it Opus.
+        bytes.extend(page(0, 3, &[b"\x03vorbis OpusHead"]));
         let audio = [0u8, 9, 9];
         let packets: Vec<&[u8]> = vec![&audio; 100];
-        bytes.extend(ogg_page_bytes(false, &packets));
+        bytes.extend(page(0, 3, &packets));
         let expected = 100.0 * 1024.0 / 44_100.0;
-        assert!((longest_seconds(&bytes).unwrap() - expected).abs() < 1e-9);
+        assert!(close(&bytes, expected));
+        assert_eq!(bound(&bytes).unwrap().channels, 1);
+    }
+
+    #[test]
+    fn ogg_codec_comes_from_the_first_page_of_a_single_stream() {
+        let audio = [0u8, 9, 9];
+        // The identification header must be the first page's first packet.
+        let mut late = page(2, 3, &[b"junk"]);
+        late.extend(page(0, 3, &[&vorbis_ident(1)]));
+        assert_eq!(bound(&late), None);
+        // The first page must begin the stream.
+        assert_eq!(bound(&page(0, 3, &[&vorbis_ident(1)])), None);
+        // A second logical stream (chained or multiplexed) could be another
+        // codec, so the file is unknown.
+        let mut chained = page(2, 3, &[&vorbis_ident(1)]);
+        chained.extend(page(0, 3, &[&audio]));
+        chained.extend(page(2, 4, &[&opus_head(2)]));
+        chained.extend(page(0, 4, &[&[0xF8, 1]]));
+        assert_eq!(bound(&chained), None);
     }
 
     #[test]
     fn other_formats_are_unknown() {
-        assert_eq!(longest_seconds(b"\0\0\0\x20ftypM4A "), None);
-        assert_eq!(longest_seconds(b""), None);
+        assert_eq!(bound(b"\0\0\0\x20ftypM4A "), None);
+        assert_eq!(bound(b""), None);
+        assert_eq!(bound(b"RIFF\0\0\0\0WAVEfmt \xff\xff\xff\xff"), None);
     }
 }

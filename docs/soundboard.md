@@ -30,18 +30,26 @@ character name and an optional emoji.
 The dialog decodes the picked file (up to 10 MB and 10 minutes, chosen or dropped) in
 the WebView with an `AudioContext` and draws its waveform. Decoding is bounded before
 it starts, because a small low-bitrate or crafted file can hold far more than
-10 minutes and headers or browser estimates can be wrong. `soundboard::longest_seconds`
-reads an upper bound on the length from the frames themselves, in Rust: every byte
-after a PCM WAV `data` header, the samples of every MPEG audio frame header in an
-MP3, the block size of every FLAC frame header with a valid CRC-8 (decoders require
-it), and every packet that starts on an Ogg page (an Opus packet's own duration, at
-most half a long block for Vorbis). It counts every position where a frame could
-start, so it can over-count slightly (about 10% for VBR MP3) but never under-count.
-`soundboard::channels` reads the channel count from the WAV, FLAC, Ogg Vorbis/Opus or
-MP3 header. The file is decoded only when both are known and length × channels is at most ten stereo minutes
-(`MAX_DECODED_CHANNEL_SECONDS`, about 230 MB of 48 kHz float PCM); longer recordings
-and ones with too many channels are refused with a message. When either is unknown,
-the file is not decoded: up to 1 MiB it can still be added as it is (no preview or
+10 minutes and headers or browser estimates can be wrong. `soundboard::bound` reads,
+in Rust, the format, the channel count and an upper bound on the length from the
+file itself. The format is decided from the start of the file, as a decoder decides
+it: a WAV, FLAC or Ogg signature at offset 0, or a chain of three MPEG audio frames
+(each starting where the previous one ends) right at the start or right after the
+ID3v2 tags, skipped by their own sizes. Ogg must hold a single logical stream whose
+first page begins it with an Opus or Vorbis identification header as its first
+packet. Anything else is unknown: an ID3 tag followed by other audio (such as AAC),
+a second Ogg stream (chained or multiplexed, possibly another codec), compressed
+WAV codecs, free-format MP3. The length then counts every position where a frame of
+that format could start: every byte after a PCM WAV `data` header, the samples of
+every MPEG audio frame header, the block size of every FLAC frame header with a
+valid CRC-8 (decoders require it), and every packet that starts on an Ogg page (an
+Opus packet's own duration, at most half a long block for Vorbis). For a recognised
+format it can over-count slightly (about 10% for VBR MP3) but never under-count,
+including for crafted files with lying or missing length fields. The file is
+decoded only when the format is recognised and length × channels is at most ten
+stereo minutes (`MAX_DECODED_CHANNEL_SECONDS`, about 230 MB of 48 kHz float PCM);
+longer recordings and ones with too many channels are refused with a message. An
+unknown format is not decoded: up to 1 MiB it can still be added as it is (no preview or
 trimming), otherwise the dialog asks for a WAV, MP3, Ogg Vorbis or FLAC file. The
 decoded length is checked again afterwards. Name and emoji problems are explained
 under their fields. The first five seconds are selected; clicking the waveform

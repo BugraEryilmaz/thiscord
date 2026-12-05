@@ -221,37 +221,40 @@ pub(crate) async fn retry_binding(
         .ok()
         .and_then(|value| value.parse::<thiscord_shared::SessionId>().ok());
     let token = bearer(request.headers());
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .copied()
+        .unwrap_or_else(|| RequestId::from_uuid(uuid::Uuid::new_v4()));
+    // Fails closed: unless the current session is known, the retry is refused.
+    // Only a missing or invalid credential passes, since every handler refuses
+    // that itself before changing anything.
     let current = match pool {
         Some(pool) if !token.is_empty() => crate::performance::blocking(move || {
             store::authenticate(&mut *store::connection(&pool)?, &token).map(|s| s.id)
         })
         .await
-        .ok()
-        .and_then(Result::ok),
-        _ => None,
+        .unwrap_or(Err(Failure::Unavailable)),
+        Some(_) => Err(Failure::Unauthorized),
+        None => Err(Failure::Unavailable),
     };
     match current {
-        Some(current) if Some(current) != named => {
-            let request_id = request
-                .extensions()
-                .get::<RequestId>()
-                .copied()
-                .unwrap_or_else(|| RequestId::from_uuid(uuid::Uuid::new_v4()));
-            (
-                StatusCode::CONFLICT,
-                [(axum::http::header::CACHE_CONTROL, "no-store")],
-                Json(ApiError {
-                    code: ErrorCode::Conflict,
-                    message: SESSION_CHANGED.into(),
-                    request_id,
-                    fields: vec![],
-                    reauthenticate: false,
-                    session: None,
-                }),
-            )
-                .into_response()
-        }
-        _ => next.run(request).await,
+        Ok(current) if Some(current) == named => next.run(request).await,
+        Ok(_) => (
+            StatusCode::CONFLICT,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(ApiError {
+                code: ErrorCode::Conflict,
+                message: SESSION_CHANGED.into(),
+                request_id,
+                fields: vec![],
+                reauthenticate: false,
+                session: None,
+            }),
+        )
+            .into_response(),
+        Err(Failure::Unauthorized) => next.run(request).await,
+        Err(failure) => failure.response(request_id),
     }
 }
 /// The refusal for a retry that arrived on a different session.

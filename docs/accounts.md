@@ -445,6 +445,9 @@ request's bearer credential once, at the request boundary, and
 `auth::retry_binding` compares that session with the named one before any handler
 runs: a retry arriving on any other session (or naming an invalid one) gets 409
 "This browser signed in again while you were confirming, so nothing was changed".
+The check fails closed: when the current session cannot be looked up (database
+unavailable) the retry gets 503 instead of reaching the handler; only a missing or
+invalid credential passes on, and every handler refuses that itself.
 A confirmation itself always applies to the session that sent it, so a retry on a
 session that was not confirmed would also be refused again. Each opening of the
 prompt is its own round: a password or Google check still in flight when the prompt
@@ -453,12 +456,20 @@ is cancelled is ignored and never confirms a later prompt.
 Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
 on desktop, confirming with Google replaces the loopback callback, so the link starts
 again with a freshly prepared one, bound to the refused session like any retry.
+Linking checks recent reauthentication again when Google's answer is redeemed
+(`google_complete`). If the confirmation lapsed while the person was at Google, the
+attempt itself opens the prompt (not the generic request helper), so a Google
+confirmation, which runs its own attempt with its own ticket, cannot make the link
+look cancelled: once confirmed, the link attempt takes its ticket back and redeems
+it again, bound to the refused session. A second refusal reports that nothing was
+changed.
 Every Google attempt has a sequence number that cancelling advances, so a start
 still in flight when the person cancels releases its ticket (`google_cancel`)
 instead of opening the browser. An attempt cleans up only what it owns: it releases
 its own ticket (unless it was redeemed), clears the visible ticket and link only if
 they are still its own, and stops the desktop loopback only while it is still the
-newest attempt, so a cancelled or superseded attempt never disturbs a newer one. A wrong password stays in
+newest attempt, so a cancelled or superseded attempt never disturbs a newer one.
+A wrong password stays in
 the dialog as "That password isn’t right. Try again." with the field cleared and
 refocused. Passwords are only held in the dialog's signal until it closes.
 

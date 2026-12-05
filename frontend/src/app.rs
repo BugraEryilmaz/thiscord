@@ -455,6 +455,8 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
             // bound by their cookie and poll with the ticket alone.
             let mut notified = !client::desktop();
             let mut completion = None;
+            // `Some` after the user confirmed during redemption (see below).
+            let mut completed: Option<Option<thiscord_shared::SessionId>> = None;
             for _ in 0..150 {
                 gloo_timers::future::TimeoutFuture::new(2000).await;
                 if ui.ticket.get_untracked().as_deref() != Some(&ticket) {
@@ -472,14 +474,42 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     notified = true;
                     completion = received.completion;
                 }
-                let response = client::request(
+                let response = client::send_bound(
+                    thiscord_shared::account::ACCOUNT_PATH,
                     &AccountRequest::GoogleComplete {
                         ticket: ticket.clone(),
                         completion: completion.clone(),
                     },
                     None,
+                    completed.flatten(),
                 )
                 .await;
+                // Linking checks recent reauthentication again when it is
+                // applied. The prompt runs here rather than inside a generic
+                // request, so that a Google confirmation (its own attempt with
+                // its own ticket) cannot make this attempt look cancelled: once
+                // confirmed, this attempt takes its ticket back and redeems it
+                // again, bound to the refused session like any other retry.
+                let response = match response {
+                    Err(refusal) if refusal.reauthenticate && completed.is_none() => {
+                        match client::confirm_identity().await {
+                            Some(true) => {
+                                completed = Some(refusal.session);
+                                attempt.set(next_google_attempt());
+                                ui.ticket.set(Some(ticket.clone()));
+                                ui.status
+                                    .set("Finish signing in with Google in your browser".into());
+                                continue;
+                            }
+                            Some(false) => Err(client::NOT_CONFIRMED.to_string()),
+                            None => Err(refusal.message),
+                        }
+                    }
+                    Err(refusal) if refusal.reauthenticate => {
+                        Err(client::CONFIRMATION_LAPSED.to_string())
+                    }
+                    other => other.map_err(|refusal| refusal.message),
+                };
                 // Cancellation can arrive while redemption is in flight. Never install
                 // a late session; revoke it if the backend already issued one.
                 if ui.ticket.get_untracked().as_deref() != Some(&ticket) {

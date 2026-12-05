@@ -20,7 +20,7 @@ use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 /// Largest file the trimmer reads; only the trimmed clip is sent.
 const MAX_SOURCE_BYTES: f64 = 10.0 * 1024.0 * 1024.0;
 /// Longest recording the trimmer decodes. An upper bound on the length is read
-/// from the file's own frames before decoding (`soundboard::longest_seconds`),
+/// from the file's own frames before decoding (`soundboard::bound`),
 /// so even a small low-bitrate or crafted file cannot expand into more than
 /// about 230 MB of float PCM (10 stereo minutes at 48 kHz); the decoded length
 /// is checked again afterwards.
@@ -259,24 +259,20 @@ pub(super) fn AddSound(
             if generation.try_get_value() != Some(current) {
                 return;
             }
-            let seconds = thiscord_frontend::soundboard::longest_seconds(&bytes);
-            if seconds.is_some_and(|seconds| seconds * 1000.0 > MAX_SOURCE_MS) {
+            let bound = thiscord_frontend::soundboard::bound(&bytes);
+            if bound.is_some_and(|bound| bound.seconds * 1000.0 > MAX_SOURCE_MS) {
                 reading.set(false);
                 file_error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
                 return;
             }
-            let channels = thiscord_frontend::soundboard::channels(&bytes);
-            let bounded = match (seconds, channels) {
-                (Some(seconds), Some(channels)) => {
-                    if !thiscord_frontend::soundboard::decodable(seconds, channels) {
-                        reading.set(false);
-                        file_error.set(crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into());
-                        return;
-                    }
-                    true
-                }
-                _ => false,
-            };
+            if bound.is_some_and(|bound| {
+                !thiscord_frontend::soundboard::decodable(bound.seconds, bound.channels)
+            }) {
+                reading.set(false);
+                file_error.set(crate::i18n::t("This recording has too many channels to trim here. Choose a mono or stereo file.").into());
+                return;
+            }
+            let bounded = bound.is_some();
             let context = audio
                 .try_with_value(Clone::clone)
                 .flatten()

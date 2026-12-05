@@ -4,7 +4,7 @@
 use thiscord_shared::{AccountId, soundboard::MAX_DURATION_MS};
 
 mod bound;
-pub use bound::longest_seconds;
+pub use bound::{Bound, bound};
 
 /// Plays started on this device, by start and end time on a monotonic
 /// millisecond clock. At most four clips overlap in the mixer; a few more
@@ -98,42 +98,6 @@ pub const MAX_DECODED_CHANNEL_SECONDS: f64 = 1200.0;
 /// Whether a recording of `seconds` with `channels` fits the decode budget.
 pub fn decodable(seconds: f64, channels: u16) -> bool {
     channels > 0 && seconds * f64::from(channels) <= MAX_DECODED_CHANNEL_SECONDS
-}
-
-/// Channel count from a WAV, FLAC, Ogg Vorbis/Opus or MP3 header, without
-/// decoding; `None` for anything else. MP3 never carries more than two.
-pub fn channels(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        let mut at = 12usize;
-        while let Some(header) = bytes.get(at..at.checked_add(8)?) {
-            let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-            if &header[..4] == b"fmt " {
-                let format = bytes.get(at + 8..at + 12)?;
-                return Some(u16::from_le_bytes([format[2], format[3]]));
-            }
-            at = at
-                .checked_add(8)?
-                .checked_add(size)?
-                .checked_add(size & 1)?;
-        }
-        return None;
-    }
-    if bytes.starts_with(b"fLaC") {
-        // STREAMINFO is always the first block: channels - 1 in bits 3..1 of byte 12.
-        let info = bytes.get(8..42)?;
-        return Some(u16::from((info[12] >> 1) & 0x07) + 1);
-    }
-    if bytes.starts_with(b"OggS") {
-        let head = &bytes[..bytes.len().min(4096)];
-        let find = |magic: &[u8]| head.windows(magic.len()).position(|w| w == magic);
-        if let Some(at) = find(b"\x01vorbis") {
-            return head.get(at + 11).map(|c| u16::from(*c));
-        }
-        return find(b"OpusHead").and_then(|at| head.get(at + 9).map(|c| u16::from(*c)));
-    }
-    let mp3 = bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0);
-    mp3.then_some(2)
 }
 
 /// Shortest clip the trimmer allows.
@@ -289,23 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_counts_are_read_from_headers_without_decoding() {
-        let mut wav = b"RIFF\0\0\0\0WAVEJUNK\x03\0\0\0abc\0fmt \x10\0\0\0\x01\0\x06\0".to_vec();
-        wav.extend([0; 12]);
-        assert_eq!(channels(&wav), Some(6));
-        let mut flac = b"fLaC\0\0\0\x22".to_vec();
-        let mut info = [0u8; 34];
-        info[12] = 0b0000_0010; // two channels
-        flac.extend(info);
-        assert_eq!(channels(&flac), Some(2));
-        let mut ogg = b"OggS".to_vec();
-        ogg.extend([0; 24]);
-        ogg.extend(b"\x01vorbis\0\0\0\0\x01");
-        assert_eq!(channels(&ogg), Some(1));
-        assert_eq!(channels(b"ID3\x04"), Some(2));
-        assert_eq!(channels(b"\xff\xfb\x90"), Some(2));
-        assert_eq!(channels(b"ftypM4A "), None);
-        assert_eq!(channels(b"RIFF\0\0\0\0WAVEfmt \xff\xff\xff\xff"), None);
+    fn the_decode_budget_is_ten_stereo_minutes() {
         // Ten stereo minutes is the budget; a 10-minute 6-channel file is not.
         assert!(decodable(600.0, 2));
         assert!(decodable(1200.0, 1));
