@@ -1749,7 +1749,6 @@
   "New username": "Yeni kullanıcı adı",
   "3 to 32 letters, numbers or underscores. You sign in with the new username, and friends and servers see it right away. Your old username becomes available to others.": "3 ile 32 harf, rakam veya alt çizgi. Yeni kullanıcı adınla giriş yaparsın; arkadaşların ve sunucular onu hemen görür. Eski kullanıcı adın başkaları tarafından alınabilir hale gelir.",
   "We’ll email a confirmation link to the new address. Your current email keeps working for sign-in and recovery until you open it.": "Yeni adrese bir onay bağlantısı göndereceğiz. Sen açana kadar mevcut e-posta adresin giriş ve hesap kurtarma için çalışmaya devam eder.",
-  "Your account signs in with Google. Confirm with Google, then save within five minutes.": "Hesabın Google ile giriş yapıyor. Google ile doğrula, ardından beş dakika içinde kaydet.",
   "Save username": "Kullanıcı adını kaydet",
   "Send confirmation link": "Onay bağlantısı gönder",
   "That is already your username": "Bu zaten senin kullanıcı adın",
@@ -2079,6 +2078,7 @@
   "End": "Bitiş",
   "Finish confirming with Google in your browser…": "Google doğrulamasını tarayıcında tamamla…",
   "Identity not confirmed, so nothing was changed": "Kimlik doğrulanmadı, bu yüzden hiçbir şey değişmedi",
+  "That password isn’t right. Try again.": "Bu şifre doğru değil. Tekrar dene.",
   "Keep at least one way to sign in. Thiscord asks you to confirm it’s you before a change.": "En az bir giriş yöntemi bırak. Thiscord bir değişiklikten önce sen olduğunu doğrulamanı ister.",
   "No sounds yet. Press Add to upload one.": "Henüz ses yok. Yüklemek için Ekle'ye bas.",
   "Open Google": "Google'ı aç",
@@ -2086,7 +2086,6 @@
   "Pick a recording, choose up to 5 seconds of it, and everyone in the server can play it.": "Bir kayıt seç, en fazla 5 saniyesini belirle; sunucudaki herkes çalabilir.",
   "Pick a recording, choose up to 5 seconds of it, and everyone in the server can play it. {count} of {limit} custom sounds used.": "Bir kayıt seç, en fazla 5 saniyesini belirle; sunucudaki herkes çalabilir. {limit} özel sesten {count} tanesi kullanılıyor.",
   "Playing a sound": "Ses çalıyor",
-  "Playing a soundboard sound": "Ses panosundan ses çalıyor",
   "Preview and trimming aren’t available for this file. Its first 5 seconds will be used.": "Bu dosya için önizleme ve kırpma kullanılamıyor. İlk 5 saniyesi kullanılacak.",
   "Preview clip": "Klibi dinle",
   "Reading the file…": "Dosya okunuyor…",
@@ -2099,5 +2098,9 @@
   "Use at least 12 characters. You’ll be asked to confirm it’s you first. Saving signs you out on every device.": "En az 12 karakter kullan. Önce sen olduğunu doğrulaman istenir. Kaydetmek tüm cihazlarda oturumunu kapatır.",
   "or drop it here · WAV, MP3, Ogg Vorbis or FLAC, up to 10 MB": "veya buraya bırak · WAV, MP3, Ogg Vorbis veya FLAC, en fazla 10 MB",
   "{start} – {end} · {length}": "{start} – {end} · {length}",
-  "{} long": "{} uzunluğunda"
+  "{} long": "{} uzunluğunda",
+  "Can’t play a preview here. You can still add the sound.": "Önizleme burada çalınamıyor. Sesi yine de ekleyebilirsin.",
+  "+{} more": "+{} kişi daha",
+  "+{} in other huddles": "Diğer ekiplerde +{} kişi",
+  "Choose a recording up to 10 minutes long": "En fazla 10 dakikalık bir kayıt seç"
 }

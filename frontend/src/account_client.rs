@@ -1,5 +1,5 @@
 use gloo_net::http::Request;
-use thiscord_shared::{ApiError, account::*};
+use thiscord_shared::{ApiError, ErrorCode, account::*};
 use wasm_bindgen::prelude::*;
 
 pub fn admin_page() -> bool {
@@ -124,52 +124,87 @@ thread_local! {
 pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
     REAUTHENTICATOR.with(|slot| *slot.borrow_mut() = prompt);
 }
+/// What a cancelled identity prompt reports instead of the server's refusal.
+pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed";
+/// A request the server (or the network) refused.
+pub struct Refusal {
+    pub message: String,
+    /// Allowed after recent reauthentication; nothing was changed.
+    pub reauthenticate: bool,
+    /// The server's error code; `None` when the request never got an answer.
+    pub code: Option<ErrorCode>,
+}
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            reauthenticate: false,
+            code: None,
+        }
+    }
+}
+/// Opens the in-place identity prompt. `None` when no prompt is installed.
+pub async fn confirm_identity() -> Option<bool> {
+    let prompt = REAUTHENTICATOR.with(|slot| slot.borrow().clone())?;
+    Some(prompt().await)
+}
+/// Sends once, without the identity prompt.
+pub async fn send_once<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    path: &str,
+    command: &T,
+    token: Option<&str>,
+) -> Result<R, Refusal> {
+    let base = api_base();
+    let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
+    if let Some(token) = bearer(token) {
+        request = request.header("Authorization", &format!("Bearer {token}"));
+    }
+    if path == ACCOUNT_PATH && web_app() {
+        // Sessions issued to this page become an HttpOnly cookie instead of a token.
+        request = request.header(SESSION_MODE_HEADER, SESSION_MODE_COOKIE);
+    }
+    let response = request
+        .json(command)
+        .map_err(|_| "Invalid request")?
+        .send()
+        .await
+        .map_err(|_| "Cannot reach Thiscord. Check your connection")?;
+    if !response.ok() {
+        let error = response
+            .json::<ApiError>()
+            .await
+            .map_err(|_| "Server returned an invalid response")?;
+        return Err(Refusal {
+            message: crate::i18n::api_error(&error),
+            reauthenticate: error.reauthenticate,
+            code: Some(error.code),
+        });
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Server returned an invalid response".into())
+}
 pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     path: &str,
     command: &T,
     token: Option<&str>,
 ) -> Result<R, String> {
-    let base = api_base();
     let mut confirmed = false;
     loop {
-        let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
-        if let Some(token) = bearer(token) {
-            request = request.header("Authorization", &format!("Bearer {token}"));
-        }
-        if path == ACCOUNT_PATH && web_app() {
-            // Sessions issued to this page become an HttpOnly cookie instead of a token.
-            request = request.header(SESSION_MODE_HEADER, SESSION_MODE_COOKIE);
-        }
-        let response = request
-            .json(command)
-            .map_err(|_| "Invalid request")?
-            .send()
-            .await
-            .map_err(|_| "Cannot reach Thiscord. Check your connection")?;
-        if !response.ok() {
-            let error = response
-                .json::<ApiError>()
-                .await
-                .map_err(|_| "Server returned an invalid response")?;
+        match send_once(path, command, token).await {
+            Ok(response) => return Ok(response),
             // The server refused before changing anything, so after the user
             // confirms their identity the same request is sent once more.
-            let prompt = REAUTHENTICATOR.with(|slot| slot.borrow().clone());
-            if error.reauthenticate
-                && !confirmed
-                && let Some(prompt) = prompt
-            {
-                if prompt().await {
-                    confirmed = true;
-                    continue;
+            Err(refusal) if refusal.reauthenticate && !confirmed => {
+                match confirm_identity().await {
+                    Some(true) => confirmed = true,
+                    Some(false) => return Err(NOT_CONFIRMED.into()),
+                    None => return Err(refusal.message),
                 }
-                return Err("Identity not confirmed, so nothing was changed".into());
             }
-            return Err(crate::i18n::api_error(&error));
+            Err(refusal) => return Err(refusal.message),
         }
-        return response
-            .json()
-            .await
-            .map_err(|_| "Server returned an invalid response".into());
     }
 }
 /// Web client startup: the browser attaches the HttpOnly session cookie, if

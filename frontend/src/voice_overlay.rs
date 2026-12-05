@@ -90,7 +90,9 @@ pub fn snapshot(voice: &VoiceStatus, audio: &AudioStatus) -> OverlaySnapshot {
                     deafened: p.is_deafened(),
                     huddle: p.huddle,
                     audible,
-                    soundboard: audio.soundboard.contains(&p.account_id),
+                    // Deafening stops clips mid-play; the indicator stops with them.
+                    soundboard: audio.soundboard.contains(&p.account_id)
+                        && !own.is_some_and(|own| own.is_deafened()),
                 }
             })
             .collect(),
@@ -129,6 +131,86 @@ pub fn groups(snapshot: &OverlaySnapshot) -> Vec<Option<u8>> {
         }
     }
     groups
+}
+
+/// One overlay group as drawn: who is shown and how many more are summarized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterGroup {
+    pub huddle: Option<u8>,
+    pub shown: Vec<AccountId>,
+    pub hidden: usize,
+}
+
+/// The overlay roster as drawn, plus people in huddles with no room left even
+/// for a heading (summarized once at the end).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Roster {
+    pub groups: Vec<RosterGroup>,
+    pub elsewhere: usize,
+}
+
+/// Compact geometry of other huddles, mirrored in style.css.
+const GROUP_HEAD: f64 = 22.0;
+const AWAY_ROW: f64 = 34.0;
+const AWAY_GAP: f64 = 4.0;
+const MORE: f64 = 20.0;
+
+/// Groups as the overlay draws them. Your group is always complete (its first
+/// row is the hit-tested one); other huddles show as many compact rows as fit
+/// in the window and summarize the rest, so a big split never runs off screen.
+pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
+    // Keep room for a final "+N in other huddles" line.
+    let mut space = HEIGHT - 2.0 * PAD - GAP - MORE;
+    if snapshot.layout.visibility_button {
+        space -= BUTTON + GAP;
+    }
+    let mut roster = Roster::default();
+    for huddle in groups(snapshot) {
+        let members: Vec<AccountId> = snapshot
+            .participants
+            .iter()
+            .filter(|p| group(snapshot, p) == huddle)
+            .map(|p| p.account_id)
+            .collect();
+        if huddle.is_none() {
+            space -= members.len() as f64 * (ROW + GAP) - GAP;
+            roster.groups.push(RosterGroup {
+                huddle,
+                shown: members,
+                hidden: 0,
+            });
+            continue;
+        }
+        let head = GAP + GROUP_HEAD;
+        if roster.elsewhere > 0 || space < head + AWAY_GAP + MORE {
+            roster.elsewhere += members.len();
+            continue;
+        }
+        space -= head;
+        let rows = |count: usize| count as f64 * (AWAY_GAP + AWAY_ROW);
+        let mut shown = members.len();
+        while shown > 0
+            && rows(shown)
+                + if shown < members.len() {
+                    AWAY_GAP + MORE
+                } else {
+                    0.0
+                }
+                > space
+        {
+            shown -= 1;
+        }
+        space -= rows(shown);
+        if shown < members.len() {
+            space -= AWAY_GAP + MORE;
+        }
+        roster.groups.push(RosterGroup {
+            huddle,
+            hidden: members.len() - shown,
+            shown: members[..shown].to_vec(),
+        });
+    }
+    roster
 }
 
 /// Logical overlay window size and the fixed geometry mirrored in style.css.
@@ -298,6 +380,44 @@ mod tests {
     }
 
     #[test]
+    fn big_splits_summarize_other_huddles_instead_of_running_off_screen() {
+        let (_, audio) = fixture();
+        let small = snapshot(&split_room(1, &[0, 2, 1, 2], true), &audio);
+        let drawn = roster(&small);
+        assert_eq!(drawn.elsewhere, 0);
+        assert!(drawn.groups.iter().all(|g| g.hidden == 0));
+        assert_eq!(
+            drawn.groups.iter().map(|g| g.shown.len()).sum::<usize>(),
+            small.participants.len()
+        );
+        // You and four others in huddle 1, then four each in huddle 2, huddle 3
+        // and the main room: thirteen people do not fit in the window.
+        let mut others = vec![1; 4];
+        others.extend([2; 4]);
+        others.extend([3; 4]);
+        others.extend([0; 4]);
+        let big = snapshot(&split_room(1, &others, true), &audio);
+        let drawn = roster(&big);
+        assert_eq!(drawn.groups[0].huddle, None);
+        assert_eq!(drawn.groups[0].shown.len(), 5);
+        assert!(
+            big.participants[0].is_self
+                && drawn.groups[0].shown[0] == big.participants[0].account_id
+        );
+        let total: usize = drawn.groups.iter().map(|g| g.shown.len() + g.hidden).sum();
+        assert_eq!(total + drawn.elsewhere, big.participants.len());
+        assert!(drawn.elsewhere > 0);
+        // Everything drawn stays inside the window.
+        let used = 6.0 + 5.0 * 62.0 - 10.0
+            + drawn.groups[1..]
+                .iter()
+                .map(|g| 32.0 + g.shown.len() as f64 * 38.0 + if g.hidden > 0 { 24.0 } else { 0.0 })
+                .sum::<f64>()
+            + 30.0;
+        assert!(used <= HEIGHT - 6.0, "{used}");
+    }
+
+    #[test]
     fn people_you_cannot_hear_never_show_as_speaking() {
         let (_, mut audio) = fixture();
         let voice = split_room(1, &[2], true);
@@ -323,7 +443,7 @@ mod tests {
 
     #[test]
     fn soundboard_plays_light_up_their_player_in_this_call_only() {
-        let (voice, mut audio) = fixture();
+        let (mut voice, mut audio) = fixture();
         let channel = voice.channel_id.unwrap();
         let other = voice.participants[1].account_id;
         assert!(soundboard_in_channel(&voice, Some(&audio), channel).is_empty());
@@ -341,6 +461,15 @@ mod tests {
                 .any(|p| p.account_id == other && p.soundboard)
         );
         assert!(!row.participants.iter().any(|p| p.is_self && p.soundboard));
+        // Deafening stops clips on this device, so nobody shows as playing.
+        let slot = voice.own_slot;
+        voice
+            .participants
+            .iter_mut()
+            .find(|p| Some(p.slot) == slot)
+            .unwrap()
+            .deafened = true;
+        assert!(soundboard_in_channel(&voice, Some(&audio), channel).is_empty());
     }
 
     #[test]

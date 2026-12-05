@@ -249,6 +249,10 @@ pub enum Command {
         clip: clips::Clip,
         /// The player's local soundboard level, 0 < gain <= `clips::MAX_GAIN`.
         gain: f32,
+        /// Runs on the control worker once the clip is queued for the output
+        /// (not while deafened or when the queue is full), so rosters light up
+        /// only for sounds this device actually plays.
+        started: Option<Box<dyn FnOnce() + Send>>,
     },
     DebugStart(std::path::PathBuf),
     DebugStop,
@@ -2046,6 +2050,7 @@ fn run(
                             connection,
                             clip,
                             gain,
+                            started,
                         } => {
                             if let Some(s) = session.as_ref().filter(|s| {
                                 s.connection
@@ -2054,9 +2059,17 @@ fn run(
                             }) && !s.devices.control.deafen.load(Ordering::Relaxed)
                                 && let Ok(mut sender) = s.devices.control.clips.lock()
                                 && let Some(sender) = sender.as_mut()
-                                && !sender.play(clip, gain)
                             {
-                                diagnostics::event("soundboard_queue_full", serde_json::json!({}));
+                                if sender.play(clip, gain) {
+                                    if let Some(started) = started {
+                                        started();
+                                    }
+                                } else {
+                                    diagnostics::event(
+                                        "soundboard_queue_full",
+                                        serde_json::json!({}),
+                                    );
+                                }
                             }
                         }
                         Command::Status | Command::Peek => {}

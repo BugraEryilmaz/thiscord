@@ -6,7 +6,12 @@
 use super::{Ui, client};
 use leptos::prelude::*;
 use std::{cell::Cell, rc::Rc};
-use thiscord_shared::account::{AccountRequest, GooglePurpose, IdentityProvider};
+use thiscord_shared::{
+    ErrorCode,
+    account::{ACCOUNT_PATH, AccountRequest, AccountResponse, GooglePurpose, IdentityProvider},
+};
+
+const WRONG_PASSWORD: &str = "That password isn’t right. Try again.";
 
 #[component]
 pub(super) fn Host(ui: Ui) -> impl IntoView {
@@ -39,7 +44,13 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>
     };
     client::set_reauthenticator(Some(Rc::new(prompt)));
-    on_cleanup(|| client::set_reauthenticator(None));
+    on_cleanup(move || {
+        client::set_reauthenticator(None);
+        // Requests still waiting (for example, after signing out) give up.
+        for outcome in waiting.try_update_value(std::mem::take).unwrap_or_default() {
+            outcome.set(Some(false));
+        }
+    });
 
     Effect::new(move |_| {
         let Some(element) = dialog.get() else {
@@ -71,7 +82,8 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         error.set(String::new());
         let token = ui.token.get_untracked();
         leptos::task::spawn_local(async move {
-            let result = client::request(
+            let result = client::send_once::<_, AccountResponse>(
+                ACCOUNT_PATH,
                 &AccountRequest::Reauthenticate { password: value },
                 token.as_deref(),
             )
@@ -82,9 +94,15 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
             busy.set(false);
             match result {
                 Ok(_) => finish(true),
-                Err(message) => {
+                Err(refusal) => {
                     password.set(String::new());
-                    error.set(message);
+                    // A wrong password is the usual case: say so plainly,
+                    // without the request id other refusals carry.
+                    error.set(if refusal.code == Some(ErrorCode::Unauthorized) {
+                        WRONG_PASSWORD.into()
+                    } else {
+                        refusal.message
+                    });
                     if let Some(input) = field.get_untracked() {
                         let _ = input.focus();
                     }

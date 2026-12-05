@@ -363,26 +363,44 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
     ui.status.set("Preparing Google sign-in…".into());
     {
         let result = async {
-            let callback = if client::desktop() {
-                Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
-            } else {
-                None
-            };
             let token = ui.token.get_untracked();
-            let AccountResponse::GoogleStarted {
-                authorization_url,
-                ticket,
-            } = client::request(
-                &AccountRequest::GoogleStart {
+            let mut confirmed = false;
+            let (authorization_url, ticket) = loop {
+                let callback = if client::desktop() {
+                    Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
+                } else {
+                    None
+                };
+                let start = AccountRequest::GoogleStart {
                     purpose,
                     callback,
                     device: device_name().into(),
-                },
-                token.as_deref(),
-            )
-            .await?
-            else {
-                return Err("Unexpected Google response".to_string());
+                };
+                match client::send_once(
+                    thiscord_shared::account::ACCOUNT_PATH,
+                    &start,
+                    token.as_deref(),
+                )
+                .await
+                {
+                    Ok(AccountResponse::GoogleStarted {
+                        authorization_url,
+                        ticket,
+                    }) => break (authorization_url, ticket),
+                    Ok(_) => return Err("Unexpected Google response".to_string()),
+                    // Linking needs recent reauthentication. Confirming with Google
+                    // replaces this attempt's desktop callback, so start over with a
+                    // fresh one instead of resending the old request.
+                    Err(refusal) if refusal.reauthenticate && !confirmed => {
+                        match client::confirm_identity().await {
+                            Some(true) => confirmed = true,
+                            Some(false) => return Err(client::NOT_CONFIRMED.to_string()),
+                            None => return Err(refusal.message),
+                        }
+                        ui.status.set("Preparing Google sign-in…".into());
+                    }
+                    Err(refusal) => return Err(refusal.message),
+                }
             };
             ui.ticket.set(Some(ticket.clone()));
             if client::desktop() {

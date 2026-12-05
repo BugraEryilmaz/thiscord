@@ -27,17 +27,20 @@ button in the header of the call's soundboard panel, and an **Add sound** button
 addition to the built-ins, independent of instance roles. Sounds have a 1–32
 character name and an optional emoji.
 
-The dialog decodes the picked file (up to 10 MB, chosen or dropped) in the WebView
-with an `AudioContext` and draws its waveform. The first five seconds are selected;
-clicking the waveform starts the selection there, dragging moves it, and **Start** /
-**End** sliders (100 ms steps) adjust it to between 0.3 and 5 seconds. **Preview clip**
+The dialog decodes the picked file (up to 10 MB and 10 minutes, chosen or dropped) in
+the WebView with an `AudioContext` and draws its waveform. Decoding a long compressed
+file briefly needs a few hundred MB of float PCM in the WebView; longer recordings are
+rejected after decoding. The first five seconds are selected; clicking the waveform
+starts the selection there and dragging moves it. The **Start** slider moves the
+beginning and keeps the length until the end of the file, then shortens it; **End**
+sets the length (0.3–5 seconds, 100 ms steps). Once a file is picked, clicks outside the
+dialog no longer close it. **Preview clip**
 plays exactly the selection locally, with a moving playhead. On **Add sound** only the
 selection is uploaded, as a mono 16-bit WAV at the file's sample rate, so long or large
 recordings work without editing them elsewhere. Files the WebView cannot decode are
 uploaded unchanged if they are at most 1 MiB, and the backend keeps their first five
 seconds. The upload contract itself is unchanged: `SoundboardRequest::Upload` accepts
 WAV, MP3, Ogg Vorbis or FLAC up to 1 MiB.
-
 
 The backend decodes uploads with pure-Rust codecs (Symphonia) on a bounded blocking
 worker, after authorizing the actor and applying a six-uploads-per-minute account
@@ -88,8 +91,8 @@ there. Instance administrators have no implicit access.
 ## Who is playing
 
 While someone's sound plays on this device, their row in the voice channel list gets
-a cyan ring (`--color-soundboard`) and a note badge, and the in-game overlay shows
-the same ring and a note on their row. Speaking keeps its green ring, so a person
+a cyan ring (`--color-soundboard`) and a note right after their name, and the in-game
+overlay shows the same ring and note on their row. Speaking keeps its green ring, so a person
 who talks over their own sound shows both. The indicator follows what this device
 actually plays: plays it skips (deafened, the person at 0%, or a clip arriving more
 than 3 seconds late) show nothing. Each client records `(account, end time)` for the
@@ -99,7 +102,6 @@ and the browser reads the same list from its call state. The animation respects
 reduced motion.
 
 ## Per-person soundboard volume
-
 
 Right-click another participant in a voice channel to find a **Soundboard volume**
 slider (0-200%, default 100%) below their voice volume. It sets how loud that

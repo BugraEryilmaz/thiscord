@@ -51,7 +51,6 @@ in shared models, logs or checked-in configuration.
    action for lack of recent reauthentication, a **Confirm it’s you** dialog opens
    in place (see [In-place confirmation](#in-place-confirmation)) and the action
    finishes once you confirm. Confirmation lasts five minutes. Setting a password
-
    also requires a verified email, and so does linking Google. Changes/reset revoke
    every existing session; a reset also cancels a pending email change.
 5. **Devices & identities** lists active sessions and lets you revoke a device
@@ -122,9 +121,9 @@ private and is never part of the status.
 ### Changing username or email
 
 **Settings → Profile → Account details** has **Edit** beside the username and the
-email. Each opens an inline form that asks for the new value and the current
-password (sent as `reauthenticate` first); Google-only accounts use **Confirm with
-Google** and then save within five minutes. Both changes need recent
+email. Each opens an inline form that asks only for the new value; without a recent
+confirmation the save opens the [in-place confirmation](#in-place-confirmation)
+(password, or Google for Google-only accounts) and then completes. Both changes need recent
 reauthentication and keep every session signed in.
 
 `change_username` validates like registration (3–32 lower-case letters, digits or
@@ -278,8 +277,8 @@ unsent message of the same kind instead of adding another. The notice sent to th
 previous address after a confirmed email change is not limited.
 
 `change_email` on `POST /api/v1/account` corrects the address of a pending account
-only. It requires recent reauthentication (the screen asks for the current password
-and sends `reauthenticate` first), validates the address like registration and
+only. It requires recent reauthentication (the in-place confirmation asks for it when
+needed), validates the address like registration and
 rejects one already in use (a concurrent race still fails as 409). It replaces the
 verification code, so links already sent to the mistyped address stop working,
 withdraws unsent mail to that address and emails a new link. Requests are limited
@@ -399,7 +398,9 @@ and validates signature, issuer, audience, expiry, nonce, verified email and
 `at_hash` when present. The authorization URL sends `prompt=select_account` and
 no `max_age`. Provider access/refresh tokens are not persisted. Only the Google subject identifies
 a linked account: an email collision fails, even if Google reports it verified.
-Sign into the existing account, reauthenticate, then explicitly link Google.
+Sign into the existing account, then explicitly link Google; the in-place confirmation
+asks for the password first if needed, and the desktop app then starts the link with a
+fresh loopback callback (confirming with Google replaced the earlier one).
 Linking requires the account's email to be verified, checked when the attempt
 starts ("Verify your email before linking Google") and again under the account
 lock when it completes. Otherwise someone who registered with another person's
@@ -422,12 +423,14 @@ the current password, or offers **Confirm with Google** for linked accounts. Req
 that hit the flag while the dialog is open share its outcome. On success
 (`reauthenticate` or a completed Google confirmation) the original request is sent
 once more with the same body, so the action the person started just finishes; on
-cancel it fails with "Identity not confirmed, so nothing was changed". A request is
-retried at most once, and wrong passwords stay in the dialog with the error shown and
-the field refocused. Passwords are only held in the dialog's signal until it closes.
+cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
+(such as a typed new password) stay in place. A request is retried at most once.
+Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
+on desktop, confirming with Google replaces the loopback callback, so the link starts
+again with a freshly prepared one. Wrong passwords stay in the dialog with the error
+shown and the field refocused. Passwords are only held in the dialog's signal until it closes.
 
 ### Confirming identity with Google
-
 
 **Confirm with Google** (`google_start` with purpose `reauthenticate`) is how an
 account without a password proves it is still its owner before changing login

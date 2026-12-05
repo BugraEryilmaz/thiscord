@@ -34,10 +34,11 @@ server mute/deafen and speaking indicators work as usual.
   shows who split the room. The Huddles button turns amber.
 - **In the in-game overlay** your huddle comes first, with a colored chip naming it
   on your own row. People in other huddles follow in compact, dimmed groups under a
-  colored "Huddle N" or "Main room" heading, with a speaker-off icon, and never show
-  as speaking because you cannot hear them. Your own row stays nearest the anchored
+  colored "Huddle N" or "Main room" heading, with a speaker-off icon next to any
+  mute or deafen mark, and never show as speaking because you cannot hear them. Your
+  group has a rail in your huddle's color. When a big split would not fit, other
+  huddles show as many people as fit and a "+N more" line. Your own row stays nearest the anchored
   corner, so its mute/deafen buttons keep working.
-
 - **Everyone is told.** Any change to who hears whom plays a short cue for the
   people in the call, distinct from the join/leave sounds: falling for a split,
   rising for a regroup, a double blip for someone moved to another huddle while

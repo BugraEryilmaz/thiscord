@@ -80,16 +80,12 @@ pub fn VoiceOverlay() -> impl IntoView {
         });
     }
     let layout = Memo::new(move |_| snapshot.with(|s| s.layout));
-    let groups = Memo::new(move |_| snapshot.with(thiscord_frontend::voice_overlay::groups));
-    let members = move |group: Option<u8>| {
-        snapshot.with(|s| {
-            s.participants
-                .iter()
-                .filter(|p| thiscord_frontend::voice_overlay::group(s, p) == group)
-                .map(|p| p.account_id)
-                .collect::<Vec<_>>()
-        })
+    let drawn = Memo::new(move |_| snapshot.with(thiscord_frontend::voice_overlay::roster));
+    let groups = move || drawn.with(|d| d.groups.iter().map(|g| g.huddle).collect::<Vec<_>>());
+    let group = move |huddle: Option<u8>| {
+        drawn.with(|d| d.groups.iter().find(|g| g.huddle == huddle).cloned())
     };
+    let own_huddle = Memo::new(move |_| snapshot.with(|s| s.huddles.as_ref().map(|h| h.own)));
     let roster = move || !layout.get().hidden || layout.get().unlocked;
     // In positioning mode the whole overlay is a drag surface except its buttons.
     let start_drag = move |ev: leptos::ev::PointerEvent| {
@@ -131,16 +127,26 @@ pub fn VoiceOverlay() -> impl IntoView {
             <Show when=roster>
                 // While split, the first group is you and the people you hear;
                 // each other huddle follows under its own label, smaller and dimmed.
-                <For each=move || groups.get() key=|group| *group children=move |group| view! {
-                    <div class="overlay-group" class:overlay-away-group=group.is_some() data-huddle=group.map(|h| h.to_string())>
-                        {group.map(|huddle| view! {
-                            <div class="overlay-group-head" aria-hidden="true"><span class="huddle-dot"></span>{move || huddle_name(huddle)}</div>
+                // Your group carries a rail in your huddle's color while split.
+                <For each=groups key=|group| *group children=move |huddle| view! {
+                    <div class="overlay-group" class:overlay-away-group=huddle.is_some()
+                        class:overlay-own-group=move || huddle.is_none() && own_huddle.get().is_some()
+                        data-huddle=move || huddle.or(own_huddle.get()).map(|h| h.to_string())
+                        role=huddle.map(|_| "group") aria-labelledby=huddle.map(|h| format!("overlay-huddle-{h}"))>
+                        {huddle.map(|huddle| view! {
+                            <div class="overlay-group-head" id=format!("overlay-huddle-{huddle}")><span class="huddle-dot" aria-hidden="true"></span>{move || huddle_name(huddle)}</div>
                         })}
-                        <For each=move || members(group) key=|id| *id children=move |id| view! {
+                        <For each=move || group(huddle).map(|g| g.shown).unwrap_or_default() key=|id| *id children=move |id| view! {
                             <OverlayRow snapshot=snapshot id=id busy=busy toggle=Callback::new(toggle)/>
                         }/>
+                        {move || group(huddle).filter(|g| g.hidden > 0).map(|g| view! {
+                            <div class="overlay-more">{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} more", g.hidden)}</div>
+                        })}
                     </div>
                 }/>
+                {move || Some(drawn.with(|d| d.elsewhere)).filter(|n| *n > 0).map(|n| view! {
+                    <div class="overlay-more overlay-elsewhere">{thiscord_frontend::localized_format!(crate::i18n::language(), "+{} in other huddles", n)}</div>
+                })}
                 <Show when=move || layout.get().unlocked && snapshot.with(|s| s.participants.is_empty())>
                     <p class="overlay-placeholder">{move || crate::i18n::t("Voice participants appear here while you are in a call.")}</p>
                 </Show>
@@ -164,6 +170,19 @@ fn SpeakerOffIcon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="m23 9-6 6"/><path d="m17 9 6 6"/>
+        </svg>
+    }
+}
+
+const MIC_OFF: &str = "m3 3 18 18M9 9v3a3 3 0 0 0 5 2M15 9V5a3 3 0 0 0-5-2M5 10v2a7 7 0 0 0 12 5M19 10v2M12 19v3M8 22h8";
+const DEAFEN: &str = "m3 3 18 18M3 14v-3a9 9 0 0 1 1-4M8 3a9 9 0 0 1 13 8v3M3 13h4v8H5a2 2 0 0 1-2-2v-6ZM17 13h4v5M17 17v4h2";
+
+/// Muted and deafened marks, the same glyphs as the main window's voice list.
+#[component]
+fn StrokeIcon(path: &'static str) -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d=path/>
         </svg>
     }
 }
@@ -203,24 +222,31 @@ fn OverlayRow(
         let Some(p) = person.get() else {
             return String::new();
         };
-        let state = if !p.audible {
-            crate::i18n::t("In another huddle")
-        } else if p.deafened {
-            crate::i18n::t("Deafened")
+        // Every state that applies, so "speaking while a sound plays" or
+        // "muted in another huddle" is read out in full.
+        let mut states = vec![];
+        if !p.audible {
+            states.push(crate::i18n::t("In another huddle"));
+        }
+        if p.deafened {
+            states.push(crate::i18n::t("Deafened"));
         } else if p.muted {
-            crate::i18n::t("Muted")
-        } else if p.soundboard {
-            crate::i18n::t("Playing a sound")
-        } else if p.speaking {
-            crate::i18n::t("Speaking")
-        } else {
-            crate::i18n::t("Listening")
-        };
+            states.push(crate::i18n::t("Muted"));
+        }
+        if p.speaking {
+            states.push(crate::i18n::t("Speaking"));
+        }
+        if p.soundboard {
+            states.push(crate::i18n::t("Playing a sound"));
+        }
+        if states.is_empty() {
+            states.push(crate::i18n::t("Listening"));
+        }
         let label = thiscord_frontend::localized_format!(
             crate::i18n::language(),
             "{}: {state}",
             p.name,
-            state = state
+            state = states.join(" · ")
         );
         match own_huddle() {
             Some(huddle) => format!("{label} · {}", huddle_name(huddle)),
@@ -235,21 +261,16 @@ fn OverlayRow(
                 {move || own_huddle().map(|huddle| view! {
                     <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span>{huddle_name(huddle)}</span>
                 })}
-                <span class="overlay-status" aria-hidden="true">{move || {
-                    if !get(|p| p.audible) {
-                        view! { <span class="overlay-icon"><SpeakerOffIcon/></span> }.into_any()
-                    } else if get(|p| p.soundboard) {
-                        view! { <span class="overlay-icon overlay-note"><NoteIcon/></span> }.into_any()
-                    } else if get(|p| p.deafened) {
-                        "⊘".into_any()
-                    } else if get(|p| p.muted) {
-                        "×".into_any()
-                    } else if get(|p| p.speaking) {
-                        "•".into_any()
-                    } else {
-                        "".into_any()
-                    }
-                }}</span>
+                // Marks combine: mute/deafen stay visible for people in other huddles.
+                <Show when=move || get(|p| !p.audible || p.soundboard || p.deafened || p.muted || p.speaking)>
+                    <span class="overlay-status" aria-hidden="true">
+                        <Show when=move || !get(|p| p.audible)><span class="overlay-icon"><SpeakerOffIcon/></span></Show>
+                        <Show when=move || get(|p| p.soundboard)><span class="overlay-icon overlay-note"><NoteIcon/></span></Show>
+                        <Show when=move || get(|p| p.deafened)><span class="overlay-icon"><StrokeIcon path=DEAFEN/></span></Show>
+                        <Show when=move || get(|p| p.muted && !p.deafened)><span class="overlay-icon"><StrokeIcon path=MIC_OFF/></span></Show>
+                        <Show when=move || get(|p| p.speaking && !p.muted && !p.deafened)>"•"</Show>
+                    </span>
+                </Show>
             </span>
             <Show when=move || get(|p| p.is_self)>
                 <span class="overlay-actions">

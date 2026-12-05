@@ -947,13 +947,15 @@ async fn ownership_hierarchy_isolation_stale_access_and_concurrency() {
         StatusCode::OK,
     )
     .await;
-    command(
+    // No longer the owner: a plain refusal that reauthenticating would not fix.
+    let refused = command(
         &app,
         &ot,
         json!({"action":"set_instance_admin","account_id":member,"admin":true}),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert!(refused.get("reauthenticate").is_none());
     command(
         &app,
         &mt,
@@ -1035,13 +1037,15 @@ async fn bootstrap_verification_reauthentication_and_revoked_sessions() {
         .bind::<Text, _>(owner.to_string())
         .execute(&mut db.pool.get().unwrap())
         .unwrap();
-    command(
+    // The refusal asks for reauthentication, so clients can confirm in place.
+    let refused = command(
         &app,
         &token,
         json!({"action":"transfer_instance","account_id":other}),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(refused["reauthenticate"], true);
     command(
         &app,
         &token,

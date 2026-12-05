@@ -73,6 +73,16 @@ impl Selection {
         }
     }
 
+    /// Begins the clip at `start` (the Start slider): it keeps its length until
+    /// it meets the end of the file, then shortens, never below `MIN_CLIP_MS`.
+    pub fn beginning_at(self, start: u32, duration: u32) -> Self {
+        let start = start.min(duration.saturating_sub(MIN_CLIP_MS));
+        Self {
+            start,
+            end: (start + self.length().max(MIN_CLIP_MS)).min(duration),
+        }
+    }
+
     /// Ends the clip at `end`, kept between `MIN_CLIP_MS` (where the file allows)
     /// and `MAX_DURATION_MS` after its start.
     pub fn ending_at(self, end: u32, duration: u32) -> Self {
@@ -189,6 +199,24 @@ mod tests {
                 end: 30_000
             }
         );
+        // The Start slider follows the requested value and shortens the clip at
+        // the end of the file instead of snapping back.
+        assert_eq!(
+            first.beginning_at(3_000, long),
+            Selection {
+                start: 3_000,
+                end: 8_000
+            }
+        );
+        assert_eq!(
+            Selection::initial(6_000).beginning_at(2_000, 6_000),
+            Selection {
+                start: 2_000,
+                end: 6_000
+            }
+        );
+        assert_eq!(first.beginning_at(29_900, long).start, long - MIN_CLIP_MS);
+        assert_eq!(first.beginning_at(29_900, long).end, long);
         // The end stays within 0.3–5 s after the start.
         let moved = first.starting_at(3_000, long);
         assert_eq!(moved.ending_at(20_000, long).end, 8_000);

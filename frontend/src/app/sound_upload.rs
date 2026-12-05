@@ -3,7 +3,9 @@
 //! waveform and trimmed to at most five seconds that can be previewed; only the
 //! trimmed clip is uploaded, as mono 16-bit WAV, so long or large recordings
 //! work without editing them elsewhere. Files the WebView cannot decode upload
-//! as they are (the backend keeps their first five seconds). The backend still
+//! as they are (the backend keeps their first five seconds). Once a file is
+//! picked, clicks outside the dialog no longer close it, so a trimmed selection
+//! is not lost by accident; Cancel, Close and Escape still do. The backend still
 //! decodes, normalizes and authorizes every upload (docs/soundboard.md).
 use super::{
     Ui,
@@ -17,8 +19,12 @@ use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 
 /// Largest file the trimmer reads; only the trimmed clip is sent.
 const MAX_SOURCE_BYTES: f64 = 10.0 * 1024.0 * 1024.0;
+/// Longest decoded recording kept for trimming. Decoding happens in the WebView;
+/// this bounds the float PCM held afterwards (about 230 MB for 10 stereo minutes).
+const MAX_SOURCE_MS: f64 = 10.0 * 60.0 * 1000.0;
 const BARS: usize = 120;
 const STEP_MS: u32 = 100;
+const PREVIEW_FAILED: &str = "Can’t play a preview here. You can still add the sound.";
 
 /// A picked file. Decoded audio stays a JS `AudioBuffer`; only the selected
 /// part is copied into WASM when uploading.
@@ -198,6 +204,9 @@ pub(super) fn AddSound(
         generation.update_value(|g| *g += 1);
         let current = generation.get_value();
         reading.set(true);
+        // The previous clip is gone as soon as another file is chosen, so Add
+        // sound can never upload it while the new one is read.
+        picked.set(None);
         leptos::task::spawn_local(async move {
             let bytes = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                 Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
@@ -224,6 +233,13 @@ pub(super) fn AddSound(
             }
             audio.set_value(context);
             reading.set(false);
+            let decoded = match decoded {
+                Some(buffer) if buffer.duration() * 1000.0 > MAX_SOURCE_MS => {
+                    error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                    return;
+                }
+                other => other,
+            };
             let next = match decoded {
                 Some(buffer) => {
                     let duration = (buffer.duration() * 1000.0).round() as u32;
@@ -289,9 +305,11 @@ pub(super) fn AddSound(
         ) else {
             return;
         };
+        error.set(String::new());
         let range = selection.get_untracked();
         let _ = context.resume();
         let Ok(node) = context.create_buffer_source() else {
+            error.set(PREVIEW_FAILED.into());
             return;
         };
         node.set_buffer(Some(&buffer));
@@ -299,6 +317,7 @@ pub(super) fn AddSound(
             .connect_with_audio_node(&context.destination())
             .is_err()
         {
+            error.set(PREVIEW_FAILED.into());
             return;
         }
         let begin = context.current_time();
@@ -308,6 +327,7 @@ pub(super) fn AddSound(
             .start_with_when_and_grain_offset_and_grain_duration(0.0, start_s, length_s)
             .is_err()
         {
+            error.set(PREVIEW_FAILED.into());
             return;
         }
         preview.set_value(Some(node.clone()));
@@ -449,7 +469,7 @@ pub(super) fn AddSound(
     };
     view! {
         <dialog node_ref=dialog class="context-dialog sound-add" aria-labelledby="sound-add-title" aria-busy=move || busy.get().to_string()
-            on:click=move |e| super::dialog::dismiss_outside(e, dialog, busy.get_untracked() || dragging.get_untracked())
+            on:click=move |e| super::dialog::dismiss_outside(e, dialog, busy.get_untracked() || dragging.get_untracked() || picked.with_untracked(Option::is_some))
             on:cancel=move |e: web_sys::Event| if busy.get_untracked() { e.prevent_default(); }
             on:keydown=move |e: leptos::ev::KeyboardEvent| {
                 // Escape belongs to this dialog, not to the soundboard popover behind it.
@@ -462,6 +482,7 @@ pub(super) fn AddSound(
                 <button type="button" class="icon-button" aria-label=move || crate::i18n::t("Close") disabled=move || busy.get() on:click=move |_| open.set(false)><Icon kind=Glyph::Close/></button>
             </div>
             <p class="settings-hint">{move || state.get().map(|s| thiscord_frontend::localized_format!(crate::i18n::language(), "Pick a recording, choose up to 5 seconds of it, and everyone in the server can play it. {count} of {limit} custom sounds used.", count = s.sounds.iter().filter(|s| !s.builtin).count(), limit = s.limit)).unwrap_or_else(|| crate::i18n::t("Pick a recording, choose up to 5 seconds of it, and everyone in the server can play it.").to_owned())}</p>
+            <p class="sr-only" role="status">{move || if reading.get() { crate::i18n::t("Reading the file…") } else { "" }}</p>
             <input node_ref=input type="file" class="sr-only" tabindex="-1" aria-hidden="true" accept="audio/*,.wav,.mp3,.ogg,.oga,.flac" on:change=choose/>
             <Show when=move || picked.with(Option::is_none) fallback=move || view! {
                 <div class="sound-add-file">
@@ -491,7 +512,7 @@ pub(super) fn AddSound(
                 <div class="sound-trim">
                     <div class="sound-trim-head">
                         <span class="sound-trim-title">{move || crate::i18n::t("Choose the part to play")}</span>
-                        <span class="sound-trim-range" aria-live="polite">{move || { let s = selection.get(); thiscord_frontend::localized_format!(crate::i18n::language(), "{start} – {end} · {length}", start = seconds(s.start), end = seconds(s.end), length = seconds(s.length())) }}</span>
+                        <span class="sound-trim-range">{move || { let s = selection.get(); thiscord_frontend::localized_format!(crate::i18n::language(), "{start} – {end} · {length}", start = seconds(s.start), end = seconds(s.end), length = seconds(s.length())) }}</span>
                     </div>
                     <svg class="sound-wave" class:dragging=move || dragging.get() viewBox=format!("0 0 {BARS} 100") preserveAspectRatio="none" aria-hidden="true"
                         on:pointerdown=pointer_down on:pointermove=pointer_move on:pointerup=pointer_up on:pointercancel=pointer_up>
@@ -515,7 +536,7 @@ pub(super) fn AddSound(
                         <label class="sound-slider"><span>{move || crate::i18n::t("Start")}</span>
                             <input type="range" min="0" max=move || duration().to_string() step=STEP_MS.to_string()
                                 prop:value=move || selection.get().start.to_string() aria-valuetext=move || seconds(selection.get().start)
-                                on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.starting_at(value, duration())); }/>
+                                on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
                             <output>{move || seconds(selection.get().start)}</output></label>
                         <label class="sound-slider"><span>{move || crate::i18n::t("End")}</span>
                             <input type="range" min="0" max=move || duration().to_string() step=STEP_MS.to_string()

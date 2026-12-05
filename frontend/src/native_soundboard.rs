@@ -2,7 +2,7 @@
 //! is downloaded here with the call's credential and never crosses Tauri IPC.
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Manager, State};
@@ -40,17 +40,20 @@ pub struct SoundboardState {
     /// Serializes read-modify-write updates of the volumes file.
     file: Mutex<()>,
     /// Who is playing a sound on this device, for rosters and the overlay.
-    activity: Mutex<Activity>,
-    clock: std::sync::OnceLock<Instant>,
+    /// Shared with the audio worker, which records a play once it is queued.
+    activity: Arc<Mutex<Activity>>,
+}
+
+/// Milliseconds on a process-wide monotonic clock, for `Activity`.
+fn now() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl SoundboardState {
-    fn now(&self) -> u64 {
-        let origin = self.clock.get_or_init(Instant::now);
-        u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-    /// Starts `clip` for `account` at this device's level and lights them up
-    /// for its length.
+    /// Starts `clip` for `account` at this device's level. They light up for
+    /// its length once the audio worker has actually queued it.
     fn start(
         &self,
         engine: &AudioEngine,
@@ -60,19 +63,21 @@ impl SoundboardState {
         gain: f32,
     ) {
         let duration = (clip.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+        let activity = self.activity.clone();
         engine.notify(Command::Soundboard {
             connection: connection.clone(),
             clip,
             gain,
+            started: Some(Box::new(move || {
+                if let Ok(mut activity) = activity.lock() {
+                    activity.play(account, now(), duration);
+                }
+            })),
         });
-        let now = self.now();
-        if let Ok(mut activity) = self.activity.lock() {
-            activity.play(account, now, duration);
-        }
     }
     /// People whose sound is playing right now (`AudioStatus::soundboard`).
     pub fn playing(&self) -> Vec<AccountId> {
-        let now = self.now();
+        let now = now();
         self.activity
             .lock()
             .map(|activity| activity.active(now))
