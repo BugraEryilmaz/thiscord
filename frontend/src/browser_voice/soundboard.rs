@@ -157,6 +157,11 @@ fn start(call: &Call, account: AccountId, buffer: &AudioBuffer, gain: f32) {
     }
 }
 
+/// The output was muted for deafening (`Call::apply_with`).
+pub(super) fn deafened(call: &Call) {
+    call.sounds.activity.borrow_mut().deafen(now() as u64);
+}
+
 /// People whose sound this listener hears right now, with short sounds held
 /// for the voice list's 500 ms refresh (`Activity::heard`).
 pub(super) fn playing(call: &Call) -> Vec<AccountId> {

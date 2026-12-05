@@ -1773,6 +1773,16 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .sound-add-fields .settings-actions { justify-content: flex-end; margin-top: 2px; }
 /* On short or narrow screens the body scrolls under the buttons, which stay in view. */
 .sound-add .sound-add-fields .settings-actions { position: sticky; bottom: -28px; z-index: 1; margin: 2px -28px -28px; padding: 12px 28px 28px; background: var(--color-surface); border-top: 1px solid var(--hairline); }
+/* While more of the form is below the action row, the row casts a shadow up
+   over it (scroll-driven; the dialog is the scroller). Not motion: it only
+   tracks the scroll position, and stays plain where unsupported. */
+@supports (animation-timeline: scroll()) {
+  .sound-add .sound-add-fields .settings-actions { animation: sound-add-more linear both; animation-timeline: scroll(nearest block); }
+  @keyframes sound-add-more {
+    from, 92% { box-shadow: 0 -14px 14px -12px color-mix(in srgb, var(--shadow-ink) 45%, transparent); }
+    to { box-shadow: 0 0 0 0 transparent; }
+  }
+}
 .sound-add-error { min-height: 1.25em; color: var(--danger-ink); font-size: 13px; }
 .sound-add-error:empty { display: none; }
 .sound-add-field-error { color: var(--danger-ink); font-size: 12px; font-weight: 500; }

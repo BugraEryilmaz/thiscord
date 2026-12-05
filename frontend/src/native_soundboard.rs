@@ -14,6 +14,7 @@ use thiscord_frontend::{
     },
     soundboard::Activity,
 };
+const SHORT_HOLD_MS: u64 = Activity::SHORT_HOLD_MS;
 use thiscord_shared::{
     AccountId, ChannelId, GuildId, SoundId,
     soundboard::{MAX_PCM_BYTES, SAMPLE_RATE, audio_path, decode_pcm},
@@ -44,8 +45,7 @@ pub struct SoundboardState {
     /// Serializes read-modify-write updates of the volumes file.
     file: Mutex<()>,
     /// Who is playing a sound on this device, for rosters and the overlay.
-    /// Shared with the audio worker, which records a play once it is queued.
-    activity: Arc<Mutex<Activity>>,
+    /// Shared with the audio worker, which records a play once it is accepted.
     mixing: Arc<Mutex<Mixing>>,
 }
 
@@ -54,31 +54,60 @@ pub struct SoundboardState {
 #[derive(Default)]
 struct Mixing {
     slots: Option<clips::Playing>,
-    players: VecDeque<(u64, AccountId)>,
+    players: VecDeque<Play>,
+}
+
+/// A clip the mixer accepted: its tag, who played it, when it was accepted
+/// (it starts at the next device callback) and how long it lasts, in ms.
+#[derive(Clone, Copy)]
+struct Play {
+    tag: u64,
+    account: AccountId,
+    accepted: u64,
+    duration: u64,
 }
 
 impl Mixing {
     const PLAYERS: usize = 16;
-    fn playing(&self) -> Vec<AccountId> {
+    fn accepted(&mut self, slots: clips::Playing, play: Play) {
+        self.slots = Some(slots);
+        self.players.push_back(play);
+        while self.players.len() > Self::PLAYERS {
+            self.players.pop_front();
+        }
+    }
+    fn who(&self, keep: impl Fn(&clips::Playing, &Play) -> bool) -> Vec<AccountId> {
         let Some(slots) = &self.slots else {
             return Vec::new();
         };
-        let mut playing: Vec<AccountId> = clips::tags(slots)
-            .into_iter()
-            .filter_map(|tag| {
-                self.players
-                    .iter()
-                    .find(|(t, _)| *t == tag)
-                    .map(|(_, a)| *a)
-            })
+        let mut who: Vec<AccountId> = self
+            .players
+            .iter()
+            .filter(|play| keep(slots, play))
+            .map(|play| play.account)
             .collect();
-        playing.sort_unstable();
-        playing.dedup();
-        playing
+        who.sort_unstable();
+        who.dedup();
+        who
+    }
+    /// Exactly what the mixer is playing now.
+    fn playing(&self) -> Vec<AccountId> {
+        self.who(|slots, play| clips::tags(slots).contains(&play.tag))
+    }
+    /// The minimum display time: a sound shorter than the voice list's refresh
+    /// that the mixer actually started (`clips::started`, so never one it
+    /// discarded, and never past a deafen) stays shown until 500 ms after it
+    /// was accepted.
+    fn held_short(&self, now: u64) -> Vec<AccountId> {
+        self.who(|slots, play| {
+            play.duration < SHORT_HOLD_MS
+                && now < play.accepted.saturating_add(SHORT_HOLD_MS)
+                && clips::started(slots, play.tag)
+        })
     }
 }
 
-/// Milliseconds on a process-wide monotonic clock, for `Activity`.
+/// Milliseconds on a process-wide monotonic clock.
 fn now() -> u64 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let origin = ORIGIN.get_or_init(Instant::now);
@@ -97,7 +126,6 @@ impl SoundboardState {
         gain: f32,
     ) {
         let duration = (clip.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
-        let activity = self.activity.clone();
         let mixing = self.mixing.clone();
         engine.notify(Command::Soundboard {
             connection: connection.clone(),
@@ -105,15 +133,15 @@ impl SoundboardState {
             gain,
             started: Some(Box::new(move |started: clips::Started| {
                 if let Ok(mut mixing) = mixing.lock() {
-                    mixing.slots = Some(started.playing);
-                    mixing.players.push_back((started.tag, account));
-                    while mixing.players.len() > Mixing::PLAYERS {
-                        mixing.players.pop_front();
-                    }
-                }
-                // Only for the voice list's minimum display time of short sounds.
-                if let Ok(mut activity) = activity.lock() {
-                    activity.play(account, now(), duration);
+                    mixing.accepted(
+                        started.playing,
+                        Play {
+                            tag: started.tag,
+                            account,
+                            accepted: now(),
+                            duration,
+                        },
+                    );
                 }
             })),
         });
@@ -130,10 +158,11 @@ impl SoundboardState {
     /// refresh, held until 500 ms after they started.
     pub fn shown(&self) -> Vec<AccountId> {
         let now = now();
-        let mut shown = self.playing();
-        if let Ok(activity) = self.activity.lock() {
-            shown.extend(activity.held_short(now));
-        }
+        let Ok(mixing) = self.mixing.lock() else {
+            return Vec::new();
+        };
+        let mut shown = mixing.playing();
+        shown.extend(mixing.held_short(now));
         shown.sort_unstable();
         shown.dedup();
         shown
@@ -189,10 +218,11 @@ impl SoundboardState {
         }
         Ok(volumes.clone().unwrap_or_default())
     }
-    /// Deafening discards the clips in the mixer, so nobody is playing any more.
+    /// Deafening discards the clips in the mixer, so nobody is playing any
+    /// more and no short sound stays held (the callback also forgets them).
     pub fn silenced(&self) {
-        if let Ok(mut activity) = self.activity.lock() {
-            activity.clear();
+        if let Ok(mut mixing) = self.mixing.lock() {
+            mixing.players.clear();
         }
     }
     pub fn clear(&self) {
@@ -201,9 +231,6 @@ impl SoundboardState {
         }
         if let Ok(mut cache) = self.cache.lock() {
             *cache = Default::default();
-        }
-        if let Ok(mut activity) = self.activity.lock() {
-            activity.clear();
         }
         if let Ok(mut mixing) = self.mixing.lock() {
             *mixing = Mixing::default();

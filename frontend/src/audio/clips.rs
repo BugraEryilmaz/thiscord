@@ -4,11 +4,12 @@
 //! Each queued clip carries its own gain (the player's per-person soundboard level).
 //! A clip is only accepted while a mixing slot is free, so every accepted clip
 //! starts at the next device callback. The callback also publishes which clip
-//! each slot is mixing ([`Playing`]), so "who is playing" follows the mixer.
+//! each slot is mixing and which clips it started recently ([`Playing`]), so
+//! "who is playing" follows the mixer.
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 pub type Clip = Arc<[i16]>;
@@ -23,11 +24,24 @@ const RETIRED: usize = ACTIVE + QUEUED;
 /// Per-person soundboard levels are 0–200%; zero is never queued.
 pub const MAX_GAIN: f32 = 2.0;
 
-/// The tag of the clip each mixing slot is playing, or 0 for an idle slot. The
-/// device callback stores into it (plain atomic stores: no locks, allocation or
-/// waiting); anyone may read it. Tags are unique for the process, so a reader
-/// holding an older output's slots never mistakes one clip for another.
-pub type Playing = Arc<[AtomicU64; ACTIVE]>;
+/// Clips started recently, for readers that poll less often than a short clip
+/// lasts. Overlapping plays are rate-limited, so this covers several polls.
+const RECENT: usize = 16;
+
+/// What the device callback publishes, with plain atomic stores (no locks,
+/// allocation or waiting); anyone may read it. Tags are unique for the process,
+/// so a reader holding an older output's slots never mistakes one clip for
+/// another; 0 means none.
+#[derive(Default)]
+pub struct Slots {
+    /// The clip each mixing slot is playing.
+    mixing: [AtomicU64; ACTIVE],
+    /// Clips the callback actually started (admitted while not deafened), most
+    /// recent last, cleared when the listener deafens or the output closes.
+    started: [AtomicU64; RECENT],
+    next: AtomicUsize,
+}
+pub type Playing = Arc<Slots>;
 
 /// Handed to `Command::Soundboard`'s `started` once a clip is accepted: its
 /// tag, and the slots that show it while the mixer plays it.
@@ -39,10 +53,29 @@ pub struct Started {
 /// Tags of the clips being mixed right now.
 pub fn tags(playing: &Playing) -> Vec<u64> {
     playing
+        .mixing
         .iter()
         .map(|slot| slot.load(Ordering::Acquire))
         .filter(|tag| *tag != 0)
         .collect()
+}
+
+/// Whether the mixer started the clip `tag` (it may have ended since), and the
+/// listener has not deafened and the output not closed since.
+pub fn started(playing: &Playing, tag: u64) -> bool {
+    tag != 0
+        && playing
+            .started
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == tag)
+}
+
+impl Slots {
+    fn forget(&self) {
+        for slot in self.mixing.iter().chain(&self.started) {
+            slot.store(0, Ordering::Release);
+        }
+    }
 }
 
 pub struct Sender {
@@ -58,6 +91,7 @@ pub(super) struct Player {
     retired: HeapProd<Clip>,
     active: [Option<(Clip, usize, f32)>; ACTIVE],
     playing: Playing,
+    deafened: bool,
 }
 
 pub(super) fn channel() -> (Sender, Player) {
@@ -76,6 +110,7 @@ pub(super) fn channel() -> (Sender, Player) {
             retired,
             active: Default::default(),
             playing,
+            deafened: false,
         },
     )
 }
@@ -108,7 +143,12 @@ impl Sender {
 impl Player {
     /// Once per callback: admit queued clips, or retire everything while deafened.
     pub fn begin(&mut self, deafened: bool) {
-        for (slot, shown) in self.active.iter_mut().zip(self.playing.iter()) {
+        if deafened && !self.deafened {
+            // Nothing heard before deafening is shown as playing any more.
+            self.playing.forget();
+        }
+        self.deafened = deafened;
+        for (slot, shown) in self.active.iter_mut().zip(self.playing.mixing.iter()) {
             let finished = slot
                 .as_ref()
                 .is_some_and(|(clip, position, _)| deafened || *position >= clip.len());
@@ -121,7 +161,7 @@ impl Player {
                 }
             }
         }
-        for (slot, shown) in self.active.iter_mut().zip(self.playing.iter()) {
+        for (slot, shown) in self.active.iter_mut().zip(self.playing.mixing.iter()) {
             if slot.is_some() {
                 continue;
             }
@@ -135,6 +175,11 @@ impl Player {
                 }
             } else {
                 shown.store(tag, Ordering::Release);
+                let next = self.playing.next.load(Ordering::Relaxed);
+                self.playing.started[next % RECENT].store(tag, Ordering::Release);
+                self.playing
+                    .next
+                    .store(next.wrapping_add(1), Ordering::Relaxed);
                 *slot = Some((clip, 0, gain));
             }
         }
@@ -155,9 +200,7 @@ impl Player {
 impl Drop for Player {
     /// A closed output (device change, leaving the call) plays nothing more.
     fn drop(&mut self) {
-        for shown in self.playing.iter() {
-            shown.store(0, Ordering::Release);
-        }
+        self.playing.forget();
     }
 }
 
@@ -265,5 +308,33 @@ mod tests {
         assert_eq!(tags(&playing), [third]);
         drop(player);
         assert!(tags(&playing).is_empty());
+        assert!(!started(&playing, third));
+    }
+
+    #[test]
+    fn started_clips_are_remembered_until_deafen_and_discarded_ones_never_are() {
+        let (mut sender, mut player) = channel();
+        let playing = sender.playing();
+        let clip: Clip = vec![1_000; 1].into();
+        let short = sender.play(clip.clone(), 1.0).unwrap();
+        // Accepted is not started.
+        assert!(!started(&playing, short));
+        player.begin(false);
+        player.next();
+        player.begin(false);
+        // Ended before anyone looked: still known to have started.
+        assert!(tags(&playing).is_empty());
+        assert!(started(&playing, short));
+        // A clip accepted while the listener deafens is discarded unplayed.
+        let discarded = sender.play(clip.clone(), 1.0).unwrap();
+        player.begin(true);
+        assert!(!started(&playing, discarded));
+        // Deafening also forgets what was started before.
+        assert!(!started(&playing, short));
+        player.begin(false);
+        let later = sender.play(clip, 1.0).unwrap();
+        player.begin(false);
+        assert!(started(&playing, later));
+        assert!(!started(&playing, 0));
     }
 }

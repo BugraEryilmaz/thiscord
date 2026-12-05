@@ -309,6 +309,9 @@ impl Call {
         self.transmitting.set(sending && speaking);
         let deafened = settings.deafened || own.is_some_and(|m| m.server_deafened);
         self.output.set_master(settings.output_volume, deafened);
+        if deafened {
+            super::soundboard::deafened(self);
+        }
         if gains {
             self.gains_at.set(time + 1_000.0);
         }

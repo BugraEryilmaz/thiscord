@@ -129,7 +129,7 @@ pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed"
 /// What a retry reports when the server still asks for confirmation after the
 /// user confirmed (for example, it expired meanwhile). Nothing was changed.
 pub const CONFIRMATION_LAPSED: &str =
-    "Your confirmation didn’t reach this change, so nothing was changed. Try again.";
+    "Your confirmation is no longer valid for this change, so nothing was changed. Try again.";
 /// A request the server (or the network) refused.
 pub struct Refusal {
     pub message: String,

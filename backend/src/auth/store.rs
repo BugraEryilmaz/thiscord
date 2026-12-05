@@ -795,6 +795,9 @@ pub(super) fn dispatch(
                     }
                     AccountRequest::ChangePassword { password } => {
                         if !account(c,id)?.email_verified { return Err(Failure::Invalid("Verify your email first")); }
+                        // A password that would be refused is refused before asking
+                        // for confirmation.
+                        validate_password(&password)?;
                         recent(&session)?;
                         let hash = password_hash(&password)?;
                         set_password(c,id,&hash)?; revoke_all(c,id)?;

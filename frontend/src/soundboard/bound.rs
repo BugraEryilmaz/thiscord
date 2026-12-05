@@ -54,6 +54,7 @@ fn wav(bytes: &[u8]) -> Option<Bound> {
                 let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
                 let rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
                 let align = u16::from_le_bytes([fmt[12], fmt[13]]);
+                let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
                 // Extensible wraps another format, named by the first two
                 // bytes of its sub-format GUID.
                 let tag = if tag == 0xFFFE {
@@ -63,8 +64,19 @@ fn wav(bytes: &[u8]) -> Option<Bound> {
                     tag
                 };
                 // PCM or IEEE float only; compressed WAV codecs are not
-                // bounded by their byte count.
-                if !matches!(tag, 1 | 3) || rate == 0 || align == 0 || channels == 0 {
+                // bounded by their byte count. Decoders size a frame from the
+                // sample format, so a block alignment that disagrees with it
+                // (which would shrink the count) makes the file unknown.
+                let sized = match tag {
+                    1 => matches!(bits, 8 | 16 | 24 | 32),
+                    3 => matches!(bits, 32 | 64),
+                    _ => false,
+                };
+                if !sized
+                    || rate == 0
+                    || channels == 0
+                    || u32::from(align) != u32::from(channels) * u32::from(bits / 8)
+                {
                     return None;
                 }
                 format = Some((rate, align, channels));
@@ -453,6 +465,15 @@ mod tests {
         let mut lying = bytes.clone();
         lying[40..44].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(seconds(&lying), Some(1.0));
+        // A block alignment that disagrees with the sample format would make
+        // each frame look larger than the decoder reads it.
+        let mut aligned = bytes.clone();
+        aligned[32] = 200;
+        assert_eq!(bound(&aligned), None);
+        // So would an unusual sample size.
+        let mut odd = bytes.clone();
+        odd[34] = 12;
+        assert_eq!(bound(&odd), None);
         // Compressed WAV (ADPCM) is not bounded by its size.
         let mut adpcm = bytes;
         adpcm[20] = 2;

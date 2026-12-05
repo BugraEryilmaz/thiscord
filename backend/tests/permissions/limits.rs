@@ -62,7 +62,11 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
     command(&app, &at, create.clone(), StatusCode::FORBIDDEN).await;
     let created = command(&app, &ot, create.clone(), StatusCode::OK).await;
     let supporter = policy(&created["access"], "Supporter");
-    command(&app, &ot, create, StatusCode::CONFLICT).await;
+    let taken = command(&app, &ot, create, StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        taken["message"],
+        "An instance role with this name already exists"
+    );
     command(&app,&ot,json!({"action":"create_instance_role","name":"Second owner","role":"owner","limits":premium}),StatusCode::FORBIDDEN).await;
     assign(&app, &ot, free, &owner_policy, StatusCode::FORBIDDEN).await;
     assign(&app, &ot, owner, &supporter, StatusCode::FORBIDDEN).await;
@@ -302,6 +306,16 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
         StatusCode::CONFLICT,
     )
     .await;
+    // A taken name (any case) and an invalid password are refused plainly,
+    // without asking for a confirmation that could not help.
+    let taken = command(
+        &app,
+        &ot,
+        json!({"action":"create_instance_role","name":"free","role":"user","limits":premium}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(taken["reauthenticate"], json!(null));
     let refused = configure(&app, &ot, &current, premium, StatusCode::FORBIDDEN).await;
     assert_eq!(refused["reauthenticate"], true);
 }

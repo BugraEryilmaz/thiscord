@@ -608,7 +608,10 @@ pub(super) fn AddSound(
                         if let Some(file) = e.data_transfer().and_then(|d| d.files()).and_then(|f| f.get(0)) { accept(file); }
                     }>
                     <span class="sound-drop-icon" aria-hidden="true"><Icon kind=Glyph::Plus/></span>
-                    <strong>{move || if reading.get() { crate::i18n::t("Reading the file…") } else { crate::i18n::t("Choose an audio file") }}</strong>
+                    // The name stays the same while reading; the status region
+                    // above announces "Reading the file…" once.
+                    <strong aria-hidden="true">{move || if reading.get() { crate::i18n::t("Reading the file…") } else { crate::i18n::t("Choose an audio file") }}</strong>
+                    <span class="sr-only">{move || crate::i18n::t("Choose an audio file")}</span>
                     <span>{move || crate::i18n::t("or drop it here · WAV, MP3, Ogg Vorbis or FLAC, up to 10 MB")}</span>
                 </button>
             </Show>

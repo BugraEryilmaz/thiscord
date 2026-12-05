@@ -38,6 +38,24 @@ fn name(value: &str) -> Result<&str, Failure> {
     }
     Ok(value)
 }
+/// Instance role names are unique ignoring case (`instance_role_names`). Checked
+/// under the instance lock, before asking for confirmation, so a taken name is
+/// refused plainly rather than after the prompt.
+fn role_name_free(
+    c: &mut PgConnection,
+    name: &str,
+    except: Option<InstanceRoleId>,
+) -> Result<(), Failure> {
+    let except = except.map_or_else(|| Uuid::nil().to_string(), |id| id.to_string());
+    let taken: bool = query(c, "SELECT to_jsonb(EXISTS(SELECT 1 FROM instance_role_limits WHERE lower(name)=lower($1) AND id<>$2::uuid)) AS data", &[name, &except])?
+        .pop().ok_or(Failure::Unavailable)?;
+    if taken {
+        Err(Failure::Invalid(ROLE_NAME_TAKEN))
+    } else {
+        Ok(())
+    }
+}
+pub(crate) const ROLE_NAME_TAKEN: &str = "An instance role with this name already exists";
 fn json(value: &impl serde::Serialize) -> Result<String, Failure> {
     serde_json::to_string(value).map_err(|_| Failure::Unavailable)
 }
@@ -437,6 +455,7 @@ pub(super) fn dispatch(
                 let name = name(&value)?;
                 require(!policy.builtin || name == policy.name)?;
                 if policy.revision != revision { return Err(Failure::Conflict); }
+                role_name_free(c, name, Some(role_id))?;
                 // Every check that a confirmation cannot fix runs first.
                 auth::recent(&session)?;
                 let changed = execute(c, "UPDATE instance_role_limits SET owned_guilds=$3::integer,text_channels=$4::integer,voice_channels=$5::integer,members=$6::integer,roles=$7::integer,name=$8,revision=revision+1 WHERE id=$1::uuid AND revision=$2::bigint",
@@ -450,6 +469,7 @@ pub(super) fn dispatch(
                 allocation(access.policies.len() < 32,"Instance role capacity reached (32 roles)")?;
                 if !limits.valid() { return Err(Failure::Invalid("Invalid role limits")); }
                 let value=name(&value)?;
+                role_name_free(c, value, None)?;
                 auth::recent(&session)?;
                 execute(c,"INSERT INTO instance_role_limits(name,role,owned_guilds,text_channels,voice_channels,members,roles) VALUES($1,$2::jsonb#>>'{}',$3::integer,$4::integer,$5::integer,$6::integer,$7::integer)",
                     &[value,&json(&role)?,&limits.owned_guilds.to_string(),&limits.text_channels.to_string(),&limits.voice_channels.to_string(),&limits.members.to_string(),&limits.roles.to_string()])?;

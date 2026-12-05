@@ -429,11 +429,11 @@ that hit the flag while the dialog is open share its outcome. On success
 once more with the same body, so the action the person started just finishes; on
 cancel it fails with "Identity not confirmed, so nothing was changed", and drafts
 (a typed new password, a new username or email, instance-role edits) stay in place
-instead of being reloaded; the identity editors report the cancellation in the
-status bar, not as an error. A request is retried at most once; if the server still
-asks for confirmation (it expired meanwhile), the action fails with "Your
-confirmation didn’t reach this change, so nothing was changed. Try again." and the
-person simply repeats it.
+instead of being reloaded; the identity editors and confirmation dialogs report the
+cancellation in the status bar, not as an error (a confirmation dialog closes). A
+request is retried at most once; if the server still asks for confirmation (it
+expired meanwhile), the action fails with "Your confirmation is no longer valid for
+this change, so nothing was changed. Try again." and the person simply repeats it.
 
 The retry runs only on the session that was refused, enforced by the server. A
 desktop or admin token cannot change, but in the web client another tab can replace

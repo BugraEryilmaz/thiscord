@@ -234,10 +234,12 @@ fn OverlayRow(
         if !p.audible {
             states.push(crate::i18n::t("In another huddle"));
         }
+        // Mute and deafen are independent; both are read when both apply.
+        if p.muted {
+            states.push(crate::i18n::t("Muted"));
+        }
         if p.deafened {
             states.push(crate::i18n::t("Deafened"));
-        } else if p.muted {
-            states.push(crate::i18n::t("Muted"));
         }
         if p.speaking {
             states.push(crate::i18n::t("Speaking"));

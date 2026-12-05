@@ -319,6 +319,12 @@ pub(super) fn ConfirmHost(ui: Ui) -> impl IntoView {
             }
             match result {
                 Ok(()) => close(),
+                // Cancelling the identity prompt is not a failure: nothing was
+                // changed, so the confirmation closes and says so neutrally.
+                Err(message) if message == crate::account_client::NOT_CONFIRMED => {
+                    close();
+                    ui.status.set(message);
+                }
                 Err(message) => error.set(crate::i18n::message(message)),
             }
         });

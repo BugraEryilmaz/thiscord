@@ -1270,6 +1270,15 @@ async fn accounts_sessions_recovery_and_deletion() {
     )
     .await;
     let active = token(&call(&app, login("correct horse battery"), None, StatusCode::OK).await);
+    // A password that would be refused anyway is refused without a prompt.
+    let short = call(
+        &app,
+        json!({"action":"change_password","password":"short"}),
+        Some(&active),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(short["reauthenticate"], json!(null));
     call(
         &app,
         json!({"action":"change_password","password":"new correct password"}),

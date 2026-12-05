@@ -1,4 +1,5 @@
 {
+  "An instance role with this name already exists": "Bu adla bir kurulum rolü zaten var",
   "Mention a member · ↑↓ to navigate · Enter or Tab to select": "Bir üyeden bahset · gezinmek için ↑↓ · seçmek için Enter veya Tab",
   "Mention suggestions": "Bahsetme önerileri",
   "Could not load members. Keep typing or try again.": "Üyeler yüklenemedi. Yazmaya devam edin veya tekrar deneyin.",
@@ -2085,7 +2086,7 @@
   "Give the sound a name": "Sese bir ad ver",
   "Use one emoji, not letters or numbers": "Harf ya da rakam değil, tek bir emoji kullan",
   "This browser signed in again while you were confirming, so nothing was changed": "Sen onaylarken bu tarayıcıda yeniden oturum açıldı, bu yüzden hiçbir şey değişmedi",
-  "Your confirmation didn’t reach this change, so nothing was changed. Try again.": "Onayın bu değişikliğe ulaşmadı, bu yüzden hiçbir şey değişmedi. Tekrar dene.",
+  "Your confirmation is no longer valid for this change, so nothing was changed. Try again.": "Onayın bu değişiklik için artık geçerli değil, bu yüzden hiçbir şey değişmedi. Tekrar dene.",
   "This recording has too many channels to trim here. Choose a mono or stereo file.": "Bu kaydın kanal sayısı burada kırpmak için fazla. Mono ya da stereo bir dosya seç.",
   "Keep at least one way to sign in. Thiscord asks you to confirm it’s you before a change.": "En az bir giriş yöntemi bırak. Thiscord bir değişiklikten önce sen olduğunu doğrulamanı ister.",
   "No sounds yet. Press Add to upload one.": "Henüz ses yok. Yüklemek için Ekle'ye bas.",

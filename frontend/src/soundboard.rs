@@ -49,29 +49,26 @@ impl Activity {
         self.matching(|start, end| Self::held(start, end) > now)
     }
 
-    /// Only the minimum display time: sounds shorter than
-    /// [`Activity::SHORT_HOLD_MS`], until that long after they started. The
-    /// desktop adds this to what its mixer reports playing.
-    pub fn held_short(&self, now: u64) -> Vec<AccountId> {
-        self.matching(|start, end| {
-            end - start < Self::SHORT_HOLD_MS && start + Self::SHORT_HOLD_MS > now
-        })
-    }
-
     /// What the browser voice list shows: [`Activity::shown`], or nobody while
     /// deafened. Deafening there only mutes the master bus, so a clip keeps
     /// running silently and is heard (and shown) again after undeafening, but
-    /// only until it ends: deafening drops the minimum display time, and a
-    /// sound that ended while deafened is forgotten.
+    /// only until it ends (see [`Activity::deafen`]).
     pub fn heard(&mut self, now: u64, deafened: bool) -> Vec<AccountId> {
         if !deafened {
             return self.shown(now);
         }
+        self.deafen(now);
+        Vec::new()
+    }
+
+    /// The listener is deafened at `now`: the minimum display time is dropped
+    /// and sounds that already ended are forgotten. Called whenever the output
+    /// is muted for deafening, not only when a roster happens to look.
+    pub fn deafen(&mut self, now: u64) {
         self.plays.retain(|&(_, _, end)| end > now);
         for (_, start, end) in &mut self.plays {
             *start = (*start).min(end.saturating_sub(Self::SHORT_HOLD_MS));
         }
-        Vec::new()
     }
 
     fn matching(&self, keep: impl Fn(u64, u64) -> bool) -> Vec<AccountId> {
@@ -246,10 +243,11 @@ mod tests {
         assert_eq!(deafened.heard(3_300, true), vec![]);
         assert_eq!(deafened.heard(3_350, false), vec![id(6)]);
         assert_eq!(deafened.heard(3_450, false), vec![]);
-        // The desktop's minimum display time covers only the short sound.
-        activity.play(id(3), 2_400, 300);
-        assert_eq!(activity.held_short(2_500), vec![id(3)]);
-        assert_eq!(activity.held_short(2_900), vec![]);
+        // Deafening between two roster refreshes drops the hold too.
+        let mut toggled = Activity::default();
+        toggled.play(id(7), 4_000, 100);
+        toggled.deafen(4_050);
+        assert_eq!(toggled.heard(4_200, false), vec![]);
     }
 
     #[test]
