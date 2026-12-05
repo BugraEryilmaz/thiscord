@@ -140,11 +140,16 @@ impl Selection {
         }
     }
 
-    /// Ends the clip at `end`, kept between `MIN_CLIP_MS` (where the file allows)
-    /// and `MAX_DURATION_MS` after its start.
-    pub fn ending_at(self, end: u32, duration: u32) -> Self {
+    /// Where the clip may end: `MIN_CLIP_MS` (where the file allows) to
+    /// `MAX_DURATION_MS` after its start. The End slider's own range.
+    pub fn end_range(self, duration: u32) -> (u32, u32) {
         let longest = (self.start + MAX_DURATION_MS).min(duration);
-        let shortest = (self.start + MIN_CLIP_MS).min(longest);
+        ((self.start + MIN_CLIP_MS).min(longest), longest)
+    }
+
+    /// Ends the clip at `end`, kept within [`Selection::end_range`].
+    pub fn ending_at(self, end: u32, duration: u32) -> Self {
+        let (shortest, longest) = self.end_range(duration);
         Self {
             start: self.start,
             end: end.clamp(shortest, longest),
@@ -274,6 +279,14 @@ mod tests {
     fn selection_keeps_five_seconds_inside_the_file() {
         let long = 30_000;
         let first = Selection::initial(long);
+        // The End slider offers exactly the ends the selection allows.
+        let from_three = Selection {
+            start: 3_000,
+            end: 8_000,
+        };
+        assert_eq!(from_three.end_range(long), (3_300, 8_000));
+        assert_eq!(from_three.end_range(6_000), (3_300, 6_000));
+        assert_eq!(Selection { start: 0, end: 200 }.end_range(200), (200, 200));
         assert_eq!(
             first,
             Selection {

@@ -461,7 +461,11 @@ Linking checks recent reauthentication again when Google's answer is redeemed
 attempt itself opens the prompt (not the generic request helper), so a Google
 confirmation, which runs its own attempt with its own ticket, cannot make the link
 look cancelled: once confirmed, the link attempt takes its ticket back and redeems
-it again, bound to the refused session. A second refusal reports that nothing was
+it again, bound to the refused session. The backend makes that possible: when only
+the confirmation lapsed, `google::complete` rolls the link back and returns the
+refusal with the attempt still ready (still bound to its browser cookie or loopback
+secret and to its expiry), instead of failing the attempt as it does for other
+refusals. A second refusal reports that nothing was
 changed.
 Every Google attempt has a sequence number that cancelling advances, so a start
 still in flight when the person cancels releases its ticket (`google_cancel`)

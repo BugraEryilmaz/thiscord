@@ -262,7 +262,7 @@ pub(super) fn AddSound(
             let bound = thiscord_frontend::soundboard::bound(&bytes);
             if bound.is_some_and(|bound| bound.seconds * 1000.0 > MAX_SOURCE_MS) {
                 reading.set(false);
-                file_error.set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                file_error.set(crate::i18n::t("This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.").into());
                 return;
             }
             if bound.is_some_and(|bound| {
@@ -300,7 +300,7 @@ pub(super) fn AddSound(
             let decoded = match decoded {
                 Some(buffer) if buffer.duration() * 1000.0 > MAX_SOURCE_MS => {
                     file_error
-                        .set(crate::i18n::t("Choose a recording up to 10 minutes long").into());
+                        .set(crate::i18n::t("This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.").into());
                     return;
                 }
                 other => other,
@@ -651,7 +651,8 @@ pub(super) fn AddSound(
                                 on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
                             <output aria-hidden="true">{move || seconds(selection.get().start)}</output></label>
                         <label class="sound-slider"><span>{move || crate::i18n::t("End")}</span>
-                            <input type="range" min="0" max=move || duration().to_string() step=STEP_MS.to_string()
+                            // Only the ends the selection allows (0.3–5 s after Start).
+                            <input type="range" min=move || selection.get().end_range(duration()).0.to_string() max=move || selection.get().end_range(duration()).1.to_string() step=STEP_MS.to_string()
                                 prop:value=move || selection.get().end.to_string() aria-valuetext=move || seconds(selection.get().end)
                                 on:input=move |e| { stop(); let value = event_target_value(&e).parse().unwrap_or(0); selection.update(|s| *s = s.ending_at(value, duration())); }/>
                             <output aria-hidden="true">{move || seconds(selection.get().end)}</output></label>

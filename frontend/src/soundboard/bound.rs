@@ -48,6 +48,9 @@ fn wav(bytes: &[u8]) -> Option<Bound> {
         let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
         let body = at + 8;
         match &header[..4] {
+            // A second format chunk is ambiguous (decoders differ in which
+            // one they use), so the file is unknown.
+            b"fmt " if format.is_some() => return None,
             b"fmt " => {
                 let fmt = bytes.get(body..body + 16)?;
                 let tag = u16::from_le_bytes([fmt[0], fmt[1]]);
@@ -470,6 +473,15 @@ mod tests {
         let mut aligned = bytes.clone();
         aligned[32] = 200;
         assert_eq!(bound(&aligned), None);
+        // Two format chunks are ambiguous: a decoder may use the second one
+        // (here eight channels) while the first says mono.
+        let mut twice = bytes[..36].to_vec();
+        twice.extend(b"fmt \x10\0\0\0\x01\0\x08\0");
+        twice.extend(48_000u32.to_le_bytes());
+        twice.extend((48_000u32 * 16).to_le_bytes());
+        twice.extend([16, 0, 16, 0]);
+        twice.extend(&bytes[36..]);
+        assert_eq!(bound(&twice), None);
         // So would an unusual sample size.
         let mut odd = bytes.clone();
         odd[34] = 12;

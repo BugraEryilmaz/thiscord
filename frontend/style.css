@@ -1792,7 +1792,9 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 @media (max-width: 520px) {
   .sound-add { padding: 20px; }
   .sound-add .sound-add-fields .settings-actions { bottom: -20px; margin: 2px -20px -20px; padding: 12px 20px 20px; }
-  .sound-add-fields { grid-template-columns: 1fr; }
+  /* Name and the short emoji field stay side by side, so the whole form is in
+     view above the actions on a phone. */
+  .sound-add-fields { grid-template-columns: 1fr 128px; column-gap: 10px; align-items: end; }
   /* Stacked: one shared grid, so both sliders start and end at the same x
      and each value sits right after its slider. */
   .sound-trim-sliders { grid-template-columns: auto 1fr auto; column-gap: 10px; row-gap: 12px; align-items: center; }

@@ -1068,6 +1068,18 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     let resent = email_change_link(&db);
     assert_ne!(second, resent);
     assert_eq!(open_link(&app, &second).await.0, StatusCode::BAD_REQUEST);
+    // An address that was just mailed is refused before asking for a
+    // confirmation that could not help.
+    sql(&db, "UPDATE sessions SET reauthenticated_at=NULL");
+    let throttled = call(
+        &app,
+        change("second@example.com"),
+        Some(&session),
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+    assert_eq!(throttled["reauthenticate"], json!(null));
+    sql(&db, "UPDATE sessions SET reauthenticated_at=now()");
     // Cancelling withdraws the change.
     let cancel = json!({"action":"cancel_email_change"});
     let cancelled = call(&app, cancel, Some(&session), StatusCode::OK).await;

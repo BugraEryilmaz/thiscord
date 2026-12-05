@@ -145,30 +145,46 @@ pub(super) fn played(call: &Rc<Call>, sound: SoundId, account: AccountId) {
     });
 }
 
+/// Milliseconds on the call's audio clock (`AudioContext.currentTime`), which
+/// stands still while the context is suspended or interrupted, so a clip that
+/// pauses and resumes stays lit for exactly as long as it actually plays.
+fn clock(call: &Call) -> Option<u64> {
+    call.output
+        .context()
+        .map(|context| (context.current_time() * 1000.0) as u64)
+}
+
 /// Plays a clip and lights its player up for its length when it starts.
 fn start(call: &Call, account: AccountId, buffer: &AudioBuffer, gain: f32) {
-    if call.output.play_clip(buffer, gain) {
-        let now = now();
-        call.sounds.activity.borrow_mut().play(
-            account,
-            now as u64,
-            (buffer.duration() * 1000.0) as u64,
-        );
+    if call.output.play_clip(buffer, gain)
+        && let Some(now) = clock(call)
+    {
+        call.sounds
+            .activity
+            .borrow_mut()
+            .play(account, now, (buffer.duration() * 1000.0) as u64);
     }
 }
 
 /// The output was muted for deafening (`Call::apply_with`).
 pub(super) fn deafened(call: &Call) {
-    call.sounds.activity.borrow_mut().deafen(now() as u64);
+    if let Some(now) = clock(call) {
+        call.sounds.activity.borrow_mut().deafen(now);
+    }
 }
 
 /// People whose sound this listener hears right now, with short sounds held
-/// for the voice list's 500 ms refresh (`Activity::heard`).
+/// for the voice list's 500 ms refresh (`Activity::heard`). Nobody while the
+/// context is not running: its clips are paused, not playing.
 pub(super) fn playing(call: &Call) -> Vec<AccountId> {
-    call.sounds
-        .activity
-        .borrow_mut()
-        .heard(now() as u64, call.deafened())
+    match clock(call) {
+        Some(now) if call.output.running() => call
+            .sounds
+            .activity
+            .borrow_mut()
+            .heard(now, call.deafened()),
+        _ => Vec::new(),
+    }
 }
 
 /// Downloads and validates one clip (bounded like the desktop).

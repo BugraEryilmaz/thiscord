@@ -39,7 +39,8 @@ ID3v2 tags, skipped by their own sizes. Ogg must hold a single logical stream wh
 first page begins it with an Opus or Vorbis identification header as its first
 packet. Anything else is unknown: an ID3 tag followed by other audio (such as AAC),
 a second Ogg stream (chained or multiplexed, possibly another codec), compressed
-WAV codecs, free-format MP3. The length then counts every position where a frame of
+WAV codecs, a WAV with two format chunks or whose block alignment disagrees with
+its sample format (decoders may read either differently), free-format MP3. The length then counts every position where a frame of
 that format could start: every byte after a PCM WAV `data` header, the samples of
 every MPEG audio frame header, the block size of every FLAC frame header with a
 valid CRC-8 (decoders require it), and every packet that starts on an Ogg page (an
@@ -55,7 +56,8 @@ decoded length is checked again afterwards. Name and emoji problems are explaine
 under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
-sets the length (0.3–5 seconds, 100 ms steps). Once a file is picked, clicks outside the
+sets the length (0.3–5 seconds, 100 ms steps; its range is exactly the ends the
+selection allows, so assistive technology reports real limits). Once a file is picked, clicks outside the
 dialog no longer close it. The waveform is also a **Move clip** slider for the
 keyboard: arrow keys move the whole clip by 0.1 s, Page Up/Down by 1 s, Home/End to
 either end, keeping its length. **Preview clip** plays exactly what will be
@@ -135,9 +137,12 @@ Playback timing and the minimum display time are separate rules:
   cleared when it ends, when the listener deafens or when the output closes). The
   roster maps those tags to the players (`native_soundboard::Mixing`), so it follows
   the mixer itself. The browser records `(account, start, end)` in
-  `soundboard::Activity` once the `AudioBuffer` source has started, skips clips
-  while its `AudioContext` is suspended (they would play late or not at all), and
-  shows nobody while deafened (it only mutes its master bus, so a clip still
+  `soundboard::Activity` once the `AudioBuffer` source has started, on the
+  context's own clock (`AudioContext.currentTime`, which stands still while the
+  context is suspended or interrupted, so a clip that pauses and resumes stays lit
+  exactly as long as it plays, and nobody is shown while the context is not
+  running). It skips new clips while the context is suspended (they would play late
+  or not at all), and shows nobody while deafened (it only mutes its master bus, so a clip still
   running is shown again after undeafening, until it ends). The overlay polls every
   100 ms, so its ring appears within one poll of the clip starting and clears
   within one poll of it ending or of the listener deafening.

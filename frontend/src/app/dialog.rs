@@ -21,6 +21,48 @@ pub(super) fn dismiss_outside(
     }
 }
 
+thread_local! {
+    /// The control that last had focus, so a dialog opened after its invoker
+    /// was disabled (a busy action awaiting the identity prompt) can still
+    /// return focus to it.
+    static LAST_FOCUS: std::cell::RefCell<Option<web_sys::HtmlElement>> =
+        const { std::cell::RefCell::new(None) };
+    static TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Remembers the last focused control for [`open`]. Idempotent.
+pub(super) fn track_focus() {
+    if TRACKING.with(|t| t.replace(true)) {
+        return;
+    }
+    let remember =
+        wasm_bindgen::closure::Closure::<dyn Fn(web_sys::Event)>::new(|event: web_sys::Event| {
+            let target = event
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok());
+            LAST_FOCUS.with(|last| *last.borrow_mut() = target);
+        });
+    let _ =
+        document().add_event_listener_with_callback("focusin", remember.as_ref().unchecked_ref());
+    remember.forget();
+}
+
+/// Focuses `element` once it is enabled again (a busy action re-enables it
+/// when it finishes), unless focus has meanwhile gone somewhere on purpose.
+fn refocus(element: web_sys::HtmlElement, tries: u32) {
+    let lost = document()
+        .active_element()
+        .is_none_or(|active| document().body().is_some_and(|body| active == *body));
+    if !lost || !element.is_connected() {
+        return;
+    }
+    if !element.has_attribute("disabled") {
+        let _ = element.focus();
+    } else if tries > 0 {
+        gloo_timers::callback::Timeout::new(100, move || refocus(element, tries - 1)).forget();
+    }
+}
+
 /// Opens a native modal dialog. Native modals make the rest of the page inert
 /// and close on Escape; this adds `aria-modal` and returns focus to the
 /// invoker when closing would otherwise leave it on the page body (WebViews
@@ -29,10 +71,18 @@ pub(super) fn open(dialog: &web_sys::HtmlDialogElement) -> bool {
     if dialog.open() {
         return true;
     }
+    track_focus();
+    let body = document().body();
     let invoker = document()
         .active_element()
         .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        .filter(|e| !dialog.contains(Some(e)));
+        .filter(|e| {
+            body.as_ref()
+                .is_none_or(|body| e != body.unchecked_ref::<web_sys::HtmlElement>())
+        })
+        // The invoker may have lost focus by being disabled while it works.
+        .or_else(|| LAST_FOCUS.with(|last| last.borrow().clone()))
+        .filter(|e| e.is_connected() && !dialog.contains(Some(e)));
     let _ = dialog.set_attribute("aria-modal", "true");
     if dialog.show_modal().is_err() {
         return false;
@@ -45,7 +95,9 @@ pub(super) fn open(dialog: &web_sys::HtmlDialogElement) -> bool {
                     || target.contains(Some(&active))
             });
             if lost && invoker.is_connected() {
-                let _ = invoker.focus();
+                // Still disabled while the retried action runs: focus it once
+                // it is enabled again (for up to three seconds).
+                refocus(invoker, 30);
             }
         });
         let options = web_sys::AddEventListenerOptions::new();

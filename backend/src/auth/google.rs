@@ -567,6 +567,10 @@ pub(super) fn complete(
         // attempt is marked failed, as a failed callback would have marked it.
         match c.transaction(|c| apply(c, &a, &mut mutations)) {
             Ok(response) => Ok(Ok(response)),
+            // A link whose confirmation lapsed while the person was at Google
+            // stays ready: after confirming again, the same ticket redeems it
+            // (still bound to its browser or loopback secret, and to its expiry).
+            Err(error @ Failure::Reauthenticate(_)) => Ok(Err(error)),
             Err(error) => {
                 execute(c,"UPDATE oauth_attempts SET status='failed' WHERE ticket_hash=$1", &[&ticket_hash])?;
                 let message = if matches!(error, Failure::Invalid(UNVERIFIED)) { UNVERIFIED } else { failed(&a.purpose) };
@@ -661,9 +665,17 @@ mod tests {
             account(&mut c, session.account_id).unwrap().identities,
             vec![IdentityProvider::Password]
         );
-        // Linking requires recent reauthentication.
+        // Linking requires recent reauthentication; without it the ready attempt
+        // asks for confirmation and stays ready to redeem afterwards.
         let ticket = create(&mut c, "link", Some(&session), "google-owner");
-        assert!(failed(&mut c, &ticket, LINK_FAILED));
+        assert!(matches!(
+            complete(&mut c, &ticket, None),
+            Err(Failure::Reauthenticate(id)) if id == session.id
+        ));
+        assert!(matches!(
+            complete(&mut c, &ticket, None),
+            Err(Failure::Reauthenticate(_))
+        ));
         dispatch(
             &pool,
             &grant1.token,
@@ -1389,6 +1401,31 @@ mod tests {
                     assert!(cleared.contains("Max-Age=0"));
                     assert_eq!(status(c, &ticket).as_deref(), Some("ready"));
                     assert!(!applied(c));
+                    if purpose == GooglePurpose::Link {
+                        // The confirmation lapsed while at Google: redemption asks
+                        // for it again on the starting session and keeps the
+                        // ticket ready, so confirming lets the same ticket finish.
+                        execute(
+                            c,
+                            "UPDATE sessions SET reauthenticated_at=NULL WHERE id=$1::uuid",
+                            &[&sid],
+                        )
+                        .unwrap();
+                        assert!(matches!(
+                            complete(c, &ticket, None),
+                            Err(Failure::Reauthenticate(refused)) if refused == session.id
+                        ));
+                        assert_eq!(status(c, &ticket).as_deref(), Some("ready"));
+                        assert!(!applied(c));
+                        dispatch(
+                            &pool,
+                            token,
+                            AccountRequest::Reauthenticate {
+                                password: "correct test password".into(),
+                            },
+                        )
+                        .unwrap();
+                    }
                     assert!(complete(c, &ticket, None).is_ok());
                     assert!(applied(c));
                     assert!(matches!(

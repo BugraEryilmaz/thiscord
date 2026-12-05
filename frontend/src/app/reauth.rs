@@ -51,6 +51,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>
     };
     client::set_reauthenticator(Some(Rc::new(prompt)));
+    super::dialog::track_focus();
     on_cleanup(move || {
         client::set_reauthenticator(None);
         // Requests still waiting (for example, after signing out) give up.

@@ -211,16 +211,9 @@ fn queue_mail(
             &[&key],
         )?;
         if accepted.is_empty() {
-            let hourly: Vec<bool> = query(
-                c,
-                "SELECT to_jsonb(last_sent_at<=now()-interval '1 minute') AS data FROM mail_recipient_limits WHERE recipient_hash=$1",
-                &[&key],
-            )?;
-            return Err(Failure::Throttled(if hourly == [true] {
-                "Too many emails were sent to this address. Try again later"
-            } else {
-                "An email was just sent to this address. Wait a minute, then try again"
-            }));
+            mail_limit(c, recipient)?;
+            // Changed between the check and the claim: refuse as the hourly limit.
+            return Err(Failure::Throttled(HOURLY_LIMIT));
         }
         execute(
             c,
@@ -234,6 +227,24 @@ fn queue_mail(
         &[&account.to_string(), recipient, purpose, body],
     )?;
     Ok(())
+}
+const HOURLY_LIMIT: &str = "Too many emails were sent to this address. Try again later";
+/// Refuses if mail to `recipient` would be throttled right now. Read-only: the
+/// slot is still claimed atomically when the mail is queued (`queue_mail`), but
+/// checking first lets a request refuse plainly before asking for confirmation.
+fn mail_limit(c: &mut PgConnection, recipient: &str) -> Result<(), Failure> {
+    let state: Vec<[bool; 2]> = query(
+        c,
+        "SELECT to_jsonb(ARRAY[last_sent_at<=now()-interval '1 minute', window_start<=now()-interval '1 hour' OR sent<5]) AS data FROM mail_recipient_limits WHERE recipient_hash=$1",
+        &[&recipient_key(recipient)],
+    )?;
+    match state.first() {
+        Some([false, _]) => Err(Failure::Throttled(
+            "An email was just sent to this address. Wait a minute, then try again",
+        )),
+        Some([true, false]) => Err(Failure::Throttled(HOURLY_LIMIT)),
+        _ => Ok(()),
+    }
 }
 /// Throttle key of an inbox: `+tags` and, for Gmail, dots and `googlemail.com`
 /// reach the same mailbox, so they share one budget. Only the hash is stored.
@@ -755,6 +766,7 @@ pub(super) fn dispatch(
                         // (bounded by the per-address rate limit); a race still fails as 409.
                         if taken(c,"email",&address,id)? { return Err(Failure::Invalid("That email address is already in use")); }
                         if current.email_verified && current.email == address { return Err(Failure::Invalid("That is already your email address")); }
+                        mail_limit(c,&address)?;
                         recent(&session)?;
                         if current.email_verified {
                             // The verified address stays until the new one is confirmed.
