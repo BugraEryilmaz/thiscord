@@ -437,7 +437,7 @@ pub async fn overlay_snapshot(app: tauri::AppHandle) -> Result<Option<OverlaySna
         .state::<crate::native_audio::AudioState>()
         .engine
         .clone();
-    let audio = tauri::async_runtime::spawn_blocking(move || {
+    let mut audio = tauri::async_runtime::spawn_blocking(move || {
         // Only speaking/mute presentation is needed; skip the quality report.
         engine.command(thiscord_frontend::audio::Command::Peek)
     })
@@ -448,6 +448,9 @@ pub async fn overlay_snapshot(app: tauri::AppHandle) -> Result<Option<OverlaySna
     if !voice.connected || voice.channel_id != before.channel_id {
         return Ok(Some(idle));
     }
+    audio.soundboard = app
+        .state::<crate::native_soundboard::SoundboardState>()
+        .playing();
     let mut snapshot = thiscord_frontend::voice_overlay::snapshot(&voice, &audio);
     for person in snapshot.participants.iter_mut().filter(|p| p.is_self) {
         person.muted = audio_settings.muted;

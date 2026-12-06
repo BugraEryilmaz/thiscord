@@ -7,7 +7,6 @@ use super::{
     icons::{Glyph, Icon},
     settings::ConfirmButton,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use leptos::{prelude::*, wasm_bindgen::JsCast};
 use serde_json::json;
 use thiscord_shared::{ChannelId, GuildId, SoundId, soundboard::*};
@@ -43,9 +42,15 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
     let open = RwSignal::new(false);
     let sounds = RwSignal::new(None::<Result<SoundboardState, String>>);
     let notice = RwSignal::new(String::new());
+    // Whether the notice confirms an added sound rather than reporting a problem.
+    let added = RwSignal::new(false);
     let position = RwSignal::new((8.0, 8.0));
     let group = NodeRef::<leptos::html::Div>::new();
     let trigger = NodeRef::<leptos::html::Button>::new();
+    let adding = RwSignal::new(false);
+    // Memoized: voice status updates often and must not remount the dialog.
+    let guild = Memo::new(move |_| call(ui).map(|(guild, _)| guild));
+    let can_manage = move || sounds.with(|s| matches!(s, Some(Ok(state)) if state.can_manage));
     let available = move || {
         (client::desktop() || super::audio::browser_voice(ui))
             && ui.voice.get().connected
@@ -94,6 +99,7 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
         }
         sounds.set(None);
         notice.set(String::new());
+        added.set(false);
         leptos::task::spawn_local(async move {
             let request = SoundboardRequest::List {
                 guild_id,
@@ -131,6 +137,7 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
             return;
         };
         notice.set(String::new());
+        added.set(false);
         leptos::task::spawn_local(async move {
             // Native process on desktop, browser voice in the web client.
             let result = crate::audio_control::AudioControl::default()
@@ -143,6 +150,7 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
                 && !notice.is_disposed()
             {
                 notice.set(error);
+                added.set(false);
             }
         });
     };
@@ -156,12 +164,18 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
             <Show when=move || open.get()>
                 <div class="soundboard-popover" role="dialog" aria-label=move || crate::i18n::t("Soundboard")
                     style:left=move || format!("{}px", position.get().0) style:bottom=move || format!("{}px", position.get().1)>
-                    <h2 class="soundboard-title"><Icon kind=Glyph::Soundboard/><span>{move || crate::i18n::t("Soundboard")}</span></h2>
+                    <div class="soundboard-head">
+                        <h2 class="soundboard-title"><Icon kind=Glyph::Soundboard/><span>{move || crate::i18n::t("Soundboard")}</span></h2>
+                        <Show when=can_manage>
+                            <button type="button" class="soundboard-add" aria-label=move || crate::i18n::t("Add a sound") data-tip=move || crate::i18n::t("Add a sound")
+                                aria-haspopup="dialog" on:click=move |_| adding.set(true)><Icon kind=Glyph::Plus/><span>{move || crate::i18n::t("Add")}</span></button>
+                        </Show>
+                    </div>
                     {move || match sounds.get() {
                         None => view! {<p class="soundboard-empty">{move || crate::i18n::t("Loading sounds…")}</p>}.into_any(),
                         Some(Err(error)) => view! {<p class="soundboard-empty" role="alert">{error}</p>}.into_any(),
                         Some(Ok(state)) if state.sounds.is_empty() => view! {<p class="soundboard-empty">{move || if state.can_manage {
-                            crate::i18n::t("No sounds yet. Add some in Server settings → Soundboard.")
+                            crate::i18n::t("No sounds yet. Press Add to upload one.")
                         } else {
                             crate::i18n::t("This server has no sounds yet.")
                         }}</p>}.into_any(),
@@ -175,9 +189,16 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
                             </button>}
                         }).collect_view()}</div>}.into_any(),
                     }}
-                    <Show when=move || !notice.get().is_empty()><p class="soundboard-notice" role="status">{move || crate::i18n::message(notice.get())}</p></Show>
+                    <Show when=move || !notice.get().is_empty()><p class="soundboard-notice" class:soundboard-success=move || added.get() role="status">{move || crate::i18n::message(notice.get())}</p></Show>
                 </div>
             </Show>
+            {move || guild.get().map(|guild| view! {
+                <super::sound_upload::AddSound ui=ui guild=guild open=adding on_added=Callback::new(move |(state, name): (SoundboardState, String)| {
+                    sounds.set(Some(Ok(state)));
+                    notice.set(thiscord_frontend::localized_format!(crate::i18n::language(), "Added “{}”. Click it to play it for everyone.", name));
+                    added.set(true);
+                })/>
+            })}
         </div>
     </Show>}
 }
@@ -194,10 +215,7 @@ pub(super) fn Panel(ui: Ui) -> impl IntoView {
 #[component]
 fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
     let state = RwSignal::new(None::<SoundboardState>);
-    let name = RwSignal::new(String::new());
-    let emoji = RwSignal::new(String::new());
-    let file = RwSignal::new(None::<(String, Vec<u8>)>);
-    let input = NodeRef::<leptos::html::Input>::new();
+    let adding = RwSignal::new(false);
     let run = move |request: SoundboardRequest| {
         if ui.busy.get_untracked() {
             return;
@@ -213,17 +231,8 @@ fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
             }
             match result {
                 Ok(next) => {
-                    match request {
-                        SoundboardRequest::Upload { .. } => {
-                            name.set(String::new());
-                            emoji.set(String::new());
-                            file.set(None);
-                            ui.status.set(crate::i18n::t("Sound added").into());
-                        }
-                        SoundboardRequest::Delete { .. } => {
-                            ui.status.set(crate::i18n::t("Sound deleted").into());
-                        }
-                        SoundboardRequest::List { .. } => {}
+                    if matches!(request, SoundboardRequest::Delete { .. }) {
+                        ui.status.set(crate::i18n::t("Sound deleted").into());
                     }
                     state.set(Some(next));
                 }
@@ -252,88 +261,27 @@ fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
         guild_id: guild,
         channel_id: None,
     });
-    let choose = move |event| {
-        let target = event_target::<web_sys::HtmlInputElement>(&event);
-        let Some(selected) = target.files().and_then(|files| files.get(0)) else {
-            return;
-        };
-        if selected.size() == 0.0 || selected.size() > MAX_UPLOAD_BYTES as f64 {
-            file.set(None);
-            target.set_value("");
-            ui.status
-                .set(crate::i18n::t("Choose a sound file up to 1 MiB").into());
-            return;
-        }
-        let filename = selected.name();
-        leptos::task::spawn_local(async move {
-            match wasm_bindgen_futures::JsFuture::from(selected.array_buffer()).await {
-                Ok(buffer) if !file.is_disposed() => {
-                    if name.get_untracked().trim().is_empty() {
-                        let stem = filename
-                            .rsplit_once('.')
-                            .map_or(filename.as_str(), |(stem, _)| stem);
-                        name.set(
-                            stem.trim()
-                                .chars()
-                                .take(MAX_NAME_CHARS)
-                                .collect::<String>()
-                                .trim()
-                                .to_owned(),
-                        );
-                    }
-                    file.set(Some((filename, js_sys::Uint8Array::new(&buffer).to_vec())));
-                }
-                Ok(_) => {}
-                Err(_) => ui
-                    .status
-                    .set(crate::i18n::t("Cannot read this file. Please choose it again").into()),
-            }
-        });
-    };
     let full = move || {
         state
             .get()
             .is_some_and(|s| uploaded(&s) >= s.limit as usize)
     };
-    let ready = move || {
-        let emoji = emoji.get();
-        file.get().is_some()
-            && valid_name(name.get().trim())
-            && (emoji.trim().is_empty() || valid_emoji(emoji.trim()))
-            && !full()
-    };
-    let upload = move || {
-        let (Some(current), Some((_, bytes))) = (state.get_untracked(), file.get_untracked())
-        else {
-            return;
-        };
-        let emoji = emoji.get_untracked();
-        let emoji = emoji.trim();
-        run(SoundboardRequest::Upload {
-            guild_id: guild,
-            revision: current.revision,
-            name: name.get_untracked().trim().to_owned(),
-            emoji: (!emoji.is_empty()).then(|| emoji.to_owned()),
-            audio_base64: STANDARD.encode(bytes),
-        });
-        if let Some(input) = input.get_untracked() {
-            input.set_value("");
-        }
-    };
     view! {
-        <form class="settings-card" on:submit=move |e: leptos::ev::SubmitEvent| { e.prevent_default(); if ready() { upload(); } }>
-            <h3>{move || crate::i18n::t("Add a sound")}</h3>
-            <p class="settings-hint">{move || crate::i18n::t("Upload WAV, MP3, Ogg Vorbis or FLAC up to 1 MiB. Sounds are trimmed to 5 seconds and their loudness is evened out.")}</p>
-            <fieldset class="space-y-4" disabled=move || ui.busy.get() || state.get().is_none()>
-                <label class="settings-field"><span>{move || crate::i18n::t("Sound file")}</span>
-                    <input node_ref=input type="file" accept="audio/*,.wav,.mp3,.ogg,.oga,.flac" on:change=choose/></label>
-                <label class="settings-field"><span>{move || crate::i18n::t("Name")}</span>
-                    <input type="text" maxlength=MAX_NAME_CHARS.to_string() prop:value=move || name.get() on:input=move |e| name.set(event_target_value(&e))/></label>
-                <label class="settings-field"><span>{move || crate::i18n::t("Emoji (optional)")}</span>
-                    <input type="text" maxlength="8" placeholder="🦆" prop:value=move || emoji.get() on:input=move |e| emoji.set(event_target_value(&e))/></label>
-                <div class="settings-actions"><button class="settings-primary" disabled=move || !ready()>{move || crate::i18n::t("Upload sound")}</button></div>
-            </fieldset>
-        </form>
+        <section class="settings-card sound-add-card">
+            <div class="min-w-0 flex-1">
+                <h3>{move || crate::i18n::t("Add a sound")}</h3>
+                <p class="settings-hint">{move || crate::i18n::t("Upload a recording and choose up to 5 seconds of it to play. Loudness is evened out automatically. You can also add sounds with the Add button in the soundboard during a call.")}</p>
+                // Why Add sound is unavailable, next to the button it disables.
+                <Show when=full><p class="settings-hint sound-add-full" id="sound-add-full">{move || crate::i18n::t("This server has used all its custom sound slots. Delete one below to add another.")}</p></Show>
+            </div>
+            <button type="button" class="settings-primary" aria-haspopup="dialog" disabled=move || ui.busy.get() || state.get().is_none() || full()
+                aria-describedby=move || full().then_some("sound-add-full")
+                on:click=move |_| adding.set(true)><Icon kind=Glyph::Plus/><span>{move || crate::i18n::t("Add sound")}</span></button>
+        </section>
+        <super::sound_upload::AddSound ui=ui guild=guild open=adding on_added=Callback::new(move |(next, name): (SoundboardState, String)| {
+            state.set(Some(next));
+            ui.status.set(thiscord_frontend::localized_format!(crate::i18n::language(), "Added “{}”", name));
+        })/>
         <section class="settings-card">
             <h3>{move || crate::i18n::t("Server sounds")}</h3>
             <p class="settings-hint">{move || state.get().map(|s| thiscord_frontend::localized_format!(crate::i18n::language(), "{count} of {limit} sounds used. Control who can see and play them with the Use soundboard permission in Roles or Channels & permissions.", count = uploaded(&s), limit = s.limit))}</p>

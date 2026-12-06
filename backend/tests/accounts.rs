@@ -52,6 +52,15 @@ fn database() -> Database {
     }
 }
 async fn call(app: &Router, command: Value, token: Option<&str>, expected: StatusCode) -> Value {
+    call_with(app, command, token, &[], expected).await
+}
+async fn call_with(
+    app: &Router,
+    command: Value,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    expected: StatusCode,
+) -> Value {
     static NEXT: AtomicU16 = AtomicU16::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut builder = Request::builder()
@@ -60,6 +69,9 @@ async fn call(app: &Router, command: Value, token: Option<&str>, expected: Statu
         .header("content-type", "application/json");
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
     }
     let mut request = builder.body(Body::from(command.to_string())).unwrap();
     request
@@ -916,14 +928,56 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     .await;
     let rename = |username: &str| json!({"action":"change_username","username":username});
     let change = |email: &str| json!({"action":"change_email","email":email});
-    // Both identifiers need recent reauthentication.
-    call(
+    // Both identifiers need recent reauthentication. The refusal says so, so
+    // clients can ask for the password in place and retry.
+    let refused = call(
         &app,
         rename("new_name"),
         Some(&session),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(refused["code"], "forbidden");
+    assert_eq!(refused["reauthenticate"], true);
+    // The refusal names its session. A retry naming it runs only on that
+    // session: another session (a cookie replaced by another tab) or a bad
+    // value is refused before anything runs; the same session goes ahead.
+    let refused_session = refused["session"].as_str().unwrap().to_owned();
+    let other = token(&call(&app, login("rename_me"), None, StatusCode::OK).await);
+    for (token, named, expected) in [
+        (&other, refused_session.as_str(), StatusCode::CONFLICT),
+        (&session, "not-a-session", StatusCode::CONFLICT),
+        (&session, refused_session.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let body = call_with(
+            &app,
+            rename("new_name"),
+            Some(token),
+            &[(RETRY_SESSION_HEADER, named)],
+            expected,
+        )
+        .await;
+        assert_eq!(body["code"] == "conflict", expected == StatusCode::CONFLICT);
+    }
+    // A change that would fail anyway says why, without asking to confirm first.
+    for refused in [
+        call(
+            &app,
+            rename("taken_name"),
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        call(
+            &app,
+            change("taken@example.com"),
+            Some(&session),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+    ] {
+        assert!(refused.get("reauthenticate").is_none());
+    }
     call(
         &app,
         change("new@example.com"),
@@ -932,7 +986,32 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     )
     .await;
     let reauthenticate = json!({"action":"reauthenticate","password":password});
-    call(&app, reauthenticate, Some(&session), StatusCode::OK).await;
+    // The confirmation is bound like the retry: confirming on a replaced
+    // session (another tab signed in again) is refused and confirms nothing,
+    // so that session still needs its own confirmation.
+    call_with(
+        &app,
+        reauthenticate.clone(),
+        Some(&other),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::CONFLICT,
+    )
+    .await;
+    call(
+        &app,
+        rename("other_name"),
+        Some(&other),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    call_with(
+        &app,
+        reauthenticate,
+        Some(&session),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::OK,
+    )
+    .await;
 
     for invalid in ["x", "has space", "taken_name", "Rename_Me"] {
         call(
@@ -943,7 +1022,15 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
         )
         .await;
     }
-    let renamed = call(&app, rename(" New_Name "), Some(&session), StatusCode::OK).await;
+    // After confirming, the bound retry completes.
+    let renamed = call_with(
+        &app,
+        rename(" New_Name "),
+        Some(&session),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(renamed["account"]["username"], "new_name");
     call(&app, login("rename_me"), None, StatusCode::UNAUTHORIZED).await;
     call(&app, login("new_name"), None, StatusCode::OK).await;
@@ -1006,6 +1093,18 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     let resent = email_change_link(&db);
     assert_ne!(second, resent);
     assert_eq!(open_link(&app, &second).await.0, StatusCode::BAD_REQUEST);
+    // An address that was just mailed is refused before asking for a
+    // confirmation that could not help.
+    sql(&db, "UPDATE sessions SET reauthenticated_at=NULL");
+    let throttled = call(
+        &app,
+        change("second@example.com"),
+        Some(&session),
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+    assert_eq!(throttled["reauthenticate"], json!(null));
+    sql(&db, "UPDATE sessions SET reauthenticated_at=now()");
     // Cancelling withdraws the change.
     let cancel = json!({"action":"cancel_email_change"});
     let cancelled = call(&app, cancel, Some(&session), StatusCode::OK).await;
@@ -1208,6 +1307,15 @@ async fn accounts_sessions_recovery_and_deletion() {
     )
     .await;
     let active = token(&call(&app, login("correct horse battery"), None, StatusCode::OK).await);
+    // A password that would be refused anyway is refused without a prompt.
+    let short = call(
+        &app,
+        json!({"action":"change_password","password":"short"}),
+        Some(&active),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(short["reauthenticate"], json!(null));
     call(
         &app,
         json!({"action":"change_password","password":"new correct password"}),

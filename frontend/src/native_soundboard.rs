@@ -2,14 +2,22 @@
 //! is downloaded here with the call's credential and never crosses Tauri IPC.
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Manager, State};
-use thiscord_frontend::audio::{AudioEngine, Command, clips::Clip, connection::Connection};
+use thiscord_frontend::{
+    audio::{
+        AudioEngine, Command,
+        clips::{self, Clip},
+        connection::Connection,
+    },
+    soundboard::Activity,
+};
+const SHORT_HOLD_MS: u64 = Activity::SHORT_HOLD_MS;
 use thiscord_shared::{
     AccountId, ChannelId, GuildId, SoundId,
-    soundboard::{MAX_PCM_BYTES, audio_path, decode_pcm},
+    soundboard::{MAX_PCM_BYTES, SAMPLE_RATE, audio_path, decode_pcm},
 };
 use tokio::sync::mpsc;
 
@@ -36,9 +44,164 @@ pub struct SoundboardState {
     volumes: Mutex<Option<BTreeMap<AccountId, u16>>>,
     /// Serializes read-modify-write updates of the volumes file.
     file: Mutex<()>,
+    /// Who is playing a sound on this device, for rosters and the overlay.
+    /// Shared with the audio worker, which records a play once it is accepted.
+    mixing: Arc<Mutex<Mixing>>,
+}
+
+/// What the output's mixer is playing: the slots its device callback publishes
+/// and who started each recent clip (tags are unique per process).
+#[derive(Default)]
+struct Mixing {
+    slots: Option<clips::Playing>,
+    players: VecDeque<Play>,
+}
+
+/// A clip the mixer accepted: its tag, who played it, when it was accepted
+/// (it starts at the next device callback), how long it lasts, and when a
+/// status poll first saw that the mixer had started it, in ms.
+#[derive(Clone, Copy)]
+struct Play {
+    tag: u64,
+    account: AccountId,
+    accepted: u64,
+    duration: u64,
+    seen: Option<u64>,
+}
+
+impl Play {
+    /// The minimum display time for a sound shorter than the voice list's
+    /// refresh: once the mixer has started it (`started`), it stays shown
+    /// until 500 ms after the first poll that saw it started, so the poll
+    /// after the one that missed it still catches it, even when a poll fell
+    /// between acceptance and the first device callback. Never later than a
+    /// second after acceptance (a poll comes every 500 ms), and never once the
+    /// mixer forgot it (a deafen or a closed output clears `started`).
+    fn held(&mut self, started: bool, now: u64) -> bool {
+        if self.duration >= SHORT_HOLD_MS
+            || !started
+            || now >= self.accepted.saturating_add(2 * SHORT_HOLD_MS)
+        {
+            return false;
+        }
+        let seen = *self.seen.get_or_insert(now);
+        now < seen.saturating_add(SHORT_HOLD_MS)
+    }
+}
+
+impl Mixing {
+    const PLAYERS: usize = 16;
+    fn accepted(&mut self, slots: clips::Playing, play: Play) {
+        self.slots = Some(slots);
+        self.players.push_back(play);
+        while self.players.len() > Self::PLAYERS {
+            self.players.pop_front();
+        }
+    }
+    fn who(&self, keep: impl Fn(&clips::Playing, &Play) -> bool) -> Vec<AccountId> {
+        let Some(slots) = &self.slots else {
+            return Vec::new();
+        };
+        let mut who: Vec<AccountId> = self
+            .players
+            .iter()
+            .filter(|play| keep(slots, play))
+            .map(|play| play.account)
+            .collect();
+        who.sort_unstable();
+        who.dedup();
+        who
+    }
+    /// Exactly what the mixer is playing now.
+    fn playing(&self) -> Vec<AccountId> {
+        self.who(|slots, play| clips::tags(slots).contains(&play.tag))
+    }
+    /// The minimum display time ([`Play::held`]) for sounds the mixer
+    /// actually started (`clips::started`, so never one it discarded, and
+    /// never past a deafen).
+    fn held_short(&mut self, now: u64) -> Vec<AccountId> {
+        let Some(slots) = self.slots.clone() else {
+            return Vec::new();
+        };
+        let mut held: Vec<AccountId> = self
+            .players
+            .iter_mut()
+            .filter_map(|play| {
+                let started = clips::started(&slots, play.tag);
+                play.held(started, now).then_some(play.account)
+            })
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }
+}
+
+/// Milliseconds on a process-wide monotonic clock.
+fn now() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl SoundboardState {
+    /// Starts `clip` for `account` at this device's level. They light up while
+    /// the output's mixer plays it.
+    fn start(
+        &self,
+        engine: &AudioEngine,
+        connection: &Connection,
+        account: AccountId,
+        clip: Clip,
+        gain: f32,
+    ) {
+        let duration = (clip.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+        let mixing = self.mixing.clone();
+        engine.notify(Command::Soundboard {
+            connection: connection.clone(),
+            clip,
+            gain,
+            started: Some(Box::new(move |started: clips::Started| {
+                if let Ok(mut mixing) = mixing.lock() {
+                    mixing.accepted(
+                        started.playing,
+                        Play {
+                            tag: started.tag,
+                            account,
+                            accepted: now(),
+                            duration,
+                            seen: None,
+                        },
+                    );
+                }
+            })),
+        });
+    }
+    /// Who this device's mixer is playing a sound for right now, read from the
+    /// slots its device callback publishes (the overlay, polled every 100 ms).
+    pub fn playing(&self) -> Vec<AccountId> {
+        self.mixing
+            .lock()
+            .map(|mixing| mixing.playing())
+            .unwrap_or_default()
+    }
+    /// [`Self::playing`], plus sounds shorter than the voice list's 500 ms
+    /// refresh, held until 500 ms after the first call that saw the mixer
+    /// start them ([`Play::held`]). Every `audio_status` caller (the call's
+    /// status loop, and the audio settings pages while open) shares that
+    /// first look: they all write the one status the voice list draws, so the
+    /// first call that sees a sound is the one that puts it on screen.
+    pub fn shown(&self) -> Vec<AccountId> {
+        let now = now();
+        let Ok(mut mixing) = self.mixing.lock() else {
+            return Vec::new();
+        };
+        let mut shown = mixing.playing();
+        shown.extend(mixing.held_short(now));
+        shown.sort_unstable();
+        shown.dedup();
+        shown
+    }
     fn cached(&self, sound: SoundId) -> Option<Clip> {
         self.cache.lock().ok()?.0.get(&sound).cloned()
     }
@@ -90,12 +253,22 @@ impl SoundboardState {
         }
         Ok(volumes.clone().unwrap_or_default())
     }
+    /// Deafening discards the clips in the mixer, so nobody is playing any
+    /// more and no short sound stays held (the callback also forgets them).
+    pub fn silenced(&self) {
+        if let Ok(mut mixing) = self.mixing.lock() {
+            mixing.players.clear();
+        }
+    }
     pub fn clear(&self) {
         if let Ok(mut requests) = self.requests.lock() {
             *requests = None;
         }
         if let Ok(mut cache) = self.cache.lock() {
             *cache = Default::default();
+        }
+        if let Ok(mut mixing) = self.mixing.lock() {
+            *mixing = Mixing::default();
         }
     }
 }
@@ -262,11 +435,7 @@ impl Player {
             return;
         }
         if let Some(clip) = state.cached(sound) {
-            engine.notify(Command::Soundboard {
-                connection: connection.clone(),
-                clip,
-                gain,
-            });
+            state.start(engine, connection, account, clip, gain);
             return;
         }
         if let Some(waiting) = self.pending.get_mut(&sound) {
@@ -313,11 +482,7 @@ impl Player {
                 for (at, account) in waiting {
                     let gain = state.gain(account);
                     if listening && at.elapsed() < LATE && gain > 0.0 {
-                        engine.notify(Command::Soundboard {
-                            connection: connection.clone(),
-                            clip: clip.clone(),
-                            gain,
-                        });
+                        state.start(engine, connection, account, clip.clone(), gain);
                     }
                 }
             }
@@ -356,4 +521,40 @@ async fn fetch(client: reqwest::Client, url: String, token: String) -> Result<Cl
     decode_pcm(&body)
         .map(Clip::from)
         .ok_or_else(|| "invalid_pcm".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(duration: u64) -> Play {
+        Play {
+            tag: 1,
+            account: serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap(),
+            accepted: 1_000,
+            duration,
+            seen: None,
+        }
+    }
+
+    #[test]
+    fn a_short_clip_is_caught_by_the_poll_after_one_that_missed_it() {
+        // Accepted at 1000 ms; a poll at 1005 ms comes before the first device
+        // callback, so the mixer has not started it yet.
+        let mut short = play(200);
+        assert!(!short.held(false, 1_005));
+        // It played from about 1010 to 1210 ms. The next poll, at 1505 ms, is
+        // past 500 ms after acceptance but still sees it.
+        assert!(short.held(true, 1_505));
+        assert!(short.held(true, 1_900));
+        assert!(!short.held(true, 2_005));
+        // Never a second after acceptance, however late the first poll.
+        let mut late = play(200);
+        assert!(!late.held(true, 2_000));
+        // Not once the mixer forgot it (deafened), nor a long sound.
+        let mut forgotten = play(200);
+        assert!(forgotten.held(true, 1_100));
+        assert!(!forgotten.held(false, 1_200));
+        assert!(!play(800).held(true, 1_100));
+    }
 }

@@ -31,6 +31,7 @@ mod nickname;
 mod notifications;
 mod permissions;
 mod profile;
+mod reauth;
 mod safety;
 mod screen;
 mod screen_player;
@@ -39,6 +40,7 @@ mod search;
 mod servers;
 mod settings;
 mod shortcuts;
+mod sound_upload;
 mod soundboard;
 mod status;
 mod tooltip;
@@ -319,7 +321,19 @@ fn track_visual_viewport() {
     // The app shell lives for the whole page.
     listener.forget();
 }
+thread_local! {
+    /// Bumped by every Google attempt and cancellation, so a start that was
+    /// still in flight when the user cancelled never opens the browser.
+    static GOOGLE_ATTEMPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn next_google_attempt() -> u64 {
+    GOOGLE_ATTEMPT.with(|attempt| {
+        attempt.set(attempt.get().wrapping_add(1));
+        attempt.get()
+    })
+}
 fn cancel_google(ui: Ui) {
+    next_google_attempt();
     let ticket = ui.ticket.get_untracked();
     ui.ticket.set(None);
     ui.authorization_url.set(None);
@@ -345,30 +359,86 @@ fn google(ui: Ui, purpose: GooglePurpose) {
         return;
     }
     ui.busy.set(true);
-    ui.status.set("Preparing Google sign-in…".into());
     leptos::task::spawn_local(async move {
+        let result = google_attempt(ui, purpose, None).await;
+        ui.busy.set(false);
+        if let Err(error) = result {
+            ui.status.set(error);
+        }
+    });
+}
+/// One Google attempt in the system browser, cleaned up however it ends.
+/// `Ok(true)` once Google finished it, `Ok(false)` when it was cancelled.
+/// Does not take `ui.busy`, so the identity prompt can run it while the
+/// action that needed it waits. `bound` names the session an identity prompt
+/// confirms for, so a web cookie replaced meanwhile is refused (`send_bound`).
+async fn google_attempt(
+    ui: Ui,
+    purpose: GooglePurpose,
+    bound: Option<thiscord_shared::SessionId>,
+) -> Result<bool, String> {
+    ui.status.set("Preparing Google sign-in…".into());
+    // What this attempt owns, so its cleanup never touches a newer attempt's
+    // ticket or desktop callback.
+    let attempt = std::cell::Cell::new(next_google_attempt());
+    let own = std::cell::RefCell::new(None::<String>);
+    {
         let result = async {
-            let callback = if client::desktop() {
-                Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
-            } else {
-                None
-            };
             let token = ui.token.get_untracked();
-            let AccountResponse::GoogleStarted {
-                authorization_url,
-                ticket,
-            } = client::request(
-                &AccountRequest::GoogleStart {
+            // `Some` after the user confirmed: the session the server refused.
+            let mut retry: Option<Option<thiscord_shared::SessionId>> = None;
+            let (authorization_url, ticket) = loop {
+                let callback = if client::desktop() {
+                    Some(client::native::<String>("prepare_google", serde_json::json!({})).await?)
+                } else {
+                    None
+                };
+                let start = AccountRequest::GoogleStart {
                     purpose,
                     callback,
                     device: device_name().into(),
-                },
-                token.as_deref(),
-            )
-            .await?
-            else {
-                return Err("Unexpected Google response".to_string());
+                };
+                match client::send_bound(
+                    thiscord_shared::account::ACCOUNT_PATH,
+                    &start,
+                    token.as_deref(),
+                    retry.flatten().or(bound),
+                )
+                .await
+                {
+                    Ok(AccountResponse::GoogleStarted {
+                        authorization_url,
+                        ticket,
+                    }) => break (authorization_url, ticket),
+                    Ok(_) => return Err("Unexpected Google response".to_string()),
+                    // Linking needs recent reauthentication. Confirming with Google
+                    // replaces this attempt's desktop callback, so start over with a
+                    // fresh one instead of resending the old request, bound to the
+                    // refused session like any other retry.
+                    Err(refusal) if refusal.reauthenticate && retry.is_none() => {
+                        match client::confirm_identity(refusal.session).await {
+                            Some(true) => {
+                                // A Google confirmation ran its own attempt.
+                                retry = Some(refusal.session);
+                                attempt.set(next_google_attempt());
+                            }
+                            Some(false) => return Err(client::NOT_CONFIRMED.to_string()),
+                            None => return Err(refusal.message),
+                        }
+                        ui.status.set("Preparing Google sign-in…".into());
+                    }
+                    Err(refusal) if refusal.reauthenticate => {
+                        return Err(client::CONFIRMATION_LAPSED.to_string());
+                    }
+                    Err(refusal) => return Err(refusal.message),
+                }
             };
+            own.replace(Some(ticket.clone()));
+            if GOOGLE_ATTEMPT.with(std::cell::Cell::get) != attempt.get() {
+                // Cancelled while starting: cleanup releases the ticket instead
+                // of opening Google.
+                return Ok(false);
+            }
             ui.ticket.set(Some(ticket.clone()));
             if client::desktop() {
                 client::native::<()>(
@@ -390,10 +460,12 @@ fn google(ui: Ui, purpose: GooglePurpose) {
             // bound by their cookie and poll with the ticket alone.
             let mut notified = !client::desktop();
             let mut completion = None;
+            // `Some` after the user confirmed during redemption (see below).
+            let mut completed: Option<Option<thiscord_shared::SessionId>> = None;
             for _ in 0..150 {
                 gloo_timers::future::TimeoutFuture::new(2000).await;
                 if ui.ticket.get_untracked().as_deref() != Some(&ticket) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if !notified {
                     let Some(received) = client::native::<Option<LoopbackReceived>>(
@@ -407,14 +479,42 @@ fn google(ui: Ui, purpose: GooglePurpose) {
                     notified = true;
                     completion = received.completion;
                 }
-                let response = client::request(
+                let response = client::send_bound(
+                    thiscord_shared::account::ACCOUNT_PATH,
                     &AccountRequest::GoogleComplete {
                         ticket: ticket.clone(),
                         completion: completion.clone(),
                     },
                     None,
+                    completed.flatten().or(bound),
                 )
                 .await;
+                // Linking checks recent reauthentication again when it is
+                // applied. The prompt runs here rather than inside a generic
+                // request, so that a Google confirmation (its own attempt with
+                // its own ticket) cannot make this attempt look cancelled: once
+                // confirmed, this attempt takes its ticket back and redeems it
+                // again, bound to the refused session like any other retry.
+                let response = match response {
+                    Err(refusal) if refusal.reauthenticate && completed.is_none() => {
+                        match client::confirm_identity(refusal.session).await {
+                            Some(true) => {
+                                completed = Some(refusal.session);
+                                attempt.set(next_google_attempt());
+                                ui.ticket.set(Some(ticket.clone()));
+                                ui.status
+                                    .set("Finish signing in with Google in your browser".into());
+                                continue;
+                            }
+                            Some(false) => Err(client::NOT_CONFIRMED.to_string()),
+                            None => Err(refusal.message),
+                        }
+                    }
+                    Err(refusal) if refusal.reauthenticate => {
+                        Err(client::CONFIRMATION_LAPSED.to_string())
+                    }
+                    other => other.map_err(|refusal| refusal.message),
+                };
                 // Cancellation can arrive while redemption is in flight. Never install
                 // a late session; revoke it if the backend already issued one.
                 if ui.ticket.get_untracked().as_deref() != Some(&ticket) {
@@ -422,7 +522,7 @@ fn google(ui: Ui, purpose: GooglePurpose) {
                         let _ =
                             client::request(&AccountRequest::Logout, Some(&session.token)).await;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
                 match response? {
                     AccountResponse::Pending => {}
@@ -435,26 +535,31 @@ fn google(ui: Ui, purpose: GooglePurpose) {
                         {
                             ui.account.set(Some(account));
                         }
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
             Err("Google sign-in timed out. Try again".to_string())
         }
         .await;
-        if let Some(ticket) = ui.ticket.get_untracked() {
-            let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+        // Release only this attempt's ticket (a redeemed one is already gone),
+        // and clear the shared state only while it is still this attempt's.
+        if let Some(ticket) = own.take() {
+            if ui.ticket.get_untracked().as_deref() == Some(&ticket) {
+                ui.ticket.set(None);
+                ui.authorization_url.set(None);
+            }
+            if !matches!(result, Ok(true)) {
+                let _ = client::request(&AccountRequest::GoogleCancel { ticket }, None).await;
+            }
         }
-        if client::desktop() {
+        // The desktop loopback serves one attempt at a time; a newer attempt
+        // (or the cancel that bumped the counter) owns it now.
+        if client::desktop() && GOOGLE_ATTEMPT.with(std::cell::Cell::get) == attempt.get() {
             let _ = client::native::<()>("cancel_google", serde_json::json!({})).await;
         }
-        ui.ticket.set(None);
-        ui.authorization_url.set(None);
-        ui.busy.set(false);
-        if let Err(error) = result {
-            ui.status.set(error);
-        }
-    });
+        result
+    }
 }
 #[component]
 fn Field(
@@ -552,7 +657,7 @@ pub fn App() -> impl IntoView {
     provide_context(enlarge);
     if crate::account_client::admin_page() {
         return view! {
-            <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><dialog::AvatarHost enlarge/>
+            <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><reauth::Host ui=ui/><dialog::AvatarHost enlarge/>
             <Show when=move ||ui.account.get().is_some() fallback=move ||view!{<login::Login ui=ui admin=true/>}>
                 <admin::Dashboard ui=ui/>
             </Show>
@@ -625,7 +730,7 @@ pub fn App() -> impl IntoView {
             .with(|a| a.as_ref().is_some_and(|a| a.email_verified))
     });
     view! {
-        <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><dialog::AvatarHost enlarge/>
+        <tooltip::Host/><context_menu::Host ui=ui/><voice_bots::Host ui=ui/><dialog::ConfirmHost ui=ui/><reauth::Host ui=ui/><dialog::AvatarHost enlarge/>
         <invites::Host ui=ui/><nickname::Host ui=ui/>
         <updates::Host ui=ui/><activity::Host ui=ui/>
         <notifications::Host ui=ui/>

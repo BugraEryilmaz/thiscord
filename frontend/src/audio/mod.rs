@@ -249,6 +249,11 @@ pub enum Command {
         clip: clips::Clip,
         /// The player's local soundboard level, 0 < gain <= `clips::MAX_GAIN`.
         gain: f32,
+        /// Runs on the control worker once the clip is accepted for the output
+        /// (not while deafened or when every mixing slot is busy), with the
+        /// slots the device callback publishes while it mixes the clip, so
+        /// rosters light up only while this device actually plays it.
+        started: Option<Box<dyn FnOnce(clips::Started) + Send>>,
     },
     DebugStart(std::path::PathBuf),
     DebugStop,
@@ -1683,6 +1688,7 @@ impl Session {
                     .reference_dropped
                     .load(Ordering::Relaxed),
             underrun_samples: self.devices.control.underruns.load(Ordering::Relaxed),
+            soundboard: Vec::new(),
         }
     }
 }
@@ -1710,6 +1716,7 @@ fn stopped(message: String) -> AudioStatus {
         streams: vec![],
         dropped_samples: 0,
         underrun_samples: 0,
+        soundboard: Vec::new(),
     }
 }
 type Request = (Command, Option<mpsc::Sender<Result<AudioStatus, String>>>);
@@ -2044,6 +2051,7 @@ fn run(
                             connection,
                             clip,
                             gain,
+                            started,
                         } => {
                             if let Some(s) = session.as_ref().filter(|s| {
                                 s.connection
@@ -2052,9 +2060,20 @@ fn run(
                             }) && !s.devices.control.deafen.load(Ordering::Relaxed)
                                 && let Ok(mut sender) = s.devices.control.clips.lock()
                                 && let Some(sender) = sender.as_mut()
-                                && !sender.play(clip, gain)
                             {
-                                diagnostics::event("soundboard_queue_full", serde_json::json!({}));
+                                if let Some(tag) = sender.play(clip, gain) {
+                                    if let Some(started) = started {
+                                        started(clips::Started {
+                                            tag,
+                                            playing: sender.playing(),
+                                        });
+                                    }
+                                } else {
+                                    diagnostics::event(
+                                        "soundboard_queue_full",
+                                        serde_json::json!({}),
+                                    );
+                                }
                             }
                         }
                         Command::Status | Command::Peek => {}

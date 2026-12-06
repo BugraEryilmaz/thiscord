@@ -176,6 +176,8 @@ fn error(id: RequestId, code: ErrorCode, message: &str) -> ServerEvent {
             message: message.into(),
             request_id: id,
             fields: vec![],
+            reauthenticate: false,
+            session: None,
         },
     }
 }

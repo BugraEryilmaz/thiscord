@@ -215,6 +215,7 @@ fn failure_response(error: Failure, request_id: RequestId) -> Response {
                 message: "Voice test bot service is unavailable. Check that the matching bot companion is installed".into(),
                 request_id,
                 fields: vec![],
+                reauthenticate: false, session: None,
             }),
         ).into_response()
     } else {

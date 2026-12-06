@@ -6,9 +6,7 @@ use super::{
     icons::{Glyph, Icon},
 };
 use leptos::prelude::*;
-use thiscord_shared::account::{
-    Account, AccountRequest, AccountResponse, GooglePurpose, IdentityProvider,
-};
+use thiscord_shared::account::{Account, AccountRequest, AccountResponse};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Editing {
@@ -43,7 +41,8 @@ async fn send(ui: Ui, commands: Vec<AccountRequest>) -> Result<Option<Account>, 
 }
 
 /// Runs an identity command under the shared busy flag. `done` receives the
-/// updated account; errors stay inline in `error`.
+/// updated account; errors stay inline in `error`. A cancelled identity prompt
+/// is not an error: it is reported in the status bar and the draft stays.
 fn perform(
     ui: Ui,
     error: RwSignal<String>,
@@ -60,6 +59,7 @@ fn perform(
         ui.busy.set(false);
         match result {
             Ok(account) => done(account),
+            Err(message) if message == client::NOT_CONFIRMED => ui.status.set(message),
             Err(message) => {
                 let _ = error.try_set(message);
             }
@@ -205,7 +205,6 @@ pub(super) fn AccountDetails(ui: Ui) -> impl IntoView {
 #[component]
 fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl IntoView {
     let value = RwSignal::new(String::new());
-    let password = RwSignal::new(String::new());
     let error = RwSignal::new(String::new());
     let input = NodeRef::<leptos::html::Input>::new();
     Effect::new(move |_| {
@@ -213,12 +212,6 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
             let _ = input.focus();
         }
     });
-    let has_password = move || {
-        ui.account.with(|a| {
-            a.as_ref()
-                .is_some_and(|a| a.identities.contains(&IdentityProvider::Password))
-        })
-    };
     let username = kind == Editing::Username;
     let current = move || {
         ui.account.with(|a| {
@@ -237,25 +230,30 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
         let next = value.get().trim().to_ascii_lowercase();
         next.is_empty() || next == current()
     };
-    let close = move || editing.set(None);
+    let id = if username {
+        "identity-username-editor"
+    } else {
+        "identity-email-editor"
+    };
+    // Closing removes the editor and the control that had focus, so focus
+    // returns to the button that opened it (once it is enabled again).
+    let close = move || {
+        editing.set(None);
+        super::dialog::refocus_selector(&format!("[aria-controls={id}]"));
+    };
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if unchanged() || (has_password() && password.get_untracked().is_empty()) {
+        if unchanged() {
             return;
         }
         let next = value.get_untracked().trim().to_owned();
-        let mut commands = Vec::new();
-        if has_password() {
-            commands.push(AccountRequest::Reauthenticate {
-                password: password.get_untracked(),
-            });
-        }
-        password.set(String::new());
-        commands.push(if username {
+        // Without a recent confirmation the server refuses, and the in-place
+        // identity prompt (reauth.rs) asks for it and resends this change.
+        let commands = vec![if username {
             AccountRequest::ChangeUsername { username: next }
         } else {
             AccountRequest::ChangeEmail { email: next }
-        });
+        }];
         perform(ui, error, commands, move |account| {
             let Some(account) = account else {
                 return;
@@ -279,13 +277,11 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
                     account.email
                 )
             });
-            let _ = editing.try_set(None);
+            // `try_set` gives the value back only if the editor is gone.
+            if editing.try_set(None).is_none() {
+                super::dialog::refocus_selector(&format!("[aria-controls={id}]"));
+            }
         });
-    };
-    let id = if username {
-        "identity-username-editor"
-    } else {
-        "identity-email-editor"
     };
     view! {
         <form id=id class="identity-editor" on:submit=submit
@@ -314,22 +310,10 @@ fn Editor(ui: Ui, kind: Editing, editing: RwSignal<Option<Editing>>) -> impl Int
                 } else {
                     crate::i18n::t("We’ll email a confirmation link to the new address. Your current email keeps working for sign-in and recovery until you open it.")
                 }}</p>
-                <Show when=has_password fallback=move || view! {
-                    <div class="identity-google">
-                        <p class="settings-hint">{move || crate::i18n::t("Your account signs in with Google. Confirm with Google, then save within five minutes.")}</p>
-                        <button type="button" class="settings-secondary" on:click=move |_| super::google(ui, GooglePurpose::Reauthenticate)>{move || crate::i18n::t("Confirm with Google")}</button>
-                    </div>
-                }>
-                    <label class="field">
-                        <span class="field-label">{move || crate::i18n::t("Current password")}</span>
-                        <input class="field-input" type="password" autocomplete="current-password"
-                            prop:value=move || password.get() on:input=move |e| password.set(event_target_value(&e))/>
-                    </label>
-                </Show>
                 <p class="identity-error" role="alert">{move || crate::i18n::message(error.get())}</p>
                 <div class="settings-actions">
                     <button type="button" class="settings-secondary" on:click=move |_| close()>{move || crate::i18n::t("Cancel")}</button>
-                    <button type="submit" class="settings-primary" disabled=move || unchanged() || (has_password() && password.get().is_empty())>
+                    <button type="submit" class="settings-primary" disabled=unchanged>
                         {move || if ui.busy.get() { crate::i18n::t("Saving…") } else if username { crate::i18n::t("Save username") } else { crate::i18n::t("Send confirmation link") }}
                     </button>
                 </div>

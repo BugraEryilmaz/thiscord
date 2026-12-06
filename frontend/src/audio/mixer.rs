@@ -884,6 +884,7 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .play(clip.clone(), 1.0)
+                .is_some()
         };
         assert!(play(&clip));
         let mut out = [0.0_f32; frames::SAMPLES];

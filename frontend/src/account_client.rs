@@ -1,5 +1,5 @@
 use gloo_net::http::Request;
-use thiscord_shared::{ApiError, account::*};
+use thiscord_shared::{ApiError, ErrorCode, account::*};
 use wasm_bindgen::prelude::*;
 
 pub fn admin_page() -> bool {
@@ -113,15 +113,83 @@ pub async fn request(
 ) -> Result<AccountResponse, String> {
     api_request(ACCOUNT_PATH, command, token).await
 }
-pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+/// Asks the user to confirm their identity for the refused session (named by
+/// the server in `ApiError::session`); resolves `true` once they did.
+pub type Reauthenticator = std::rc::Rc<
+    dyn Fn(
+        Option<thiscord_shared::SessionId>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>,
+>;
+thread_local! {
+    static REAUTHENTICATOR: std::cell::RefCell<Option<Reauthenticator>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Installs (or removes) the in-place identity prompt used by [`api_request`].
+pub fn set_reauthenticator(prompt: Option<Reauthenticator>) {
+    REAUTHENTICATOR.with(|slot| *slot.borrow_mut() = prompt);
+}
+/// What a cancelled identity prompt reports instead of the server's refusal.
+pub const NOT_CONFIRMED: &str = "Identity not confirmed, so nothing was changed.";
+/// What a retry reports when the server still asks for confirmation after the
+/// user confirmed (for example, it expired meanwhile). Nothing was changed.
+pub const CONFIRMATION_LAPSED: &str =
+    "Your confirmation is no longer valid for this change, so nothing was changed. Try again.";
+/// A request the server (or the network) refused.
+pub struct Refusal {
+    pub message: String,
+    /// Allowed after recent reauthentication; nothing was changed.
+    pub reauthenticate: bool,
+    /// The server's error code; `None` when the request never got an answer.
+    pub code: Option<ErrorCode>,
+    /// With `reauthenticate`: the session the server refused, which a web
+    /// client's retry names so the server runs it only on that session.
+    pub session: Option<thiscord_shared::SessionId>,
+}
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            reauthenticate: false,
+            code: None,
+            session: None,
+        }
+    }
+}
+/// Opens the in-place identity prompt for the refused `session`: the
+/// confirmation itself is bound to it like the retry (see [`send_bound`]), so
+/// a web cookie replaced meanwhile is never the one confirmed. `None` when no
+/// prompt is installed.
+pub async fn confirm_identity(session: Option<thiscord_shared::SessionId>) -> Option<bool> {
+    let prompt = REAUTHENTICATOR.with(|slot| slot.borrow().clone())?;
+    Some(prompt(session).await)
+}
+/// Sends once, without the identity prompt.
+pub async fn send_once<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     path: &str,
     command: &T,
     token: Option<&str>,
-) -> Result<R, String> {
+) -> Result<R, Refusal> {
+    send_bound(path, command, token, None).await
+}
+/// Sends once, as a retry after confirmation of the refused `session`. Only the
+/// web client's cookie can change between the refusal and the retry, so only
+/// it names the session (`RETRY_SESSION_HEADER`); the server then refuses the
+/// retry if it arrives on another one. Desktop and admin tokens are fixed.
+pub async fn send_bound<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    path: &str,
+    command: &T,
+    token: Option<&str>,
+    session: Option<thiscord_shared::SessionId>,
+) -> Result<R, Refusal> {
     let base = api_base();
     let mut request = Request::post(&format!("{}{path}", base.trim_end_matches('/')));
     if let Some(token) = bearer(token) {
         request = request.header("Authorization", &format!("Bearer {token}"));
+    } else if let Some(session) = session.filter(|_| web_app()) {
+        request = request.header(
+            thiscord_shared::account::RETRY_SESSION_HEADER,
+            &session.to_string(),
+        );
     }
     if path == ACCOUNT_PATH && web_app() {
         // Sessions issued to this page become an HttpOnly cookie instead of a token.
@@ -138,12 +206,42 @@ pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
             .json::<ApiError>()
             .await
             .map_err(|_| "Server returned an invalid response")?;
-        return Err(crate::i18n::api_error(&error));
+        return Err(Refusal {
+            message: crate::i18n::api_error(&error),
+            reauthenticate: error.reauthenticate,
+            code: Some(error.code),
+            session: error.session,
+        });
     }
     response
         .json()
         .await
         .map_err(|_| "Server returned an invalid response".into())
+}
+pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    path: &str,
+    command: &T,
+    token: Option<&str>,
+) -> Result<R, String> {
+    // `Some` once the user confirmed: the session the server refused.
+    let mut retry: Option<Option<thiscord_shared::SessionId>> = None;
+    loop {
+        match send_bound(path, command, token, retry.flatten()).await {
+            Ok(response) => return Ok(response),
+            // The server refused before changing anything, so after the user
+            // confirms their identity the same request is sent once more, bound
+            // to the refused session (see `send_bound`).
+            Err(refusal) if refusal.reauthenticate && retry.is_none() => {
+                match confirm_identity(refusal.session).await {
+                    Some(true) => retry = Some(refusal.session),
+                    Some(false) => return Err(NOT_CONFIRMED.into()),
+                    None => return Err(refusal.message),
+                }
+            }
+            Err(refusal) if refusal.reauthenticate => return Err(CONFIRMATION_LAPSED.into()),
+            Err(refusal) => return Err(refusal.message),
+        }
+    }
 }
 /// Web client startup: the browser attaches the HttpOnly session cookie, if
 /// any. `Ok(None)` means signed out (401) and is not an error.

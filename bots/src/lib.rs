@@ -171,6 +171,8 @@ mod tests {
             message: "untrusted remote text with a secret".into(),
             request_id,
             fields: vec![],
+            reauthenticate: false,
+            session: None,
         });
         let reply = format!("Command failed: {error}");
         assert!(reply.contains("Forbidden"));

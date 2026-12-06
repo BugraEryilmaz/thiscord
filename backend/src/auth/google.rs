@@ -153,12 +153,31 @@ fn record(
     let ticket = secret();
     let browser = callback.is_none().then(secret);
     c.transaction::<_,Failure,_>(|c| {
-        if let Some(s) = &session { lock_session(c,token,s)?; if purpose==GooglePurpose::Link { recent(s)?; verified(c,s.account_id)?; } }
+        if let Some(s) = &session {
+            lock_session(c,token,s)?;
+            if purpose==GooglePurpose::Link {
+                // Refusals a confirmation cannot fix come before asking for one.
+                verified(c,s.account_id)?;
+                if has_google(c,s.account_id)? { return Err(Failure::Invalid(LINK_FAILED)); }
+                recent(s)?;
+            }
+        }
         execute(c,"DELETE FROM oauth_attempts WHERE expires_at<now()", &[])?;
         execute(c,"INSERT INTO oauth_attempts(state_hash,ticket_hash,verifier,nonce,purpose,session_id,account_id,device,callback,browser_hash) VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,NULLIF($7,'')::uuid,$8,NULLIF($9,''),NULLIF($10,''))", &[state_hash,&digest(&ticket),verifier,nonce,match purpose {GooglePurpose::Login=>"login",GooglePurpose::Link=>"link",GooglePurpose::Reauthenticate=>"reauthenticate"},&session.as_ref().map(|s|s.id.to_string()).unwrap_or_default(),&session.as_ref().map(|s|s.account_id.to_string()).unwrap_or_default(),name,callback.unwrap_or(""),&browser.as_deref().map(digest).unwrap_or_default()])?;
         Ok(())
     })?;
     Ok((ticket, browser))
+}
+
+/// Whether the account already has a Google identity (it can have only one).
+fn has_google(c: &mut PgConnection, account: AccountId) -> Result<bool, Failure> {
+    query(
+        c,
+        "SELECT to_jsonb(EXISTS(SELECT 1 FROM identities WHERE account_id=$1::uuid AND provider='google')) AS data",
+        &[&account.to_string()],
+    )?
+    .pop()
+    .ok_or(Failure::Unavailable)
 }
 
 #[derive(Deserialize)]
@@ -468,6 +487,7 @@ fn apply(
         "DELETE FROM oauth_attempts WHERE state_hash=$1",
         &[&a.state_hash],
     )?;
+    let existing: Option<AccountId> = query(c,"SELECT to_jsonb(account_id) AS data FROM identities WHERE provider='google' AND subject=$1", &[subject])?.pop();
     if let Some(sid) = a.session_id {
         let sessions: Vec<Session> = query(
             c,
@@ -476,10 +496,17 @@ fn apply(
         )?;
         let session = sessions.first().ok_or(Failure::Unauthorized)?;
         if a.purpose == "link" {
+            // Refusals a confirmation cannot fix come before asking for one:
+            // the Google account is taken, this account already has one, or
+            // its email is unverified.
+            let id = a.account_id.ok_or(Failure::Unauthorized)?;
+            if existing.is_some() || has_google(c, id)? {
+                return Err(Failure::Conflict);
+            }
+            verified(c, id)?;
             recent(session)?;
         }
     }
-    let existing: Option<AccountId> = query(c,"SELECT to_jsonb(account_id) AS data FROM identities WHERE provider='google' AND subject=$1", &[subject])?.pop();
     match a.purpose.as_str() {
         "login" => {
             // The account recorded at the callback (and locked by the caller).
@@ -567,6 +594,10 @@ pub(super) fn complete(
         // attempt is marked failed, as a failed callback would have marked it.
         match c.transaction(|c| apply(c, &a, &mut mutations)) {
             Ok(response) => Ok(Ok(response)),
+            // A link whose confirmation lapsed while the person was at Google
+            // stays ready: after confirming again, the same ticket redeems it
+            // (still bound to its browser or loopback secret, and to its expiry).
+            Err(error @ Failure::Reauthenticate(_)) => Ok(Err(error)),
             Err(error) => {
                 execute(c,"UPDATE oauth_attempts SET status='failed' WHERE ticket_hash=$1", &[&ticket_hash])?;
                 let message = if matches!(error, Failure::Invalid(UNVERIFIED)) { UNVERIFIED } else { failed(&a.purpose) };
@@ -661,19 +692,10 @@ mod tests {
             account(&mut c, session.account_id).unwrap().identities,
             vec![IdentityProvider::Password]
         );
-        // Linking requires recent reauthentication.
-        let ticket = create(&mut c, "link", Some(&session), "google-owner");
-        assert!(failed(&mut c, &ticket, LINK_FAILED));
-        dispatch(
-            &pool,
-            &grant1.token,
-            AccountRequest::Reauthenticate {
-                password: "correct test password".into(),
-            },
-        )
-        .unwrap();
-        // Linking also requires a verified email, both when an attempt starts and
+        // Linking requires a verified email, both when an attempt starts and
         // when it is applied (the account may have started it before this rule).
+        // Confirming would not help, so this is refused even without a recent
+        // confirmation, before asking for one.
         let start_link = |c: &mut PgConnection| {
             record(
                 c,
@@ -703,6 +725,29 @@ mod tests {
             &[&session.account_id.to_string()],
         )
         .unwrap();
+        // Linking requires recent reauthentication; without it the ready attempt
+        // asks for confirmation and stays ready to redeem afterwards.
+        assert!(matches!(
+            start_link(&mut c),
+            Err(Failure::Reauthenticate(id)) if id == session.id
+        ));
+        let ticket = create(&mut c, "link", Some(&session), "google-owner");
+        assert!(matches!(
+            complete(&mut c, &ticket, None),
+            Err(Failure::Reauthenticate(id)) if id == session.id
+        ));
+        assert!(matches!(
+            complete(&mut c, &ticket, None),
+            Err(Failure::Reauthenticate(_))
+        ));
+        dispatch(
+            &pool,
+            &grant1.token,
+            AccountRequest::Reauthenticate {
+                password: "correct test password".into(),
+            },
+        )
+        .unwrap();
         assert!(start_link(&mut c).is_ok());
         let ticket = create(&mut c, "link", Some(&session), "google-owner");
         complete(&mut c, &ticket, None).unwrap();
@@ -717,6 +762,27 @@ mod tests {
                 .len(),
             2
         );
+        // Without a recent confirmation, linking an account that already has
+        // Google, or a Google account that is already taken, is refused plainly
+        // instead of asking for a confirmation that could not help.
+        let stale = |c: &mut PgConnection, when: &str| {
+            execute(
+                c,
+                &format!("UPDATE sessions SET reauthenticated_at={when} WHERE id=$1::uuid"),
+                &[&session.id.to_string()],
+            )
+            .unwrap();
+        };
+        stale(&mut c, "NULL");
+        assert!(matches!(
+            start_link(&mut c),
+            Err(Failure::Invalid(LINK_FAILED))
+        ));
+        let ticket = create(&mut c, "link", Some(&session), "google-owner");
+        assert!(failed(&mut c, &ticket, LINK_FAILED));
+        let ticket = create(&mut c, "link", Some(&session), "another-google");
+        assert!(failed(&mut c, &ticket, LINK_FAILED));
+        stale(&mut c, "now()");
         let ticket = create(&mut c, "reauthenticate", Some(&session), "different-owner");
         assert!(failed(&mut c, &ticket, REAUTH_FAILED));
         let ticket = create(&mut c, "login", None, "google-owner");
@@ -1389,6 +1455,31 @@ mod tests {
                     assert!(cleared.contains("Max-Age=0"));
                     assert_eq!(status(c, &ticket).as_deref(), Some("ready"));
                     assert!(!applied(c));
+                    if purpose == GooglePurpose::Link {
+                        // The confirmation lapsed while at Google: redemption asks
+                        // for it again on the starting session and keeps the
+                        // ticket ready, so confirming lets the same ticket finish.
+                        execute(
+                            c,
+                            "UPDATE sessions SET reauthenticated_at=NULL WHERE id=$1::uuid",
+                            &[&sid],
+                        )
+                        .unwrap();
+                        assert!(matches!(
+                            complete(c, &ticket, None),
+                            Err(Failure::Reauthenticate(refused)) if refused == session.id
+                        ));
+                        assert_eq!(status(c, &ticket).as_deref(), Some("ready"));
+                        assert!(!applied(c));
+                        dispatch(
+                            &pool,
+                            token,
+                            AccountRequest::Reauthenticate {
+                                password: "correct test password".into(),
+                            },
+                        )
+                        .unwrap();
+                    }
                     assert!(complete(c, &ticket, None).is_ok());
                     assert!(applied(c));
                     assert!(matches!(

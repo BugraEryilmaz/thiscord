@@ -32,6 +32,21 @@ server mute/deafen and speaking indicators work as usual.
   marks people you cannot hear (dimmed avatar, muted name and a speaker-off icon),
   and the voice dock says which huddle you are in and who you hear; hovering it
   shows who split the room. The Huddles button turns amber.
+- **In the in-game overlay** your huddle comes first, with a colored chip naming it
+  on your own row and a rail in its color. People in other huddles follow in
+  compact, dimmed groups under a colored "Huddle N" or "Main room" heading. They
+  never show as speaking, because you cannot hear them, and carry the voice list's
+  speaker-off icon next to its mic-off or deafen icon.
+  - Every split of a full room (eight people, up to five groups) fits, even with
+    the visibility button or, while moving the overlay, the positioning toolbar that
+    takes its place (`voice_overlay::roster` reserves its height). If a group ever would not, it shows as many people as fit
+    and a "+N more" line after them; a group with no room left keeps its heading
+    with a count ("Huddle 3 · 4 people", or "1 person"), so every huddle stays
+    visible. Past the room cap (which cannot happen today), your own group would
+    trim too, after your own row, with its count farthest from the corner.
+  - Screen readers hear each group by name and each person with every state that
+    applies. Your own row stays nearest the anchored corner, so its mute/deafen
+    buttons keep working.
 - **Everyone is told.** Any change to who hears whom plays a short cue for the
   people in the call, distinct from the join/leave sounds: falling for a split,
   rising for a regroup, a double blip for someone moved to another huddle while

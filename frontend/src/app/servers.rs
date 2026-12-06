@@ -283,6 +283,19 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
             })
         })
     });
+    // Whose soundboard sound is playing on this device: lit like speaking, in
+    // the soundboard colour, with a note icon (docs/soundboard.md).
+    let soundboard = Memo::new(move |_| {
+        ui.voice.with(|voice| {
+            ui.audio_status.with(|audio| {
+                thiscord_frontend::voice_overlay::soundboard_in_channel(
+                    voice,
+                    audio.as_ref(),
+                    channel,
+                )
+            })
+        })
+    });
     let members = Memo::new(move |_| {
         let members = ui
             .voice_roster
@@ -349,7 +362,7 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
             let Some(initial)=initial else { return ().into_any(); };
             let member=Signal::derive(move ||members.get().into_iter().find(|m|m.account_id==id).unwrap_or_else(||initial.clone()));
             let away=move ||me.with(|me|me.as_ref().is_some_and(|me|me.split && !me.hears(&member.get())));
-            view!{<li tabindex="0" aria-haspopup="menu" data-context-server=guild.to_string() data-context-channel=channel.to_string() data-context-member=id.to_string() class="voice-member sidebar-member" class:voice-speaking=move ||speaking.get().contains(&id) class:huddle-away=away class:voice-moving=move ||super::huddles::moving().with(|m|m.get(&id).is_some_and(|m|m.to!=channel)) data-huddle=move ||member.get().huddle.to_string()
+            view!{<li tabindex="0" aria-haspopup="menu" data-context-server=guild.to_string() data-context-channel=channel.to_string() data-context-member=id.to_string() class="voice-member sidebar-member" class:voice-speaking=move ||speaking.get().contains(&id) class:voice-soundboard=move ||soundboard.get().contains(&id) class:huddle-away=away class:voice-moving=move ||super::huddles::moving().with(|m|m.get(&id).is_some_and(|m|m.to!=channel)) data-huddle=move ||member.get().huddle.to_string()
                 draggable=move ||if can_drag(id){"true"}else{"false"}
                 on:dragstart=move |e: web_sys::DragEvent|{
                     if !can_drag(id){e.prevent_default();return;}
@@ -358,10 +371,12 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
                 }
                 on:dragend=move |_|super::huddles::dragged().set(None)
                 data-tip=move ||{let tip=format!("{} (@{})",member.get().display_name(),member.get().username);let tip=match ui.members.status(guild,id) {Some(status)=>format!("{tip} · {status}"),None=>tip};if away(){format!("{tip} · {}",crate::i18n::t("In another huddle"))}else{tip}}>
-                <button class="voice-person" class:has-stream=move ||member.get().sharing_screen || member.get().camera_active aria-label=move ||if member.get().sharing_screen || member.get().camera_active{thiscord_frontend::localized_format!(crate::i18n::language(), "Watch {}’s stream",member.get().display_name())}else{member.get().display_name().to_owned()} data-tip=move ||if member.get().sharing_screen || member.get().camera_active{crate::i18n::t("Watch stream")}else{crate::i18n::t("Right-click for options")} on:click=move |_|if member.get_untracked().sharing_screen || member.get_untracked().camera_active{super::screen::open_stream(ui,guild,channel,member.get_untracked());}>
+                <button class="voice-person" class:has-stream=move ||member.get().sharing_screen || member.get().camera_active aria-label=move ||{let label=if member.get().sharing_screen || member.get().camera_active{thiscord_frontend::localized_format!(crate::i18n::language(), "Watch {}’s stream",member.get().display_name())}else{member.get().display_name().to_owned()};[Some(label),speaking.get().contains(&id).then(||crate::i18n::t("Speaking").to_owned()),soundboard.get().contains(&id).then(||crate::i18n::t("Playing a sound").to_owned())].into_iter().flatten().collect::<Vec<_>>().join(" · ")} data-tip=move ||if member.get().sharing_screen || member.get().camera_active{crate::i18n::t("Watch stream")}else{crate::i18n::t("Right-click for options")} on:click=move |_|if member.get_untracked().sharing_screen || member.get_untracked().camera_active{super::screen::open_stream(ui,guild,channel,member.get_untracked());}>
                 <span class="voice-avatar"><crate::avatar::Avatar class="size-6 text-xs" name=Signal::derive(move ||member.get().display_name().to_owned()) avatar_id=Signal::derive(move ||member.get().avatar_id)/></span>
-                <span class="min-w-0 flex-1 truncate" style:color=move ||(!speaking.get().contains(&id)).then(||ui.members.identity(guild,id).and_then(|i|super::members::name_color(i.color))).flatten()>{move ||ui.members.identity(guild,id).map(|i|i.name).unwrap_or_else(||member.get().display_name().to_owned())}</span>
-                </button><Show when=move ||speaking.get().contains(&id)><span class="sr-only">{move || crate::i18n::t("Speaking")}</span></Show>
+                <span class="voice-name min-w-0 truncate" style:color=move ||(!speaking.get().contains(&id) && !soundboard.get().contains(&id)).then(||ui.members.identity(guild,id).and_then(|i|super::members::name_color(i.color))).flatten()>{move ||ui.members.identity(guild,id).map(|i|i.name).unwrap_or_else(||member.get().display_name().to_owned())}</span>
+                // The same note the overlay uses, right after the name.
+                <Show when=move ||soundboard.get().contains(&id)><span class="soundboard-playing" aria-hidden="true"><Icon kind=Glyph::Note/></span></Show>
+                </button>
                 <Show when=move ||member.get().is_deafened()><span role="img" aria-label=move || crate::i18n::t("Deafened")><Icon kind=Glyph::Deafen/></span></Show>
                 <Show when=move ||!member.get().is_deafened() && (member.get().is_muted() || !member.get().can_speak)><span role="img" aria-label=move || crate::i18n::t("Muted")><Icon kind=Glyph::MicOff/></span></Show>
                 <Show when=move ||member.get().sharing_screen || member.get().camera_active><button class="stream-live-badge" aria-label=move ||thiscord_frontend::localized_format!(crate::i18n::language(), "Watch {}’s stream",member.get().display_name()) data-tip=move || crate::i18n::t("Watch stream") on:click=move |_|super::screen::open_stream(ui,guild,channel,member.get_untracked())>{move || crate::i18n::t("LIVE")}</button></Show>

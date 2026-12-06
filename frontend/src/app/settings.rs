@@ -32,9 +32,7 @@ fn title(page: &str) -> &'static str {
         "shortcuts" if client::web_app() => crate::i18n::t("Keyboard shortcuts"),
         "shortcuts" => crate::i18n::t("Shortcuts & overlay"),
         "devices" => crate::i18n::t("Devices & connections"),
-        "security" | "password" | "delete" | "reauthenticate" => {
-            crate::i18n::t("Password & security")
-        }
+        "security" | "password" | "delete" => crate::i18n::t("Password & security"),
         "desktop" => crate::i18n::t("App behavior"),
         "updates" => crate::i18n::t("Updates"),
         "notifications" => crate::i18n::t("Notifications"),
@@ -65,7 +63,7 @@ fn subtitle(page: &str) -> &'static str {
         }
         "shortcuts" => crate::i18n::t("Stay in control while other apps are focused."),
         "devices" => crate::i18n::t("Manage where you’re signed in and how you log in."),
-        "security" | "password" | "delete" | "reauthenticate" => {
+        "security" | "password" | "delete" => {
             crate::i18n::t("Protect your account and manage your credentials.")
         }
         "desktop" => crate::i18n::t("Make Thiscord fit the way you use your computer."),
@@ -102,7 +100,7 @@ fn NavItem(ui: Ui, page: &'static str, label: &'static str, icon: Glyph) -> impl
             strip.set_scroll_left(strip.scroll_left() + offset as i32 - 16);
         }
     });
-    view! {<button node_ref=item class="settings-nav-item" data-rove aria-current=move ||if ui.page.get()==page || (page=="security" && matches!(ui.page.get(),"password"|"delete"|"reauthenticate")){Some("page")}else{None} disabled=move ||ui.busy.get() on:click=move |_|{
+    view! {<button node_ref=item class="settings-nav-item" data-rove aria-current=move ||if ui.page.get()==page || (page=="security" && matches!(ui.page.get(),"password"|"delete")){Some("page")}else{None} disabled=move ||ui.busy.get() on:click=move |_|{
         navigate(ui,page);
     }><Icon kind=icon/><span>{move || crate::i18n::t(label)}</span></button>}
 }
@@ -203,7 +201,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                         <Show when=move ||ui.page.get()=="language"><section class="settings-card"><crate::i18n::LanguageSelector/></section></Show>
                         <Show when=move ||ui.ticket.get().is_some()><div class="settings-card"><p>{move || crate::i18n::t("Finish connecting Google in your browser.")}</p>{move ||ui.authorization_url.get().map(|url|view!{<a class="settings-link" href=url target="_blank" rel="noopener noreferrer">{move || crate::i18n::t("Continue with Google")}</a>})}<button class="settings-secondary" on:click=move |_|super::cancel_google(ui)>{move || crate::i18n::t("Cancel")}</button></div></Show>
                         <Show when=move ||ui.page.get()=="profile"><Profile ui=ui/></Show>
-                        <Show when=move ||matches!(ui.page.get(),"security"|"password"|"delete"|"reauthenticate")><Security ui=ui/></Show>
+                        <Show when=move ||matches!(ui.page.get(),"security"|"password"|"delete")><Security ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="devices"><Devices ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="audio"><super::audio::AudioSettingsPanel ui=ui/></Show>
                         <Show when=move ||ui.page.get()=="notifications"><super::notifications::Panel ui=ui/></Show>
@@ -276,18 +274,13 @@ fn Profile(ui: Ui) -> impl IntoView {
 
 #[component]
 fn Security(ui: Ui) -> impl IntoView {
-    let current = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let confirmation = RwSignal::new(String::new());
     view! {
-        <section class="settings-card"><h3>{move || crate::i18n::t("Confirm your identity")}</h3><p class="settings-hint">{move || crate::i18n::t("Required before changing a password, login method, or ownership.")}</p>
-            <form class="space-y-4" on:submit=move |e:leptos::ev::SubmitEvent|{e.prevent_default();let value=current.get_untracked();current.set(String::new());super::run(ui,AccountRequest::Reauthenticate{password:value});}><Field label="Current password" value=current kind="password" autocomplete="current-password"/><button class="settings-primary" disabled=move ||ui.busy.get()||current.get().is_empty()>{move || crate::i18n::t("Confirm identity")}</button></form>
-            <Show when=move ||ui.account.get().is_some_and(|a|a.identities.contains(&IdentityProvider::Google))><button class="settings-secondary" disabled=move ||ui.busy.get() on:click=move |_|super::google(ui,GooglePurpose::Reauthenticate)>{move || crate::i18n::t("Confirm with Google")}</button></Show>
-            <Show when=move ||ui.server.get().is_some_and(|s|ui.account.get().is_some_and(|a|a.id==s.guild.owner))><button class="settings-link" on:click=move |_|navigate(ui,"server_danger")>{move || crate::i18n::t("Return to server ownership settings")}</button></Show>
-            <Show when=move ||ui.page.get()=="reauthenticate"><button class="settings-link" on:click=move |_|navigate(ui,"administration")>{move ||crate::i18n::t("Return to instance access")}</button></Show>
-        </section>
-        <section class="settings-card"><h3>{move || crate::i18n::t("Change password")}</h3><p class="settings-hint">{move || crate::i18n::t("Use at least 12 characters. Saving signs you out on every device.")}</p><form class="space-y-4" on:submit=move |e:leptos::ev::SubmitEvent|{e.prevent_default();let value=password.get_untracked();password.set(String::new());super::run(ui,AccountRequest::ChangePassword{password:value});}><Field label="New password" value=password kind="password" autocomplete="new-password"/><button class="settings-primary" disabled=move ||ui.busy.get()||password.get().chars().count()<12>{move || crate::i18n::t("Save new password")}</button></form></section>
-        <details class="settings-card settings-danger-zone"><summary>{move || crate::i18n::t("Delete account")}</summary><p class="settings-hint">{move || crate::i18n::t("Permanently deletes your profile, credentials and sessions. Transfer or delete any servers you own first. Confirm your identity above before continuing.")}</p><Field label="Type your username to confirm" value=confirmation/><ConfirmButton ui=ui label="Delete my account" title="Permanently delete your account?" detail="This cannot be undone. Your profile, credentials and sessions will be deleted." disabled=Signal::derive(move ||ui.account.get().is_none_or(|a|confirmation.get()!=a.username)) target=Signal::derive(move ||ui.account.get().map(|a|format!("@{}",a.username)).unwrap_or_default()) action=super::confirmed(ui,move ||AccountRequest::DeleteAccount{confirmation:confirmation.get_untracked()})/></details>
+        <section class="settings-card"><h3>{move || crate::i18n::t("Change password")}</h3><p class="settings-hint">{move || crate::i18n::t("Use at least 12 characters. You’ll be asked to confirm it’s you first. Saving signs you out on every device.")}</p><form class="space-y-4" on:submit=move |e:leptos::ev::SubmitEvent|{e.prevent_default();let value=password.get_untracked();
+            // Keep the draft until it is saved: confirming identity may be cancelled.
+            if let Some(outcome)=super::perform(ui,AccountRequest::ChangePassword{password:value}){leptos::task::spawn_local(async move{if outcome.await.is_ok(){let _=password.try_set(String::new());}});}}><Field label="New password" value=password kind="password" autocomplete="new-password"/><button class="settings-primary" disabled=move ||ui.busy.get()||password.get().chars().count()<12>{move || crate::i18n::t("Save new password")}</button></form></section>
+        <details class="settings-card settings-danger-zone"><summary>{move || crate::i18n::t("Delete account")}</summary><p class="settings-hint">{move || crate::i18n::t("Permanently deletes your profile, credentials and sessions. Transfer or delete any servers you own first.")}</p><Field label="Type your username to confirm" value=confirmation/><ConfirmButton ui=ui label="Delete my account" title="Permanently delete your account?" detail="This cannot be undone. Your profile, credentials and sessions will be deleted." disabled=Signal::derive(move ||ui.account.get().is_none_or(|a|confirmation.get()!=a.username)) target=Signal::derive(move ||ui.account.get().map(|a|format!("@{}",a.username)).unwrap_or_default()) action=super::confirmed(ui,move ||AccountRequest::DeleteAccount{confirmation:confirmation.get_untracked()})/></details>
     }
 }
 
@@ -298,7 +291,7 @@ fn Devices(ui: Ui) -> impl IntoView {
             <ul class="settings-device-list">{move ||ui.sessions.get().into_iter().map(|s|{let id=s.id;let device=s.device.clone();view!{<li><div class="settings-device-icon"><Icon kind=Glyph::Devices/></div><div class="min-w-0 flex-1"><strong>{s.device}</strong><Show when=move ||s.current><span class="settings-badge">{move || crate::i18n::t("This device")}</span></Show><p>{move || thiscord_frontend::localized_format!(crate::i18n::language(), "Last active {}",crate::i18n::datetime(s.last_seen_at))}</p></div><ConfirmButton ui=ui label="Sign out" title="Sign out this device?" detail="Its current session will end." target=Signal::stored(device.clone()) action=super::confirmed(ui,move ||AccountRequest::RevokeSession{session_id:id})/></li>}}).collect_view()}</ul>
             <ConfirmButton ui=ui label="Sign out all devices" title="Sign out everywhere?" detail="You’ll need to sign in again on every device, including this one." action=super::confirmed(ui,||AccountRequest::LogoutAll)/>
         </section>
-        <section class="settings-card"><h3>{move || crate::i18n::t("Login methods")}</h3><p class="settings-hint">{move || crate::i18n::t("Confirm your identity in Password & security before changing login methods. Keep at least one method.")}</p>{move ||ui.account.get().map(|a|a.identities.into_iter().map(|provider|view!{<div class="settings-info-row"><strong>{match provider{IdentityProvider::Google=>"Google",IdentityProvider::Password=>crate::i18n::t("Password")}}</strong><ConfirmButton ui=ui label="Remove" title="Remove this login method?" detail="Make sure you can sign in with another method before continuing." target=Signal::stored(match provider{IdentityProvider::Google=>"Google".to_owned(),IdentityProvider::Password=>crate::i18n::t("Password").to_owned()}) action=super::confirmed(ui,move ||AccountRequest::UnlinkIdentity{provider})/></div>}).collect_view())}<button class="settings-secondary" disabled=move ||ui.busy.get() on:click=move |_|super::google(ui,GooglePurpose::Link)>{move || crate::i18n::t("Connect Google")}</button><button class="settings-link" on:click=move |_|navigate(ui,"security")>{move || crate::i18n::t("Password & security")}</button></section>
+        <section class="settings-card"><h3>{move || crate::i18n::t("Login methods")}</h3><p class="settings-hint">{move || crate::i18n::t("Keep at least one way to sign in. Thiscord asks you to confirm it’s you before a change.")}</p>{move ||ui.account.get().map(|a|a.identities.into_iter().map(|provider|view!{<div class="settings-info-row"><strong>{match provider{IdentityProvider::Google=>"Google",IdentityProvider::Password=>crate::i18n::t("Password")}}</strong><ConfirmButton ui=ui label="Remove" title="Remove this login method?" detail="Make sure you can sign in with another method before continuing." target=Signal::stored(match provider{IdentityProvider::Google=>"Google".to_owned(),IdentityProvider::Password=>crate::i18n::t("Password").to_owned()}) action=super::confirmed(ui,move ||AccountRequest::UnlinkIdentity{provider})/></div>}).collect_view())}<Show when=move ||ui.account.with(|a|a.as_ref().is_some_and(|a|!a.identities.contains(&IdentityProvider::Google)))><button class="settings-secondary" disabled=move ||ui.busy.get() on:click=move |_|super::google(ui,GooglePurpose::Link)>{move || crate::i18n::t("Connect Google")}</button></Show><button class="settings-link" on:click=move |_|navigate(ui,"security")>{move || crate::i18n::t("Password & security")}</button></section>
     }
 }
 

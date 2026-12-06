@@ -7,6 +7,16 @@ pub struct OverlaySnapshot {
     /// Older desktops omit layout; the defaults match their fixed top-left roster.
     #[serde(default)]
     pub layout: OverlayLayout,
+    /// Present while the voice room is split into huddles (docs/huddles.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huddles: Option<OverlayHuddles>,
+}
+
+/// The viewer's side of a split room.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayHuddles {
+    /// The viewer's huddle (`1..=MAX_HUDDLES`), or 0 for the main room.
+    pub own: u8,
 }
 
 /// Presentation state the overlay WebView needs to mirror native hit testing.
@@ -32,6 +42,19 @@ pub struct OverlayParticipant {
     pub speaking: bool,
     pub muted: bool,
     pub deafened: bool,
+    /// Planned huddle, or 0 for the main room; only meaningful while split.
+    #[serde(default)]
+    pub huddle: u8,
+    /// Whether the viewer hears this person (false for other huddles of a split room).
+    #[serde(default = "audible")]
+    pub audible: bool,
+    /// A soundboard sound this person played is playing on this device.
+    #[serde(default)]
+    pub soundboard: bool,
+}
+
+fn audible() -> bool {
+    true
 }
 
 /// Display corner the overlay is anchored to. `ALL` is the rotation order used

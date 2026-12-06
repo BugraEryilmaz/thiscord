@@ -54,6 +54,8 @@ pub(super) struct Sounds {
     cache: RefCell<SoundCache<AudioBuffer>>,
     pending: RefCell<PendingPlays>,
     last_sent: Cell<Option<f64>>,
+    /// Who is playing a sound here, for rosters (`AudioStatus::soundboard`).
+    activity: RefCell<thiscord_frontend::soundboard::Activity>,
 }
 impl Default for Sounds {
     fn default() -> Self {
@@ -61,6 +63,7 @@ impl Default for Sounds {
             cache: RefCell::default(),
             pending: RefCell::default(),
             last_sent: Cell::new(None),
+            activity: RefCell::default(),
         }
     }
 }
@@ -103,7 +106,7 @@ pub(super) fn played(call: &Rc<Call>, sound: SoundId, account: AccountId) {
     }
     let cached = call.sounds.cache.borrow().get(sound).cloned();
     if let Some(buffer) = cached {
-        call.output.play_clip(&buffer, gain);
+        start(call, account, &buffer, gain);
         return;
     }
     if call
@@ -136,10 +139,52 @@ pub(super) fn played(call: &Rc<Call>, sound: SoundId, account: AccountId) {
         for account in waiting {
             let gain = rules::soundboard_gain(volume(account));
             if gain > 0.0 {
-                call.output.play_clip(&buffer, gain);
+                start(&call, account, &buffer, gain);
             }
         }
     });
+}
+
+/// Milliseconds on the call's audio clock (`AudioContext.currentTime`), which
+/// stands still while the context is suspended or interrupted, so a clip that
+/// pauses and resumes stays lit for exactly as long as it actually plays.
+fn clock(call: &Call) -> Option<u64> {
+    call.output
+        .context()
+        .map(|context| (context.current_time() * 1000.0) as u64)
+}
+
+/// Plays a clip and lights its player up for its length when it starts.
+fn start(call: &Call, account: AccountId, buffer: &AudioBuffer, gain: f32) {
+    if call.output.play_clip(buffer, gain)
+        && let Some(now) = clock(call)
+    {
+        call.sounds
+            .activity
+            .borrow_mut()
+            .play(account, now, (buffer.duration() * 1000.0) as u64);
+    }
+}
+
+/// The output was muted for deafening (`Call::apply_with`).
+pub(super) fn deafened(call: &Call) {
+    if let Some(now) = clock(call) {
+        call.sounds.activity.borrow_mut().deafen(now);
+    }
+}
+
+/// People whose sound this listener hears right now, with short sounds held
+/// for the voice list's 500 ms refresh (`Activity::heard`). Nobody while the
+/// context is not running: its clips are paused, not playing.
+pub(super) fn playing(call: &Call) -> Vec<AccountId> {
+    match clock(call) {
+        Some(now) if call.output.running() => call
+            .sounds
+            .activity
+            .borrow_mut()
+            .heard(now, call.deafened()),
+        _ => Vec::new(),
+    }
 }
 
 /// Downloads and validates one clip (bounded like the desktop).

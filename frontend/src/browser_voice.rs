@@ -362,6 +362,7 @@ fn test_status() -> Option<AudioStatus> {
         streams: vec![],
         dropped_samples: 0,
         underrun_samples: 0,
+        soundboard: Vec::new(),
     })
 }
 
@@ -433,6 +434,10 @@ fn audio_status() -> AudioStatus {
         streams,
         dropped_samples: 0,
         underrun_samples: 0,
+        soundboard: call
+            .as_ref()
+            .map(|c| soundboard::playing(c))
+            .unwrap_or_default(),
     }
 }
 

@@ -62,7 +62,11 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
     command(&app, &at, create.clone(), StatusCode::FORBIDDEN).await;
     let created = command(&app, &ot, create.clone(), StatusCode::OK).await;
     let supporter = policy(&created["access"], "Supporter");
-    command(&app, &ot, create, StatusCode::CONFLICT).await;
+    let taken = command(&app, &ot, create, StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        taken["message"],
+        "An instance role with this name already exists"
+    );
     command(&app,&ot,json!({"action":"create_instance_role","name":"Second owner","role":"owner","limits":premium}),StatusCode::FORBIDDEN).await;
     assign(&app, &ot, free, &owner_policy, StatusCode::FORBIDDEN).await;
     assign(&app, &ot, owner, &supporter, StatusCode::FORBIDDEN).await;
@@ -291,7 +295,38 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
         .execute(&mut db.pool.get().unwrap())
         .unwrap();
     assign(&app, &ot, free, &admin_policy, StatusCode::FORBIDDEN).await;
-    configure(&app, &ot, &free_policy, premium, StatusCode::FORBIDDEN).await;
+    // The current revision, so only the missing confirmation refuses it; a
+    // stale revision is refused first, since confirming would not help.
+    let current = policy(&access(&app, &ot).await, "Free");
+    configure(
+        &app,
+        &ot,
+        &free_policy,
+        premium.clone(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    // A taken name (any case) and an invalid password are refused plainly,
+    // without asking for a confirmation that could not help.
+    let taken = command(
+        &app,
+        &ot,
+        json!({"action":"create_instance_role","name":"free","role":"user","limits":premium}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(taken["reauthenticate"], json!(null));
+    // Renaming a builtin role is never allowed, so it is refused plainly too.
+    let renamed = command(
+        &app,
+        &ot,
+        json!({"action":"set_instance_role_limits","role_id":current["id"],"name":"Basic","revision":current["revision"],"limits":premium}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(renamed["reauthenticate"], json!(null));
+    let refused = configure(&app, &ot, &current, premium, StatusCode::FORBIDDEN).await;
+    assert_eq!(refused["reauthenticate"], true);
 }
 
 #[tokio::test]

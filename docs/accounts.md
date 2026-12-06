@@ -47,7 +47,10 @@ in shared models, logs or checked-in configuration.
    The worker removes expired mail files and database codes. Production email
    already delivered to an inbox cannot be recalled.
 4. **Reauthenticate** before changing/adding a password, linking/unlinking Google,
-   or deleting your account. Confirmation lasts five minutes. Setting a password
+   or deleting your account. There is no separate step: when the server refuses an
+   action for lack of recent reauthentication, a **Confirm it’s you** dialog opens
+   in place (see [In-place confirmation](#in-place-confirmation)) and the action
+   finishes once you confirm. Confirmation lasts five minutes. Setting a password
    also requires a verified email, and so does linking Google. Changes/reset revoke
    every existing session; a reset also cancels a pending email change.
 5. **Devices & identities** lists active sessions and lets you revoke a device
@@ -118,9 +121,9 @@ private and is never part of the status.
 ### Changing username or email
 
 **Settings → Profile → Account details** has **Edit** beside the username and the
-email. Each opens an inline form that asks for the new value and the current
-password (sent as `reauthenticate` first); Google-only accounts use **Confirm with
-Google** and then save within five minutes. Both changes need recent
+email. Each opens an inline form that asks only for the new value; without a recent
+confirmation the save opens the [in-place confirmation](#in-place-confirmation)
+(password, or Google for Google-only accounts) and then completes. Both changes need recent
 reauthentication and keep every session signed in.
 
 `change_username` validates like registration (3–32 lower-case letters, digits or
@@ -274,8 +277,8 @@ unsent message of the same kind instead of adding another. The notice sent to th
 previous address after a confirmed email change is not limited.
 
 `change_email` on `POST /api/v1/account` corrects the address of a pending account
-only. It requires recent reauthentication (the screen asks for the current password
-and sends `reauthenticate` first), validates the address like registration and
+only. It requires recent reauthentication (the in-place confirmation asks for it when
+needed), validates the address like registration and
 rejects one already in use (a concurrent race still fails as 409). It replaces the
 verification code, so links already sent to the mistyped address stop working,
 withdraws unsent mail to that address and emails a new link. Requests are limited
@@ -395,13 +398,107 @@ and validates signature, issuer, audience, expiry, nonce, verified email and
 `at_hash` when present. The authorization URL sends `prompt=select_account` and
 no `max_age`. Provider access/refresh tokens are not persisted. Only the Google subject identifies
 a linked account: an email collision fails, even if Google reports it verified.
-Sign into the existing account, reauthenticate, then explicitly link Google.
+Sign into the existing account, then explicitly link Google; the in-place confirmation
+asks for the password first if needed, and the desktop app then starts the link with a
+fresh loopback callback (confirming with Google replaced the earlier one).
 Linking requires the account's email to be verified, checked when the attempt
 starts ("Verify your email before linking Google") and again under the account
-lock when it completes. Otherwise someone who registered with another person's
+lock when it completes. Both checks, and the rule that an account has at most one
+Google identity and a Google identity belongs to one account, run before the
+recent-confirmation check, so a link that would fail anyway is refused plainly
+("Connecting Google failed…") instead of asking the person to confirm first; the
+settings page also hides **Connect Google** once Google is linked. Otherwise someone who registered with another person's
 address could attach their own Google login and keep it after that person
 recovers the account. Google login, account creation and reauthentication are
 unaffected.
+
+### In-place confirmation
+
+Every action that needs recent reauthentication (password and login-method changes,
+username/email changes, account deletion, guild ownership transfer and deletion,
+instance-role changes) is refused by `store::recent` with `Failure::Reauthenticate`:
+HTTP 403 `forbidden`, message "Confirm your identity to continue", and
+`ApiError.reauthenticate = true` (omitted from the wire when false, so older clients
+see an ordinary 403). The server refuses before changing anything, and only after
+every check that a confirmation cannot fix: ownership, the target account being
+verified and a member, revisions, input validation, a name or email already in use,
+and the new owner's limits. Those fail with their own plain error and no flag, so
+nobody is asked for a password for an action that would fail anyway.
+
+The UI never asks ahead of time. `account_client::api_request` recognizes the flag and
+awaits the prompt registered by `app/reauth.rs`: a stacked modal dialog that asks for
+the current password, or offers **Confirm with Google** for linked accounts. Requests
+that hit the flag while the dialog is open share its outcome. On success
+(`reauthenticate` or a completed Google confirmation) the original request is sent
+once more with the same body, so the action the person started just finishes; on
+cancel it fails with "Identity not confirmed, so nothing was changed.", and drafts
+(a typed new password, a new username or email, instance-role edits) stay in place
+instead of being reloaded; the identity editors and confirmation dialogs report the
+cancellation in the status bar, not as an error (a confirmation dialog closes). A
+request is retried at most once; if the server still asks for confirmation (it
+expired meanwhile), the action fails with "Your confirmation is no longer valid for
+this change, so nothing was changed. Try again." and the person simply repeats it.
+
+The retry runs only on the session that was refused, enforced by the server. A
+desktop or admin token cannot change, but in the web client another tab can replace
+the session cookie while the prompt is open. So the refusal names its session
+(`ApiError.session`; session ids are not secret, they are listed among the
+account's sessions), and the web client's retry sends it back in
+`x-thiscord-retry-session` (`RETRY_SESSION_HEADER`). The cookie is resolved into the
+request's bearer credential once, at the request boundary, and
+`auth::retry_binding` compares that session with the named one before any handler
+runs: a retry arriving on any other session (or naming an invalid one) gets 409
+"This browser signed in again while you were confirming, so nothing was changed".
+The check fails closed: when the current session cannot be looked up (database
+unavailable) the retry gets 503 instead of reaching the handler; only a missing or
+invalid credential passes on, and every handler refuses that itself.
+The confirmation is bound the same way: the prompt receives the refused session
+(`account_client::confirm_identity`), and both the password check (`reauthenticate`)
+and the start of a Google confirmation (`google_start`, and its redemption) name it
+in the same header. So if another tab replaced the cookie while the prompt was open,
+the confirmation itself gets the 409 above and the replacement session is never
+marked as recently confirmed (`backend/tests/accounts.rs` covers both the refused
+and the matching case). A confirmation always applies to the session that sent it,
+so a retry on a session that was not confirmed would also be refused again. Each opening of the
+prompt is its own round: a password or Google check still in flight when the prompt
+is cancelled is ignored and never confirms a later prompt.
+
+Starting a Google link (`google_start`, purpose `link`) is rebuilt rather than resent:
+on desktop, confirming with Google replaces the loopback callback, so the link starts
+again with a freshly prepared one, bound to the refused session like any retry.
+Linking checks recent reauthentication again when Google's answer is redeemed
+(`google_complete`). If the confirmation lapsed while the person was at Google, the
+attempt itself opens the prompt (not the generic request helper), so a Google
+confirmation, which runs its own attempt with its own ticket, cannot make the link
+look cancelled: once confirmed, the link attempt takes its ticket back and redeems
+it again, bound to the refused session. The backend makes that possible: when only
+the confirmation lapsed, `google::complete` rolls the link back and returns the
+refusal with the attempt still ready (still bound to its browser cookie or loopback
+secret and to its expiry), instead of failing the attempt as it does for other
+refusals. A second refusal reports that nothing was
+changed.
+Every Google attempt has a sequence number that cancelling advances, so a start
+still in flight when the person cancels releases its ticket (`google_cancel`)
+instead of opening the browser. An attempt cleans up only what it owns: it releases
+its own ticket (unless it was redeemed), clears the visible ticket and link only if
+they are still its own, and stops the desktop loopback only while it is still the
+newest attempt, so a cancelled or superseded attempt never disturbs a newer one.
+A wrong password stays in
+the dialog as "That password isn’t right. Try again." with the field cleared and
+refocused. The backend answers a wrong password and an ended session with the same
+401, so on a 401 the dialog asks for the current account (`AccountRequest::Current`):
+if that is refused too, the session itself ended (signed out or revoked elsewhere),
+and the dialog says "You’re signed out on this device, so this can’t be confirmed.
+Sign in again, then try the change once more." instead of blaming the password, with
+a **Sign in again** button in place of **Confirm and continue** that closes the
+dialog (the change is not made) and clears this window's dead session, which
+returns to the sign-in screen.
+Passwords are only held in the dialog's signal until it closes.
+When the dialog closes (confirmed or cancelled), focus returns to the control that
+asked for it once that control is enabled again, even though the browser had
+already moved focus into the dialog or dropped it while the action was busy. If
+the finished action removed that control (an inline username or email editor
+closes after saving), focus goes to the button that opened the editor.
 
 ### Confirming identity with Google
 

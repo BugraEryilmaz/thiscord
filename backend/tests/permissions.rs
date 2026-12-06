@@ -947,13 +947,15 @@ async fn ownership_hierarchy_isolation_stale_access_and_concurrency() {
         StatusCode::OK,
     )
     .await;
-    command(
+    // No longer the owner: a plain refusal that reauthenticating would not fix.
+    let refused = command(
         &app,
         &ot,
         json!({"action":"set_instance_admin","account_id":member,"admin":true}),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert!(refused.get("reauthenticate").is_none());
     command(
         &app,
         &mt,
@@ -1035,13 +1037,45 @@ async fn bootstrap_verification_reauthentication_and_revoked_sessions() {
         .bind::<Text, _>(owner.to_string())
         .execute(&mut db.pool.get().unwrap())
         .unwrap();
-    command(
+    // The refusal asks for reauthentication, so clients can confirm in place.
+    let refused = command(
         &app,
         &token,
         json!({"action":"transfer_instance","account_id":other}),
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(refused["reauthenticate"], true);
+    // A transfer that would fail anyway (the target is unverified) is refused
+    // plainly, before the confirmation check.
+    diesel::sql_query("UPDATE accounts SET email_verified=FALSE WHERE id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
+    let refused = command(
+        &app,
+        &token,
+        json!({"action":"transfer_instance","account_id":other}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(refused.get("reauthenticate").is_none());
+    diesel::sql_query("UPDATE accounts SET email_verified=TRUE WHERE id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
+    // Someone who could not do it anyway is never asked to confirm first.
+    diesel::sql_query("UPDATE sessions SET reauthenticated_at=NULL WHERE account_id=$1::uuid")
+        .bind::<Text, _>(other.to_string())
+        .execute(&mut db.pool.get().unwrap())
+        .unwrap();
+    for action in [
+        json!({"action":"transfer_instance","account_id":owner}),
+        json!({"action":"set_instance_admin","account_id":owner,"admin":false}),
+    ] {
+        let refused = command(&app, &other_token, action, StatusCode::FORBIDDEN).await;
+        assert!(refused.get("reauthenticate").is_none());
+    }
     command(
         &app,
         &token,

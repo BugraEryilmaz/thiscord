@@ -126,6 +126,8 @@ pub fn audio_restrict(
     settings.validate()?;
     state.engine.restrict(&settings);
     if settings.deafened {
+        app.state::<crate::native_soundboard::SoundboardState>()
+            .silenced();
         crate::native_screen::screen_stop(app.state::<crate::native_screen::ScreenState>());
         app.state::<crate::native_screen::ScreenState>().roster(&[]);
     }
@@ -345,6 +347,9 @@ pub async fn audio_status(
     };
     let mut result = command(state.engine.clone(), request).await?;
     result.ui_performance = crate::native_performance::snapshot();
+    result.soundboard = app
+        .state::<crate::native_soundboard::SoundboardState>()
+        .shown();
     if !result.running
         && crate::native_voice::voice_status(app.state()).is_ok_and(|s| s.channel_id.is_none())
     {
