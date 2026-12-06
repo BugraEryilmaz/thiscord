@@ -2114,5 +2114,6 @@
   "This recording is longer than 10 minutes. Choose a shorter one, or shorten it first.": "Bu kayıt 10 dakikadan uzun. Daha kısa bir kayıt seç ya da önce kısalt.",
   "This recording is too large to trim here. Choose a shorter one, or save it at a lower sample rate.": "Bu kayıt burada kırpılamayacak kadar büyük. Daha kısa bir kayıt seç ya da daha düşük bir örnekleme hızıyla kaydet.",
   "{} s": "{} sn",
-  "You’re signed out on this device, so this can’t be confirmed. Sign in again, then try the change once more.": "Bu cihazda oturumun kapanmış, bu yüzden onaylanamıyor. Tekrar giriş yap, sonra değişikliği yeniden dene."
+  "You’re signed out on this device, so this can’t be confirmed. Sign in again, then try the change once more.": "Bu cihazda oturumun kapanmış, bu yüzden onaylanamıyor. Tekrar giriş yap, sonra değişikliği yeniden dene.",
+  "Sign in again": "Tekrar giriş yap"
 }

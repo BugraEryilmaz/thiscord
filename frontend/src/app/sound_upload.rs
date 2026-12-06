@@ -13,14 +13,24 @@ use super::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use leptos::{prelude::*, wasm_bindgen::JsCast};
+use std::cell::Cell;
 use thiscord_frontend::soundboard::{
-    MIN_CLIP_MS, Selection, decimals, peaks, slider_key, slider_snap, wav,
+    Selection, clip_rate, decimals, peaks, slider_key, slider_snap, wav,
 };
 use thiscord_shared::{GuildId, soundboard::*};
 use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext};
 
-/// Largest file the trimmer reads; only the trimmed clip is sent.
-const MAX_SOURCE_BYTES: f64 = 10.0 * 1024.0 * 1024.0;
+thread_local! {
+    /// One decode at a time across every Add dialog (the soundboard panel's and
+    /// the settings card's): a WebView decode cannot be cancelled and keeps
+    /// running after its dialog closes, so a file picked while one runs, in
+    /// either dialog, waits for it (and is dropped if replaced meanwhile).
+    static DECODING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Largest file the trimmer reads (10 MB, as the picker says); only the
+/// trimmed clip is sent.
+const MAX_SOURCE_BYTES: f64 = 10.0 * 1000.0 * 1000.0;
 /// Longest recording the trimmer decodes. An upper bound on the length is read
 /// from the file's own frames before decoding (`soundboard::bound`),
 /// so even a small low-bitrate or crafted file cannot expand into more than
@@ -73,12 +83,13 @@ fn context() -> Option<AudioContext> {
 
 /// The selected part as the mono samples that are uploaded, and their rate.
 /// Preview plays exactly these, so it sounds like the sound that is added.
-fn clip(buffer: &AudioBuffer, range: Selection) -> (Vec<f32>, f32) {
+fn clip(buffer: &AudioBuffer, range: Selection) -> (Vec<f32>, u32) {
     let rate = buffer.sample_rate();
     let from = (f64::from(range.start) / 1000.0 * f64::from(rate)) as u32;
     let frames = ((f64::from(range.length()) / 1000.0 * f64::from(rate)) as usize)
         .min((buffer.length().saturating_sub(from)) as usize);
-    (mono(buffer, from, frames), rate)
+    // At most 48 kHz, so the upload fits; the preview plays the same samples.
+    clip_rate(mono(buffer, from, frames), rate)
 }
 
 /// Average of every channel over `frames` frames starting at `from`.
@@ -154,9 +165,6 @@ pub(super) fn AddSound(
     // Preview playhead in ms within the file, while playing.
     let playhead = RwSignal::new(None::<u32>);
     let generation = StoredValue::new(0_u64);
-    // One decode at a time: a WebView decode cannot be cancelled, so a file
-    // picked while one runs waits for it (and is dropped if replaced meanwhile).
-    let decoding = StoredValue::new(false);
 
     let stop = move || {
         if let Some(node) = preview.try_update_value(Option::take).flatten() {
@@ -302,15 +310,15 @@ pub(super) fn AddSound(
             let bounded = bound.is_some();
             let decoded = match &context {
                 Some(context) if bounded => {
-                    while decoding.try_get_value() == Some(true) {
+                    while DECODING.with(Cell::get) {
                         gloo_timers::future::TimeoutFuture::new(50).await;
                     }
                     if generation.try_get_value() != Some(current) {
                         return;
                     }
-                    decoding.set_value(true);
+                    DECODING.with(|d| d.set(true));
                     let decoded = decode(context, &bytes).await;
-                    let _ = decoding.try_set_value(false);
+                    DECODING.with(|d| d.set(false));
                     decoded
                 }
                 _ => None,
@@ -401,7 +409,7 @@ pub(super) fn AddSound(
         // The same mono clip that Add sound uploads, not the original channels.
         let (samples, rate) = clip(&buffer, range);
         let Some(mono) = context
-            .create_buffer(1, samples.len().max(1) as u32, rate)
+            .create_buffer(1, samples.len().max(1) as u32, rate as f32)
             .ok()
             .filter(|mono| mono.copy_to_channel(&samples, 0).is_ok())
         else {
@@ -546,7 +554,7 @@ pub(super) fn AddSound(
         let bytes = match (&file.decoded, &file.original) {
             (Some(buffer), _) => {
                 let (samples, rate) = clip(buffer, range);
-                wav(&samples, rate.round() as u32)
+                wav(&samples, rate)
             }
             (None, Some(original)) => original.as_ref().clone(),
             (None, None) => return,
@@ -671,15 +679,17 @@ pub(super) fn AddSound(
                         <label class="sound-slider"><span>{move || crate::i18n::t("Start")}</span>
                             // Any millisecond, so limits between 100 ms steps are reachable;
                             // the keys still step 100 ms (`slider_key`).
-                            <input type="range" min="0" max=move || duration().to_string() step="1"
+                            // Its range is where a clip can start: up to 0.3 s before the end.
+                            <input type="range" min="0" max=move || Selection::start_range(duration()).1.to_string() step="1"
                                 prop:value=move || selection.get().start.to_string() aria-valuetext=move || seconds(selection.get().start)
                                 on:keydown=move |e: leptos::ev::KeyboardEvent| {
                                     let s = selection.get_untracked();
-                                    if let Some(value) = slider_key(&e.key(), s.start, 0, duration().saturating_sub(MIN_CLIP_MS)) {
+                                    let (min, max) = Selection::start_range(duration());
+                                    if let Some(value) = slider_key(&e.key(), s.start, min, max) {
                                         e.prevent_default(); stop(); selection.update(|s| *s = s.beginning_at(value, duration()));
                                     }
                                 }
-                                on:input=move |e| { stop(); let value = slider_snap(event_target_value(&e).parse().unwrap_or(0), 0, duration().saturating_sub(MIN_CLIP_MS)); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
+                                on:input=move |e| { stop(); let (min, max) = Selection::start_range(duration()); let value = slider_snap(event_target_value(&e).parse().unwrap_or(0), min, max); selection.update(|s| *s = s.beginning_at(value, duration())); }/>
                             <output aria-hidden="true">{move || seconds(selection.get().start)}</output></label>
                         <label class="sound-slider"><span>{move || crate::i18n::t("End")}</span>
                             // Only the ends the selection allows (0.3–5 s after Start).

@@ -986,7 +986,32 @@ async fn verified_accounts_change_username_and_confirm_new_email() {
     )
     .await;
     let reauthenticate = json!({"action":"reauthenticate","password":password});
-    call(&app, reauthenticate, Some(&session), StatusCode::OK).await;
+    // The confirmation is bound like the retry: confirming on a replaced
+    // session (another tab signed in again) is refused and confirms nothing,
+    // so that session still needs its own confirmation.
+    call_with(
+        &app,
+        reauthenticate.clone(),
+        Some(&other),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::CONFLICT,
+    )
+    .await;
+    call(
+        &app,
+        rename("other_name"),
+        Some(&other),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    call_with(
+        &app,
+        reauthenticate,
+        Some(&session),
+        &[(RETRY_SESSION_HEADER, &refused_session)],
+        StatusCode::OK,
+    )
+    .await;
 
     for invalid in ["x", "has space", "taken_name", "Rename_Me"] {
         call(

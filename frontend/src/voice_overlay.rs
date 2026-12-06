@@ -160,10 +160,8 @@ const MORE: f64 = 20.0;
 /// the window; the rest is counted, so a big split never runs off screen.
 pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
     let order = groups(snapshot);
-    let mut space = HEIGHT - 2.0 * PAD;
-    if snapshot.layout.visibility_button {
-        space -= BUTTON + GAP;
-    }
+    let space_above = top_bar(snapshot.layout);
+    let mut space = HEIGHT - 2.0 * PAD - space_above;
     // Every other huddle's heading is reserved up front.
     let head = GAP + GROUP_HEAD;
     space -= order.iter().filter(|h| h.is_some()).count() as f64 * head;
@@ -223,11 +221,25 @@ pub fn roster(snapshot: &OverlaySnapshot) -> Roster {
     roster
 }
 
+/// Height taken above the roster: the positioning toolbar while unlocked (it
+/// replaces the visibility button), otherwise the visibility button if shown.
+fn top_bar(layout: OverlayLayout) -> f64 {
+    if layout.unlocked {
+        MOVE_BAR + MOVE_BAR_GAP
+    } else if layout.visibility_button {
+        BUTTON + GAP
+    } else {
+        0.0
+    }
+}
+
 /// Logical overlay window size and the fixed geometry mirrored in style.css.
 pub const WIDTH: f64 = 280.0;
 pub const HEIGHT: f64 = 560.0;
 const PAD: f64 = 6.0;
 const BUTTON: f64 = 24.0;
+const MOVE_BAR: f64 = 28.0;
+const MOVE_BAR_GAP: f64 = 6.0;
 const GAP: f64 = 10.0;
 const ROW: f64 = 52.0;
 
@@ -439,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn every_full_room_split_fits_even_with_the_visibility_button() {
+    fn every_full_room_split_fits_with_the_visibility_button_or_the_positioning_toolbar() {
         let (_, audio) = fixture();
         // You and seven others, each in the main room or huddles 1-4: every
         // possible split of a full room (your huddle's number does not matter).
@@ -448,19 +460,24 @@ mod tests {
             let others: Vec<u8> = (0..7)
                 .map(|i| (code / rooms.pow(i) % rooms) as u8)
                 .collect();
-            let mut snapshot = snapshot(&split_room(1, &others, true), &audio);
-            snapshot.layout.visibility_button = true;
-            let drawn = roster(&snapshot);
-            assert!(
-                drawn.groups.iter().all(|g| g.hidden == 0),
-                "{others:?}: {drawn:?}"
-            );
+            for unlocked in [false, true] {
+                let mut snapshot = snapshot(&split_room(1, &others, true), &audio);
+                snapshot.layout.visibility_button = true;
+                snapshot.layout.unlocked = unlocked;
+                let drawn = roster(&snapshot);
+                assert!(
+                    drawn.groups.iter().all(|g| g.hidden == 0),
+                    "{others:?} unlocked {unlocked}: {drawn:?}"
+                );
+                let height = drawn_height(&drawn, snapshot.layout);
+                assert!(height <= HEIGHT, "{others:?} unlocked {unlocked}: {height}");
+            }
         }
     }
 
     /// Height of a drawn roster, mirroring style.css.
-    fn drawn_height(drawn: &Roster, button: bool) -> f64 {
-        let mut height = 2.0 * PAD + if button { BUTTON + GAP } else { 0.0 };
+    fn drawn_height(drawn: &Roster, layout: OverlayLayout) -> f64 {
+        let mut height = 2.0 * PAD + top_bar(layout);
         for (index, group) in drawn.groups.iter().enumerate() {
             let partial = !group.shown.is_empty() && group.hidden > 0;
             height += if index == 0 {
@@ -481,15 +498,18 @@ mod tests {
         for own in 1..=12usize {
             for huddles in 0..=4usize {
                 for size in 1..=4usize {
-                    for button in [false, true] {
+                    for (button, unlocked) in [(false, false), (true, false), (true, true)] {
                         let mut others = vec![1u8; own - 1];
                         for room in [2u8, 3, 4, 0].into_iter().take(huddles) {
                             others.extend(std::iter::repeat_n(room, size));
                         }
                         let mut snapshot = snapshot(&split_room(1, &others, true), &audio);
                         snapshot.layout.visibility_button = button;
+                        snapshot.layout.unlocked = unlocked;
                         let drawn = roster(&snapshot);
-                        let shape = format!("{own} + {huddles}x{size}, button {button}");
+                        let shape = format!(
+                            "{own} + {huddles}x{size}, button {button}, unlocked {unlocked}"
+                        );
                         assert_eq!(drawn.groups.len(), 1 + huddles, "{shape}");
                         assert_eq!(
                             drawn.groups[0].shown.first(),
@@ -499,7 +519,7 @@ mod tests {
                         let total: usize =
                             drawn.groups.iter().map(|g| g.shown.len() + g.hidden).sum();
                         assert_eq!(total, snapshot.participants.len(), "{shape}");
-                        let height = drawn_height(&drawn, button);
+                        let height = drawn_height(&drawn, snapshot.layout);
                         assert!(height <= HEIGHT, "{shape}: {height}");
                     }
                 }

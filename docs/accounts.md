@@ -452,8 +452,14 @@ runs: a retry arriving on any other session (or naming an invalid one) gets 409
 The check fails closed: when the current session cannot be looked up (database
 unavailable) the retry gets 503 instead of reaching the handler; only a missing or
 invalid credential passes on, and every handler refuses that itself.
-A confirmation itself always applies to the session that sent it, so a retry on a
-session that was not confirmed would also be refused again. Each opening of the
+The confirmation is bound the same way: the prompt receives the refused session
+(`account_client::confirm_identity`), and both the password check (`reauthenticate`)
+and the start of a Google confirmation (`google_start`, and its redemption) name it
+in the same header. So if another tab replaced the cookie while the prompt was open,
+the confirmation itself gets the 409 above and the replacement session is never
+marked as recently confirmed (`backend/tests/accounts.rs` covers both the refused
+and the matching case). A confirmation always applies to the session that sent it,
+so a retry on a session that was not confirmed would also be refused again. Each opening of the
 prompt is its own round: a password or Google check still in flight when the prompt
 is cancelled is ignored and never confirms a later prompt.
 
@@ -483,7 +489,10 @@ refocused. The backend answers a wrong password and an ended session with the sa
 401, so on a 401 the dialog asks for the current account (`AccountRequest::Current`):
 if that is refused too, the session itself ended (signed out or revoked elsewhere),
 and the dialog says "You’re signed out on this device, so this can’t be confirmed.
-Sign in again, then try the change once more." instead of blaming the password.
+Sign in again, then try the change once more." instead of blaming the password, with
+a **Sign in again** button in place of **Confirm and continue** that closes the
+dialog (the change is not made) and clears this window's dead session, which
+returns to the sign-in screen.
 Passwords are only held in the dialog's signal until it closes.
 When the dialog closes (confirmed or cancelled), focus returns to the control that
 asked for it once that control is enabled again, even though the browser had

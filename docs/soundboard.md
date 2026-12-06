@@ -74,9 +74,11 @@ under their fields. The first five seconds are selected; clicking the waveform
 starts the selection there and dragging moves it. The **Start** slider moves the
 beginning and keeps the length until the end of the file, then shortens it; **End**
 sets where the clip ends, between 0.3 and 5 seconds after its start (and never past
-the end of the file). Both sliders work in milliseconds: their ranges are exactly the
-ends the selection allows, so assistive technology reports real limits even when a
-limit falls between 100 ms steps. Arrow keys move by 100 ms and Page Up/Down by 1 s,
+the end of the file). Both sliders work in milliseconds, and their ranges are exactly
+the values the selection allows: Start from 0 to 0.3 s before the end of the file
+(`Selection::start_range`), End as above (`Selection::end_range`). Assistive
+technology therefore reports limits the slider can reach, even when a limit falls
+between 100 ms steps. Arrow keys move by 100 ms and Page Up/Down by 1 s,
 clamped to the limits; Home/End reach them exactly (`soundboard::slider_key`).
 Dragging snaps to 100 ms, or to a limit within 50 ms of it (`slider_snap`), and the
 value is read out with as many decimals as it needs, so a limit such as 3.27 s is
@@ -85,13 +87,18 @@ dialog no longer close it. The waveform is also a **Move clip** slider for the
 keyboard: arrow keys move the whole clip by 0.1 s, Page Up/Down by 1 s, Home/End to
 either end, keeping its length. **Preview clip** plays exactly what will be
 uploaded (the selection mixed down to mono) locally, with a moving playhead. Only
-one file is decoded at a time; a file picked meanwhile waits, and is dropped if it
-is replaced first. On **Add sound** only the
+one file is decoded at a time in the whole app, across the soundboard panel's and the
+settings card's dialogs (a WebView decode cannot be cancelled and keeps running after
+its dialog closes); a file picked meanwhile, in either dialog, waits, and is dropped if
+it is replaced first. On **Add sound** only the
 selection is uploaded, as a mono 16-bit WAV at the decoding context's rate (48 kHz,
 or the device rate when the WebView cannot open a 48 kHz context), so long or large
-recordings work without editing them elsewhere. Files the WebView cannot decode are
-uploaded unchanged if they are at most 1 MiB, and the backend keeps their first five
-seconds. The upload contract itself is unchanged: `SoundboardRequest::Upload` accepts
+recordings work without editing them elsewhere. A clip from a context above 48 kHz is
+first brought down to 48 kHz (`soundboard::clip_rate`, averaging the samples each
+output sample covers), so five seconds always fit the 1 MiB upload limit (480 KB);
+the preview plays those same samples. Files the WebView cannot decode are uploaded
+unchanged if they are at most 1 MiB; the backend removes their leading and trailing
+silence and then keeps the first five seconds. The upload contract itself is unchanged: `SoundboardRequest::Upload` accepts
 WAV, MP3, Ogg Vorbis or FLAC up to 1 MiB.
 
 The backend decodes uploads with pure-Rust codecs (Symphonia) on a bounded blocking
@@ -171,23 +178,23 @@ Playback timing and the minimum display time are separate rules:
   running is shown again after undeafening, until it ends). The overlay polls every
   100 ms, so its ring appears within one poll of the clip starting and clears
   within one poll of it ending or of the listener deafening.
-- **Minimum display time.** The main window's voice list refreshes every 500 ms in
-  a call, so a sound shorter than 0.5 s stays listed there until 0.5 s after it
-  started (`SHORT_HOLD_MS`), so a refresh always catches it. On desktop the hold
-  applies only to a clip the mixer actually started: the callback also records the
-  tags it started in a small ring (`clips::started`), so a clip discarded unplayed
-  (the listener deafened before the next callback) is never held, and deafening or
-  closing the output clears the ring at once (`native_soundboard::Mixing::held_short`).
-  The desktop holds a short clip for 500 ms from the first roster poll that sees the
-  mixer started it (`native_soundboard::Play::held`), so the poll after one that ran
-  between acceptance and the first device callback still catches it; the hold never
-  lasts past a second after acceptance, since polls come every 500 ms.
-  In the browser (`Activity::shown`) each play keeps its own "shown until" time,
-  which a deafen brings back to the clip's end (`Activity::deafen`, called from the
-  call's gain update, not only from a roster refresh), so the hold never returns
+- **Minimum display time.** The main window's voice list refreshes about every
+  500 ms in a call (its status loop waits 500 ms after each status request, so
+  refreshes come slightly more than 500 ms apart). A sound shorter than 0.5 s
+  (`SHORT_HOLD_MS`) therefore stays listed until 0.5 s after the first refresh
+  that looked once it started, so the refresh after one that came just before it
+  still shows it; the hold never lasts past a second after it started. On desktop
+  (`native_soundboard::Play::held`) "started" means the mixer started it: the
+  callback also records the tags it started in a small ring (`clips::started`), so
+  a clip discarded unplayed (the listener deafened before the next callback) is
+  never held, and deafening or closing the output clears the ring at once
+  (`native_soundboard::Mixing::held_short`). Every `audio_status` caller shares the
+  first look, since they all write the one status the voice list draws. In the
+  browser (`Activity::shown`) a deafen drops the hold (`Activity::deafen`, called
+  from the call's gain update, not only from a roster refresh), so it never returns
   after undeafening, even at the very start of the audio clock; sounds that ended
-  while deafened are forgotten. Longer
-  sounds are not extended and the overlay never holds.
+  while deafened are forgotten. Longer sounds are not extended and the overlay never
+  holds.
 
 The desktop reports the voice-list players in
 `AudioStatus.soundboard` and the overlay's in `OverlayParticipant.soundboard`; the

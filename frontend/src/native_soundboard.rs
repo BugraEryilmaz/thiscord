@@ -186,7 +186,11 @@ impl SoundboardState {
             .unwrap_or_default()
     }
     /// [`Self::playing`], plus sounds shorter than the voice list's 500 ms
-    /// refresh, held until 500 ms after they started.
+    /// refresh, held until 500 ms after the first call that saw the mixer
+    /// start them ([`Play::held`]). Every `audio_status` caller (the call's
+    /// status loop, and the audio settings pages while open) shares that
+    /// first look: they all write the one status the voice list draws, so the
+    /// first call that sees a sound is the one that puts it on screen.
     pub fn shown(&self) -> Vec<AccountId> {
         let now = now();
         let Ok(mut mixing) = self.mixing.lock() else {

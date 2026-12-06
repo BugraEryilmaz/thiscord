@@ -360,7 +360,7 @@ fn google(ui: Ui, purpose: GooglePurpose) {
     }
     ui.busy.set(true);
     leptos::task::spawn_local(async move {
-        let result = google_attempt(ui, purpose).await;
+        let result = google_attempt(ui, purpose, None).await;
         ui.busy.set(false);
         if let Err(error) = result {
             ui.status.set(error);
@@ -370,8 +370,13 @@ fn google(ui: Ui, purpose: GooglePurpose) {
 /// One Google attempt in the system browser, cleaned up however it ends.
 /// `Ok(true)` once Google finished it, `Ok(false)` when it was cancelled.
 /// Does not take `ui.busy`, so the identity prompt can run it while the
-/// action that needed it waits.
-async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> {
+/// action that needed it waits. `bound` names the session an identity prompt
+/// confirms for, so a web cookie replaced meanwhile is refused (`send_bound`).
+async fn google_attempt(
+    ui: Ui,
+    purpose: GooglePurpose,
+    bound: Option<thiscord_shared::SessionId>,
+) -> Result<bool, String> {
     ui.status.set("Preparing Google sign-in…".into());
     // What this attempt owns, so its cleanup never touches a newer attempt's
     // ticket or desktop callback.
@@ -397,7 +402,7 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     thiscord_shared::account::ACCOUNT_PATH,
                     &start,
                     token.as_deref(),
-                    retry.flatten(),
+                    retry.flatten().or(bound),
                 )
                 .await
                 {
@@ -411,7 +416,7 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                     // fresh one instead of resending the old request, bound to the
                     // refused session like any other retry.
                     Err(refusal) if refusal.reauthenticate && retry.is_none() => {
-                        match client::confirm_identity().await {
+                        match client::confirm_identity(refusal.session).await {
                             Some(true) => {
                                 // A Google confirmation ran its own attempt.
                                 retry = Some(refusal.session);
@@ -481,7 +486,7 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                         completion: completion.clone(),
                     },
                     None,
-                    completed.flatten(),
+                    completed.flatten().or(bound),
                 )
                 .await;
                 // Linking checks recent reauthentication again when it is
@@ -492,7 +497,7 @@ async fn google_attempt(ui: Ui, purpose: GooglePurpose) -> Result<bool, String> 
                 // again, bound to the refused session like any other retry.
                 let response = match response {
                     Err(refusal) if refusal.reauthenticate && completed.is_none() => {
-                        match client::confirm_identity().await {
+                        match client::confirm_identity(refusal.session).await {
                             Some(true) => {
                                 completed = Some(refusal.session);
                                 attempt.set(next_google_attempt());

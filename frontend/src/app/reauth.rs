@@ -23,23 +23,30 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
     let error = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let google = RwSignal::new(false);
+    // The session itself ended: confirming cannot help, signing in again can.
+    let ended = RwSignal::new(false);
     // Requests waiting for this prompt; all share its outcome.
     let waiting = StoredValue::new_local(Vec::<Rc<Cell<Option<bool>>>>::new());
     let confirmed = StoredValue::new(false);
     // Each opening of the prompt is its own round: a verification still in
     // flight when the prompt closes never confirms a later one.
     let round = StoredValue::new(0_u64);
+    // The session the server refused, which the confirmation names like the
+    // retry does, so a cookie replaced in another tab is never confirmed.
+    let bound = StoredValue::new(None::<thiscord_shared::SessionId>);
     let has = move |provider: IdentityProvider| {
         ui.account
             .with(|a| a.as_ref().is_some_and(|a| a.identities.contains(&provider)))
     };
 
-    let prompt = move || {
+    let prompt = move |session: Option<thiscord_shared::SessionId>| {
         let outcome = Rc::new(Cell::new(None));
         waiting.update_value(|w| w.push(outcome.clone()));
         // A second request while the prompt is open shares it; reopening would
-        // clear what the person is typing.
+        // clear what the person is typing. Its retry is still bound to its own
+        // refused session, so the server refuses it if that one differs.
         if !open.get_untracked() {
+            bound.set_value(session);
             open.set(true);
         }
         Box::pin(async move {
@@ -68,6 +75,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         if open.get() {
             password.set(String::new());
             error.set(String::new());
+            ended.set(false);
             confirmed.set_value(false);
             super::dialog::open(&element);
             if let Some(input) = field.get_untracked() {
@@ -81,6 +89,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         confirmed.set_value(result);
         open.set(false);
     };
+    let ended_signal = ended;
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         let value = password.get_untracked();
@@ -92,10 +101,11 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         let token = ui.token.get_untracked();
         let mine = round.get_value();
         leptos::task::spawn_local(async move {
-            let result = client::send_once::<_, AccountResponse>(
+            let result = client::send_bound::<_, AccountResponse>(
                 ACCOUNT_PATH,
                 &AccountRequest::Reauthenticate { password: value },
                 token.as_deref(),
+                bound.get_value(),
             )
             .await;
             // The server answers a wrong password and a session that ended
@@ -125,6 +135,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                     // without the request id other refusals carry. A session
                     // that ended cannot be confirmed: say what to do instead;
                     // the change and its draft stay where they are.
+                    ended_signal.set(ended);
                     error.set(if ended {
                         SESSION_ENDED.into()
                     } else if refusal.code == Some(ErrorCode::Unauthorized) {
@@ -151,7 +162,8 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         error.set(String::new());
         let mine = round.get_value();
         leptos::task::spawn_local(async move {
-            let result = super::google_attempt(ui, GooglePurpose::Reauthenticate).await;
+            let result =
+                super::google_attempt(ui, GooglePurpose::Reauthenticate, bound.get_value()).await;
             if round.try_get_value() != Some(mine) {
                 return;
             }
@@ -169,6 +181,11 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
             super::cancel_google(ui);
         }
         finish(false);
+    };
+    // Leaves the dead session for the sign-in screen; the change was not made.
+    let sign_in_again = move |_| {
+        finish(false);
+        leptos::task::spawn_local(super::clear_local(ui));
     };
     view! {
         <dialog node_ref=dialog class="context-dialog reauth-dialog" aria-labelledby="reauth-title" aria-describedby="reauth-detail"
@@ -210,7 +227,10 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                         <button type="button" class="settings-secondary reauth-google" disabled=move || busy.get() on:click=with_google>{move || crate::i18n::t("Confirm with Google")}</button>
                     </Show>
                     <button type="button" class="settings-secondary" on:click=move |_| cancel()>{move || crate::i18n::t("Cancel")}</button>
-                    <Show when=move || has(IdentityProvider::Password)>
+                    <Show when=move || ended.get()>
+                        <button type="button" class="settings-primary" on:click=sign_in_again>{move || crate::i18n::t("Sign in again")}</button>
+                    </Show>
+                    <Show when=move || has(IdentityProvider::Password) && !ended.get()>
                         <button type="submit" class="settings-primary" disabled=move || busy.get() || password.get().is_empty()>
                             {move || if busy.get() && !google.get() { crate::i18n::t("Checking…") } else { crate::i18n::t("Confirm and continue") }}
                         </button>

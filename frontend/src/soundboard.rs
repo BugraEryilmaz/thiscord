@@ -7,9 +7,9 @@ mod bound;
 pub use bound::{Bound, bound};
 
 /// Plays started on this device, on a monotonic millisecond clock: when each
-/// ends, and until when it is shown (the end, or later for a short sound's
-/// minimum display time). At most four clips overlap in the mixer; a few more
-/// entries cover clips that just ended but are still held for display.
+/// starts and ends, and the state of a short sound's minimum display time. At
+/// most four clips overlap in the mixer; a few more entries cover clips that
+/// just ended but are still held for display.
 #[derive(Debug, Default)]
 pub struct Activity {
     plays: Vec<Play>,
@@ -18,30 +18,48 @@ pub struct Activity {
 #[derive(Debug, Clone, Copy)]
 struct Play {
     account: AccountId,
+    start: u64,
     end: u64,
-    /// Shown until then: at least `end`; a deafen brings it back to `end`.
-    shown_until: u64,
+    /// A short sound keeps the minimum display time; a deafen drops it.
+    hold: bool,
+    /// When a roster first looked while it was held (see [`Activity::shown`]).
+    seen: Option<u64>,
+}
+
+impl Play {
+    /// Still worth keeping at `now`: playing, or able to be held.
+    fn live(&self, now: u64) -> bool {
+        self.end > now || (self.hold && now < self.held_until())
+    }
+
+    /// The hold never lasts past this: a roster looks every 500 ms, so one has
+    /// seen the sound by then.
+    fn held_until(&self) -> u64 {
+        self.start.saturating_add(2 * Activity::SHORT_HOLD_MS)
+    }
 }
 
 impl Activity {
     const MAX: usize = 16;
-    /// Presentation hold for rosters that refresh every 500 ms (the main
+    /// Presentation hold for rosters that refresh about every 500 ms (the main
     /// window's voice list): a sound shorter than this stays lit until this long
-    /// after it started, so one refresh always sees it. Longer sounds are
-    /// unaffected. The 100 ms overlay uses exact timing ([`Activity::active`]).
+    /// after the first refresh that looked once it started, so that refresh
+    /// shows it even if the previous one came just before it started. Longer
+    /// sounds are unaffected. Exact timing is [`Activity::active`].
     pub const SHORT_HOLD_MS: u64 = 500;
 
     /// `account`'s sound started playing at `now` and lasts `duration` ms.
     pub fn play(&mut self, account: AccountId, now: u64, duration: u64) {
-        self.plays.retain(|play| play.shown_until > now);
+        self.plays.retain(|play| play.live(now));
         if self.plays.len() >= Self::MAX {
             self.plays.remove(0);
         }
-        let end = now.saturating_add(duration);
         self.plays.push(Play {
             account,
-            end,
-            shown_until: end.max(now.saturating_add(Self::SHORT_HOLD_MS)),
+            start: now,
+            end: now.saturating_add(duration),
+            hold: duration < Self::SHORT_HOLD_MS,
+            seen: None,
         });
     }
 
@@ -52,9 +70,24 @@ impl Activity {
     }
 
     /// Like [`Activity::active`], but a short sound stays listed for
-    /// [`Activity::SHORT_HOLD_MS`] after it started.
-    pub fn shown(&self, now: u64) -> Vec<AccountId> {
-        self.matching(|play| play.shown_until > now)
+    /// [`Activity::SHORT_HOLD_MS`] after the first call that looked once it
+    /// started, so the roster refresh after one that came just before it
+    /// still shows it, even when refreshes come a little more than 500 ms
+    /// apart; never a second after it started.
+    pub fn shown(&mut self, now: u64) -> Vec<AccountId> {
+        for play in &mut self.plays {
+            if play.hold && now >= play.start && now < play.held_until() {
+                play.seen.get_or_insert(now);
+            }
+        }
+        self.matching(|play| {
+            play.end > now
+                || (play.hold
+                    && now < play.held_until()
+                    && play
+                        .seen
+                        .is_some_and(|seen| now < seen.saturating_add(Self::SHORT_HOLD_MS)))
+        })
     }
 
     /// What the browser voice list shows: [`Activity::shown`], or nobody while
@@ -75,7 +108,7 @@ impl Activity {
     pub fn deafen(&mut self, now: u64) {
         self.plays.retain(|play| play.end > now);
         for play in &mut self.plays {
-            play.shown_until = play.end;
+            play.hold = false;
         }
     }
 
@@ -145,10 +178,16 @@ impl Selection {
         }
     }
 
+    /// Where a clip may begin: from 0 to `MIN_CLIP_MS` before the end of the
+    /// file. The Start slider's own range.
+    pub fn start_range(duration: u32) -> (u32, u32) {
+        (0, duration.saturating_sub(MIN_CLIP_MS))
+    }
+
     /// Begins the clip at `start` (the Start slider): it keeps its length until
     /// it meets the end of the file, then shortens, never below `MIN_CLIP_MS`.
     pub fn beginning_at(self, start: u32, duration: u32) -> Self {
-        let start = start.min(duration.saturating_sub(MIN_CLIP_MS));
+        let start = start.min(Self::start_range(duration).1);
         Self {
             start,
             end: (start + self.length().max(MIN_CLIP_MS)).min(duration),
@@ -232,6 +271,32 @@ pub fn peaks(samples: &[f32], bars: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Highest rate a trimmed clip is uploaded at: five mono 16-bit seconds at
+/// 48 kHz are 480 KB, inside `MAX_UPLOAD_BYTES` (1 MiB) with room to spare.
+pub const MAX_CLIP_RATE: u32 = 48_000;
+
+/// A clip at `rate` brought to at most [`MAX_CLIP_RATE`], so its WAV fits the
+/// upload limit even when the WebView decoded at a higher fallback rate. Each
+/// output sample averages the source samples it covers (a box filter, which
+/// also keeps content above the new Nyquist rate from folding back loudly).
+/// Clips at 48 kHz or below are returned unchanged.
+pub fn clip_rate(samples: Vec<f32>, rate: f32) -> (Vec<f32>, u32) {
+    let source = rate.round().max(1.0) as u32;
+    if source <= MAX_CLIP_RATE {
+        return (samples, source);
+    }
+    let step = f64::from(source) / f64::from(MAX_CLIP_RATE);
+    let frames = (samples.len() as f64 / step) as usize;
+    let out = (0..frames)
+        .map(|i| {
+            let from = (i as f64 * step) as usize;
+            let to = (((i + 1) as f64 * step) as usize).clamp(from + 1, samples.len());
+            samples[from..to].iter().sum::<f32>() / (to - from) as f32
+        })
+        .collect();
+    (out, MAX_CLIP_RATE)
+}
+
 /// Mono 16-bit PCM WAV, the upload format for a trimmed clip.
 pub fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
     let data = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX);
@@ -284,9 +349,23 @@ mod tests {
         // Exact timing ends with the clip.
         assert_eq!(activity.active(1_299), vec![id(3)]);
         assert_eq!(activity.active(1_300), vec![]);
-        // A 500 ms roster refresh at any phase still sees it once.
+        // The first roster refresh after it started shows it, then it stays
+        // for 500 ms after that refresh, so it is never missed.
         assert_eq!(activity.shown(1_499), vec![id(3)]);
-        assert_eq!(activity.shown(1_500), vec![]);
+        assert_eq!(activity.shown(1_998), vec![id(3)]);
+        assert_eq!(activity.shown(1_999), vec![]);
+        // Refreshes slightly more than 500 ms apart (the status loop waits
+        // 500 ms after its own work): one at 4 990 ms comes just before a
+        // 100 ms clip, the next at 5 520 ms, after it ended, still shows it.
+        let mut late = Activity::default();
+        assert_eq!(late.shown(4_990), vec![]);
+        late.play(id(9), 5_000, 100);
+        assert_eq!(late.shown(5_520), vec![id(9)]);
+        assert_eq!(late.shown(6_030), vec![]);
+        // Never a second after it started, however late the first look.
+        let mut stale = Activity::default();
+        stale.play(id(10), 7_000, 100);
+        assert_eq!(stale.shown(8_000), vec![]);
         // Long sounds are not extended.
         activity.play(id(4), 2_000, 900);
         assert_eq!(activity.shown(2_900), vec![]);
@@ -386,6 +465,15 @@ mod tests {
         assert_eq!(from_three.end_range(long), (3_300, 8_000));
         assert_eq!(from_three.end_range(6_000), (3_300, 6_000));
         assert_eq!(Selection { start: 0, end: 200 }.end_range(200), (200, 200));
+        // The Start slider's range is exactly where a clip can begin, so the
+        // maximum it exposes is reachable: 0.3 s before the end of the file.
+        assert_eq!(Selection::start_range(7_950), (0, 7_650));
+        assert_eq!(Selection::start_range(200), (0, 0));
+        assert_eq!(from_three.beginning_at(9_000, 7_950).start, 7_650);
+        assert_eq!(
+            slider_key("End", 3_000, 0, Selection::start_range(7_950).1),
+            Some(7_650)
+        );
         assert_eq!(
             first,
             Selection {
@@ -457,6 +545,20 @@ mod tests {
     #[test]
     fn wav_is_mono_16_bit_pcm() {
         let bytes = wav(&[0.0, 1.0, -1.0, 2.0], 48_000);
+        // A five-second clip from a high-rate fallback context still fits the
+        // upload limit: it is brought down to 48 kHz first.
+        for rate in [96_000.0, 176_400.0, 192_000.0] {
+            let (samples, out) = clip_rate(vec![0.25; (5.0 * rate) as usize], rate);
+            assert_eq!(out, MAX_CLIP_RATE);
+            assert_eq!(samples.len(), 240_000);
+            assert!(samples.iter().all(|s| (s - 0.25).abs() < 1e-6));
+            assert!(wav(&samples, out).len() <= thiscord_shared::soundboard::MAX_UPLOAD_BYTES);
+        }
+        let (kept, out) = clip_rate(vec![0.5, -0.5], 44_100.0);
+        assert_eq!((kept, out), (vec![0.5, -0.5], 44_100));
+        // Averaging: a 96 kHz alternating signal (at its Nyquist rate) cancels.
+        let (folded, _) = clip_rate([1.0, -1.0].repeat(48), 96_000.0);
+        assert!(folded.iter().all(|s| s.abs() < 1e-6));
         assert_eq!(bytes.len(), 44 + 8);
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(

@@ -38,7 +38,8 @@ server mute/deafen and speaking indicators work as usual.
   never show as speaking, because you cannot hear them, and carry the voice list's
   speaker-off icon next to its mic-off or deafen icon.
   - Every split of a full room (eight people, up to five groups) fits, even with
-    the visibility button. If a group ever would not, it shows as many people as fit
+    the visibility button or, while moving the overlay, the positioning toolbar that
+    takes its place (`voice_overlay::roster` reserves its height). If a group ever would not, it shows as many people as fit
     and a "+N more" line after them; a group with no room left keeps its heading
     with a count ("Huddle 3 · 4 people", or "1 person"), so every huddle stays
     visible. Past the room cap (which cannot happen today), your own group would

@@ -113,9 +113,13 @@ pub async fn request(
 ) -> Result<AccountResponse, String> {
     api_request(ACCOUNT_PATH, command, token).await
 }
-/// Asks the user to confirm their identity; resolves `true` once they did.
-pub type Reauthenticator =
-    std::rc::Rc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>>;
+/// Asks the user to confirm their identity for the refused session (named by
+/// the server in `ApiError::session`); resolves `true` once they did.
+pub type Reauthenticator = std::rc::Rc<
+    dyn Fn(
+        Option<thiscord_shared::SessionId>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>,
+>;
 thread_local! {
     static REAUTHENTICATOR: std::cell::RefCell<Option<Reauthenticator>> =
         const { std::cell::RefCell::new(None) };
@@ -151,10 +155,13 @@ impl From<&str> for Refusal {
         }
     }
 }
-/// Opens the in-place identity prompt. `None` when no prompt is installed.
-pub async fn confirm_identity() -> Option<bool> {
+/// Opens the in-place identity prompt for the refused `session`: the
+/// confirmation itself is bound to it like the retry (see [`send_bound`]), so
+/// a web cookie replaced meanwhile is never the one confirmed. `None` when no
+/// prompt is installed.
+pub async fn confirm_identity(session: Option<thiscord_shared::SessionId>) -> Option<bool> {
     let prompt = REAUTHENTICATOR.with(|slot| slot.borrow().clone())?;
-    Some(prompt().await)
+    Some(prompt(session).await)
 }
 /// Sends once, without the identity prompt.
 pub async fn send_once<T: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -225,7 +232,7 @@ pub async fn api_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
             // confirms their identity the same request is sent once more, bound
             // to the refused session (see `send_bound`).
             Err(refusal) if refusal.reauthenticate && retry.is_none() => {
-                match confirm_identity().await {
+                match confirm_identity(refusal.session).await {
                     Some(true) => retry = Some(refusal.session),
                     Some(false) => return Err(NOT_CONFIRMED.into()),
                     None => return Err(refusal.message),

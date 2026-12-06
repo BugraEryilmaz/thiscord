@@ -501,9 +501,13 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-visibility:hover, .overlay-visibility:focus-visible, .overlay-visibility[aria-pressed="true"]:hover { opacity: 1; }
 .overlay-visibility svg { width: 14px; height: 14px; }
 .voice-overlay.overlay-unlocked { pointer-events: auto; cursor: move; border-radius: 10px; background: color-mix(in srgb, var(--color-popover) 70%, transparent); outline: 2px dashed var(--brand-light); outline-offset: -2px; }
-.overlay-move-bar { display: flex; flex-shrink: 0; align-items: center; gap: 6px; align-self: stretch; padding: 6px 8px; border-radius: 7px; background: color-mix(in srgb, var(--color-panel) 95%, transparent); color: color-mix(in srgb, var(--color-content) 85%, var(--color-muted)); font-size: 12px; font-weight: 600; }
+/* Fixed height and a 6px gap to the roster (the -4px margin trims the 10px
+   column gap): the roster budget reserves exactly that (voice_overlay::MOVE_BAR),
+   so a full room split five ways still fits while positioning. */
+.overlay-move-bar { box-sizing: border-box; display: flex; flex-shrink: 0; align-items: center; height: 28px; margin-bottom: -4px; gap: 6px; align-self: stretch; padding: 0 3px 0 8px; border-radius: 7px; background: color-mix(in srgb, var(--color-panel) 95%, transparent); color: color-mix(in srgb, var(--color-content) 85%, var(--color-muted)); font-size: 12px; font-weight: 600; }
 .overlay-move-bar span { flex: 1; }
-.overlay-move-bar button { padding: 4px 8px; border: 1px solid var(--tint-14); border-radius: 5px; background: var(--tint-7); color: var(--color-white); font-size: 12px; cursor: pointer; }
+.overlay-bottom .overlay-move-bar { margin-bottom: 0; margin-top: -4px; }
+.overlay-move-bar button { height: 22px; padding: 0 8px; line-height: 20px; border: 1px solid var(--tint-14); border-radius: 5px; background: var(--tint-7); color: var(--color-white); font-size: 12px; cursor: pointer; }
 .overlay-move-bar .overlay-done { border-color: transparent; background: color-mix(in srgb, var(--color-brand) 90%, var(--color-white)); color: var(--color-on-brand); }
 .overlay-placeholder { padding: 8px; color: color-mix(in srgb, var(--color-content) 35%, var(--color-muted)); font-size: 13px; line-height: 1.5; }
 .overlay-error { flex-shrink: 0; padding: 8px; border-radius: 5px; background: var(--color-popover); color: color-mix(in srgb, var(--color-danger) 50%, var(--color-white)); font-size: 14px; }
@@ -1771,7 +1775,7 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
    selection fill and the background, and separated from the bars it crosses. */
 .sound-wave-playhead { fill: var(--color-content); stroke: var(--color-surface); stroke-width: 1.5px; paint-order: stroke; vector-effect: non-scaling-stroke; }
 .sound-trim-scale { display: flex; justify-content: space-between; margin-top: -6px; color: var(--color-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.sound-trim-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.sound-trim-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 28px; }
 .sound-slider { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
 .sound-slider input { width: 100%; min-width: 0; accent-color: var(--brand-light); cursor: pointer; }
 .sound-slider output { min-width: 42px; color: var(--color-muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
