@@ -78,6 +78,19 @@ pub fn toggle(state: &HuddleState) -> Option<bool> {
     }
 }
 
+/// Why a split (`requested`) left the room as `reply` shows it: someone else
+/// had just split or regrouped, and the server ignores an immediate undo so
+/// two people pressing the shortcut together do not cancel each other out.
+pub fn ignored(requested: bool, reply: &HuddleState) -> Option<&'static str> {
+    match (requested, reply.split) {
+        (false, true) => {
+            Some("The room was just split. Press again in a moment to bring everyone back.")
+        }
+        (true, false) => Some("Everyone was just brought back. Press again in a moment to split."),
+        _ => None,
+    }
+}
+
 /// Everyone `me` hears in a split room, in roster order, or `None` together.
 pub fn companions(members: &[Participant], me: AccountId) -> Option<(u8, Vec<&str>)> {
     let mine = members.iter().find(|m| m.account_id == me && m.split)?;
@@ -181,6 +194,18 @@ mod tests {
             "00000000-0000-0000-0000-{n:012}"
         )))
         .unwrap()
+    }
+
+    #[test]
+    fn an_ignored_undo_is_explained() {
+        let split = HuddleState {
+            split: true,
+            ..HuddleState::default()
+        };
+        assert!(ignored(false, &split).is_some());
+        assert!(ignored(true, &HuddleState::default()).is_some());
+        assert_eq!(ignored(true, &split), None);
+        assert_eq!(ignored(false, &HuddleState::default()), None);
     }
 
     #[test]

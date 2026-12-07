@@ -502,6 +502,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!allowed(&room, 1, MediaKind::Microphone, now).await);
+        huddles::settle(&room);
         huddles::change(&room, Split { active: false }, ids[1])
             .await
             .unwrap();
@@ -525,6 +526,7 @@ mod tests {
             .await
             .is_err()
         );
+        huddles::settle(&room);
         huddles::change(&room, Split { active: true }, ids[1])
             .await
             .unwrap();

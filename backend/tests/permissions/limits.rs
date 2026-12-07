@@ -173,10 +173,18 @@ async fn extensible_roles_quotas_downgrades_and_protected_authority() {
     let second = command(
         &app,
         &ft,
-        json!({"action":"create_guild","name":"Second"}),
+        json!({"action":"create_guild","name":"Second","starter_channels":true}),
         StatusCode::OK,
     )
     .await;
+    // The client asks for a text and a voice channel to start with.
+    let starters: Vec<_> = second["state"]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(starters, [("general", "text"), ("General", "voice")]);
     command(
         &app,
         &at,

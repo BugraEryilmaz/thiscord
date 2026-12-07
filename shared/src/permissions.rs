@@ -526,6 +526,11 @@ pub enum PermissionRequest {
         name: String,
         #[serde(default)]
         password: Option<String>,
+        /// Also creates a text and a voice channel with default names, so a new
+        /// server is usable at once. Omitted by older clients and API callers,
+        /// which get an empty server.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        starter_channels: bool,
     },
     JoinGuild {
         guild_id: GuildId,

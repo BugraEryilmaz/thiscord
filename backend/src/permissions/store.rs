@@ -536,7 +536,7 @@ pub(super) fn dispatch(
                 Ok(PermissionResponse::Done)
             }
             PermissionRequest::ListGuilds {} => Ok(PermissionResponse::Guilds { guilds: query(c,"SELECT to_jsonb(g)||jsonb_build_object('icon_id',(SELECT i.id FROM guild_icons i WHERE i.guild_id=g.id)) AS data FROM guilds g JOIN guild_members m ON m.guild_id=g.id WHERE m.account_id=$1::uuid ORDER BY g.id", &[&actor.to_string()])? }),
-            PermissionRequest::CreateGuild { name: value, password } => {
+            PermissionRequest::CreateGuild { name: value, password, starter_channels } => {
                 verified(c,actor)?;
                 let name=name(&value)?;
                 // Lock instance to serialize capacity checks and ownership administration.
@@ -550,6 +550,10 @@ pub(super) fn dispatch(
                 execute(c,"INSERT INTO guild_members(guild_id,account_id) VALUES($1::uuid,$2::uuid)", &[&id.to_string(),&actor.to_string()])?;
                 let defaults: Permissions = [Permission::ViewChannel,Permission::ReadHistory,Permission::SendMessages,Permission::EditOwnMessages,Permission::DeleteOwnMessages,Permission::JoinVoice,Permission::Speak,Permission::UseSoundboard,Permission::ChangeNickname].into_iter().collect();
                 execute(c,"INSERT INTO guild_roles(guild_id,name,position,everyone,permissions) VALUES($1::uuid,'Everyone',0,TRUE,$2::jsonb)", &[&id.to_string(),&json(&defaults)?])?;
+                if starter_channels {
+                    // Every instance role allows at least one of each kind.
+                    execute(c,"INSERT INTO channels(guild_id,name,kind,position) VALUES($1::uuid,$2,'text',0),($1::uuid,$3,'voice',1)", &[&id.to_string(),STARTER_CHANNELS.0,STARTER_CHANNELS.1])?;
+                }
                 Ok(PermissionResponse::State { state: load(c,id)? })
             }
             PermissionRequest::JoinGuild { guild_id, password } => {
@@ -657,6 +661,8 @@ pub(super) fn dispatch(
 /// or accepted and free their slot. Checks use the statement time, taken after
 /// any guild lock wait.
 const INVITATION_HOURS: u32 = 7 * 24;
+/// Text and voice channel names for `CreateGuild { starter_channels: true }`.
+const STARTER_CHANNELS: (&str, &str) = ("general", "General");
 
 /// `account`'s acceptable pending server invitations, newest first: only the
 /// server's name/icon and the inviter's public identity. Invitations across a

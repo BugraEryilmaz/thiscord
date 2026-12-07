@@ -225,7 +225,8 @@ Experimental neural residual echo estimation is also available, independently
 of denoising. Its model is bundled with native clients; enable echo cancellation
 and the neural estimator to try it. See [setup and measured results](docs/voice-isolation.md#neural-residual-echo-estimator-extension-2026-10-02).
 The main screen lists joined servers in a left rail. Use **+** (verified instance
-owner/admin) to create a server with an optional password, or **Join** with a server
+owner/admin) to create a server with an optional password (it starts with a text and a
+voice channel), or **Join** with a server
 ID and password. Server selection shows its ID and permission-filtered channels.
 See [account setup and security](docs/accounts.md). Liveness/readiness, request IDs,
 shared API contracts and Diesel migrations underpin the backend. Remaining media
