@@ -78,7 +78,13 @@ server mute/deafen and speaking indicators work as usual.
   account may make 30 changes per 10 seconds after authentication (HTTP 429
   beyond either, in memory per backend process). Changes are idempotent
   (assign, split on/off, clear), so two people pressing the shortcut together
-  converge instead of toggling back. They need no guild revision: a plan is not
+  converge instead of toggling back. A split or regroup that would undo one made
+  less than 2.5 seconds earlier (`SETTLE`, by anyone) is ignored too: the second
+  of two people pressing at nearly the same time may already see the first
+  press take effect and ask for the opposite. The reply shows the room as it
+  is, and the client says "The room was just split. Press again in a moment to
+  bring everyone back." (or the regroup equivalent) instead of a cue. **Clear
+  huddles** is never ignored. They need no guild revision: a plan is not
   guild configuration and grants nothing.
 - Only server voice channels have huddles; private and group calls do not. Only
   people currently in the channel can be planned, and huddles are numbered 1–4
@@ -130,13 +136,14 @@ before using huddles.
 
 ### Tests
 
-`huddles.rs` covers the per-account and per-address limits, and the voice suite
+`huddles.rs` covers the per-account and per-address limits and the settle window
+(an undo within it is ignored, one after it applies), and the voice suite
 checks that a flood of fresh invalid credentials from one address gets 429 before
 authentication; `shared/src/huddles.rs` covers the
 wire format, bounds and soundboard filtering; `frontend/src/huddles.rs` covers the
 optimistic overlay (shown only until the roster changes, so a stale overlay never
 decides what the shortcut does, and chained changes do not bounce back), the
-toggle direction, companions, which changes are announced (join, reconnect,
+toggle direction, the ignored-undo explanation, companions, which changes are announced (join, reconnect,
 split, regroup, moved) and drop-target filtering.
 `viewing.rs` unit tests cover separation of microphone and screen audio, video
 staying watchable, idempotent splits, regrouping, unknown people and clearing;

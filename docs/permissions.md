@@ -135,7 +135,9 @@ Voice participant rosters require membership and ViewChannel, but not JoinVoice;
 they expose no hidden channels and grant no media or signaling access.
 
 Verified accounts see **+** to create a server in a dialog showing their allowance, with its
-name and optional password. The **Join a server** icon opens a dialog for a server UUID and optional
+name and optional password. The app's new servers start with a **general** text channel and a
+**General** voice channel (`CreateGuild { starter_channels: true }`), which every instance role's
+channel limits allow; API callers that omit the flag get an empty server. The **Join a server** icon opens a dialog for a server UUID and optional
 password. Verified accounts can join unprotected servers by ID; protected servers
 require the password. Existing members can reopen/join their server without
 creating another membership. A removal is not a ban: someone who still knows the

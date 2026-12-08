@@ -509,6 +509,7 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
             PermissionRequest::CreateGuild {
                 name: name.get_untracked(),
                 password: supplied,
+                starter_channels: true,
             }
         } else if !server_id.get_untracked().trim().is_empty()
             && server_id.get_untracked().trim().parse::<GuildId>().is_err()

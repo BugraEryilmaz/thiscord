@@ -43,6 +43,10 @@ const RATE: (usize, Duration) = (30, Duration::from_secs(10));
 /// floods of refused or invalid-credential requests never reach the database.
 /// Generous enough for a group behind one NAT address.
 const ADDRESS_RATE: (usize, Duration) = (120, Duration::from_secs(10));
+/// A split or regroup that would undo one made this recently is ignored, so
+/// two people pressing the shortcut at nearly the same time (the second after
+/// seeing the first take effect) do not cancel each other out.
+const SETTLE: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Default)]
 pub(super) struct Plan {
@@ -50,6 +54,8 @@ pub(super) struct Plan {
     /// Who last changed who hears whom (split, regroup, or moving someone while
     /// split), shown to everyone in the room.
     split_by: Option<AccountId>,
+    /// When the room last split or regrouped, for [`SETTLE`].
+    flipped: Option<Instant>,
     assignments: BTreeMap<AccountId, u8>,
 }
 
@@ -84,6 +90,7 @@ impl Plan {
         change: HuddleChange,
         actor: AccountId,
         members: &HashMap<usize, Member>,
+        now: Instant,
     ) -> Result<(), Failure> {
         let present = |account: &AccountId| members.values().any(|m| m.info.account_id == *account);
         match change {
@@ -105,14 +112,21 @@ impl Plan {
                 }
             }
             HuddleChange::Split { active } => {
-                if self.split != active {
+                let settling = self
+                    .flipped
+                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLE);
+                // Unchanged, or undoing a flip that just happened: the reply
+                // shows the current plan, so the client sees the room as it is.
+                if self.split != active && !settling {
                     self.split_by = Some(actor);
+                    self.split = active;
+                    self.flipped = Some(now);
                 }
-                self.split = active;
             }
             HuddleChange::Clear {} => {
                 if self.split {
                     self.split_by = Some(actor);
+                    self.flipped = Some(now);
                 }
                 self.split = false;
                 self.assignments.clear();
@@ -147,7 +161,7 @@ fn apply(
     actor: AccountId,
 ) -> Result<HuddleState, Failure> {
     let mut plan = room.huddles.lock().unwrap_or_else(|p| p.into_inner());
-    plan.change(change, actor, members)?;
+    plan.change(change, actor, members, Instant::now())?;
     if plan.apply(members) {
         room.changed.send_replace(());
     }
@@ -163,6 +177,15 @@ pub(super) async fn change(
 ) -> Result<HuddleState, Failure> {
     let mut members = room.members.write().await;
     apply(room, &mut members, change, actor)
+}
+
+/// Lets tests skip waiting out [`SETTLE`] after a split or regroup.
+#[cfg(test)]
+pub(super) fn settle(room: &Room) {
+    room.huddles
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .flipped = None;
 }
 
 /// Who a sliding-window limit counts: an address before authentication, an
@@ -319,6 +342,54 @@ fn authorized_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_and_its_undo_close_together_do_not_cancel_out() {
+        let (alice, bob) = (
+            AccountId::from_uuid(uuid::Uuid::new_v4()),
+            AccountId::from_uuid(uuid::Uuid::new_v4()),
+        );
+        let members = HashMap::new();
+        let start = Instant::now();
+        let mut plan = Plan::default();
+        plan.change(HuddleChange::Split { active: true }, alice, &members, start)
+            .unwrap();
+        // Bob presses the shortcut after seeing the split: still split, by Alice.
+        let soon = start + SETTLE / 2;
+        plan.change(HuddleChange::Split { active: false }, bob, &members, soon)
+            .unwrap();
+        assert!(plan.split);
+        assert_eq!(plan.split_by, Some(alice));
+        // Asking for what already holds is harmless.
+        plan.change(HuddleChange::Split { active: true }, bob, &members, soon)
+            .unwrap();
+        assert_eq!(plan.split_by, Some(alice));
+        // Once settled, a regroup goes through and starts a new window.
+        let later = start + SETTLE;
+        plan.change(HuddleChange::Split { active: false }, bob, &members, later)
+            .unwrap();
+        assert!(!plan.split);
+        assert_eq!(plan.split_by, Some(bob));
+        plan.change(
+            HuddleChange::Split { active: true },
+            alice,
+            &members,
+            later + SETTLE / 2,
+        )
+        .unwrap();
+        assert!(!plan.split);
+        // Clearing is deliberate and always regroups.
+        plan.change(
+            HuddleChange::Split { active: true },
+            alice,
+            &members,
+            later + SETTLE,
+        )
+        .unwrap();
+        plan.change(HuddleChange::Clear {}, bob, &members, later + SETTLE)
+            .unwrap();
+        assert!(!plan.split);
+    }
 
     #[test]
     fn requests_are_rate_limited_per_account_and_address() {

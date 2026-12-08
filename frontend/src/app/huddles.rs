@@ -172,9 +172,16 @@ pub(super) fn toggle(ui: Ui) {
         return;
     };
     leptos::task::spawn_local(async move {
-        if let Err(error) = send(ui, guild, channel, HuddleChange::Split { active }).await {
-            cue(ui, Cue::Error);
-            ui.status.set(error);
+        match send(ui, guild, channel, HuddleChange::Split { active }).await {
+            Ok(state) => {
+                if let Some(message) = logic::ignored(active, &state) {
+                    ui.status.set(message.into());
+                }
+            }
+            Err(error) => {
+                cue(ui, Cue::Error);
+                ui.status.set(error);
+            }
         }
     });
 }
@@ -719,9 +726,12 @@ pub(super) fn HuddleControls(ui: Ui) -> impl IntoView {
                                 name(huddle)
                             )
                         }
-                        // HuddleStatus cues and announces splits for everyone.
-                        HuddleChange::Split { .. } => {
-                            let _ = state;
+                        // HuddleStatus cues and announces splits for everyone;
+                        // an ignored undo is explained here (role=alert).
+                        HuddleChange::Split { active } => {
+                            if let Some(message) = logic::ignored(active, &state) {
+                                notice.set(crate::i18n::t(message).to_owned());
+                            }
                             String::new()
                         }
                         HuddleChange::Clear {} => crate::i18n::t("Huddles cleared").to_owned(),

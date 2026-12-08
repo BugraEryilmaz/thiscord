@@ -2028,6 +2028,8 @@
   "Split voice into huddles": "Sesi ekiplere ayır",
   "Join a server voice channel to use huddles.": "Ekipleri kullanmak için bir sunucu ses kanalına katıl.",
   "Plan huddles first: open Huddles in the voice panel.": "Önce ekipleri planla: ses panelinde Ekipler'i aç.",
+  "The room was just split. Press again in a moment to bring everyone back.": "Oda az önce ekiplere ayrıldı. Herkesi geri toplamak için birazdan tekrar bas.",
+  "Everyone was just brought back. Press again in a moment to split.": "Herkes az önce geri toplandı. Ekiplere ayırmak için birazdan tekrar bas.",
   "Everyone is back together": "Herkes yeniden bir arada",
   "You can’t move this member to another channel.": "Bu üyeyi başka bir kanala taşıyamazsın.",
   "Nobody is in this voice channel": "Bu ses kanalında kimse yok",

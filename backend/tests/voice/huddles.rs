@@ -138,6 +138,11 @@ async fn huddles_need_permission_and_split_voices_without_reconnecting() {
     assert_eq!(state_after["split"], true);
     // Everyone can see who split the room.
     assert_eq!(state_after["split_by"], json!(planner));
+    // Someone pressing the shortcut a moment later, after seeing the split,
+    // does not undo it.
+    let undone = huddles(&app, &ot, split(false), StatusCode::OK).await;
+    assert_eq!(undone["split"], true);
+    assert_eq!(undone["split_by"], json!(planner));
     // Same transports, no reconnect: huddle 1 is cut off from the main room
     // in both directions, while the main room still hears itself.
     blocked(&mut playing, &mut owner).await;
@@ -177,7 +182,10 @@ async fn huddles_need_permission_and_split_voices_without_reconnecting() {
     // Losing the permission stops further changes.
     change(&app, &ot, &mut state, json!({"action":"set_override","channel_id":channel,"target":{"kind":"member","id":planner},"allow":[],"deny":["manage_huddles"]}), StatusCode::OK).await;
     huddles(&app, &pt, split(false), StatusCode::FORBIDDEN).await;
-    huddles(&app, &ot, split(false), StatusCode::OK).await;
+    // Wait out the settle window after the split (`SETTLE` in voice/huddles.rs).
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let regrouped = huddles(&app, &ot, split(false), StatusCode::OK).await;
+    assert_eq!(regrouped["split"], false);
     forwarded(&mut playing, &mut owner).await;
     forwarded(&mut owner, &mut playing).await;
 
