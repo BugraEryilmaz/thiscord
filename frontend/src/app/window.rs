@@ -63,12 +63,12 @@ fn zoom() -> ArcRwSignal<u16> {
 /// Applies and saves a zoom level; resolves with the error, if any.
 async fn set_zoom(level: u16) -> Result<(), String> {
     let level = thiscord_frontend::zoom::snap(level);
+    // Replies can arrive out of order; the native side applies this same
+    // snapped level, so the newest request stays the one shown.
     zoom().set(level);
-    let result = native::<u16>("window_zoom", json!({"level":level})).await;
-    if let Ok(applied) = result {
-        zoom().set(applied);
-    }
-    result.map(|_| ())
+    native::<u16>("window_zoom", json!({"level":level}))
+        .await
+        .map(|_| ())
 }
 /// Desktop only: Ctrl/⌘ + `=`/`-`/`0` zoom the app (see `thiscord_frontend::zoom`).
 /// The saved level was applied before the window appeared; this loads it.
