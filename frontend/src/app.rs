@@ -38,6 +38,7 @@ mod screen;
 mod screen_player;
 mod scripting_bots;
 mod search;
+mod server_unread;
 mod servers;
 mod settings;
 mod shortcuts;

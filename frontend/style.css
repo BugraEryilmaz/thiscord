@@ -122,6 +122,8 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 /* Server rail: a rounded pill marks the open server; hover previews it. */
 .server-rail li { position: relative; display: flex; justify-content: center; width: 100%; }
 .server-rail li:has(> .guild-button)::before { content: ""; position: absolute; left: 0; top: 50%; width: 4px; height: 0; border-radius: 0 4px 4px 0; background: var(--brand-ink); transform: translateY(-50%); transition: height .15s ease; }
+.server-rail li.has-unread:has(> .guild-button)::before { height: 8px; }
+.guild-mentions { position: absolute; bottom: -4px; right: calc(50% - 28px); pointer-events: none; }
 .server-rail li:has(> .guild-button:hover)::before { height: 20px; }
 .server-rail li:has(> .guild-button.selected)::before { height: 40px; }
 .guild-button.selected { box-shadow: none; }

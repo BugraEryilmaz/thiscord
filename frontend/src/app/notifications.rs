@@ -339,6 +339,11 @@ fn window_focused() -> bool {
         .is_some_and(|d| !d.hidden() && d.has_focus().unwrap_or(false))
 }
 fn receive(ui: Ui, mut alert: Alert, replayed: bool) {
+    if let Target::Channel { guild_id, .. } = alert.target
+        && alert.kind == Kind::GuildMessage
+    {
+        super::server_unread::changed(ui, guild_id);
+    }
     // The server already withholds alerts during Do Not Disturb; this also covers
     // alerts that were in flight when it was turned on from another device.
     if untrack(|| do_not_disturb(ui)) {

@@ -794,7 +794,10 @@ async fn connected(
                         continue;
                     }
                     match *event {
-                        ServerEvent::Unread { channels } => ui.unread.set(channels),
+                        ServerEvent::Unread { channels } => {
+                            super::server_unread::live(desired(ui).guild, &channels);
+                            ui.unread.set(channels)
+                        }
                         ServerEvent::VoiceRoster { channels } => ui.voice_roster.set(channels),
                         ServerEvent::Members { members } => {
                             ui.members.replace(desired(ui).guild, members)

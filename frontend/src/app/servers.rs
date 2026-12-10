@@ -300,11 +300,34 @@ fn GuildButton(ui: Ui, guild: Guild, roving: super::keyboard::Roving<GuildId>) -
     let id = guild.id;
     let (name, icon) = (guild.name.clone(), guild.icon_id);
     let current = move || ui.navigation.with(|n| n.current().guild == Some(id));
+    // Unread outside muted channels, and mentions (docs/navigation.md).
+    let indicator = Memo::new(move |_| super::server_unread::indicator(ui, id));
+    let label = {
+        let name = guild.name.clone();
+        move || {
+            let (unread, mentions) = indicator.get();
+            let mut parts = vec![name.clone()];
+            if unread {
+                parts.push(crate::i18n::t("Unread").to_owned());
+            }
+            if mentions == 1 {
+                parts.push(crate::i18n::t("1 mention").to_owned());
+            } else if mentions > 1 {
+                parts.push(thiscord_frontend::localized_format!(
+                    crate::i18n::language(),
+                    "{} mentions",
+                    super::friends::count_text(mentions)
+                ));
+            }
+            parts.join(", ")
+        }
+    };
     view! {
-        <li><button class="guild-button relative overflow-hidden" data-rove data-context-server=id.to_string() aria-haspopup="menu" class:selected=current
+        <li class:has-unread=move || indicator.get().0><button class="guild-button relative overflow-hidden" data-rove data-context-server=id.to_string() aria-haspopup="menu" class:selected=current
             aria-current=move || current().then_some("page") tabindex=roving.tabindex(id) on:focus=move |_| roving.focus(id)
-            aria-busy=move ||(current() && ui.navigation.get().pending).to_string() aria-label=guild.name.clone() data-tip=guild.name
-            on:click=move |_|navigate(ui,id)><crate::avatar::GuildIcon name=name icon_id=icon/></button></li>
+            aria-busy=move ||(current() && ui.navigation.get().pending).to_string() aria-label=label data-tip=guild.name
+            on:click=move |_|navigate(ui,id)><crate::avatar::GuildIcon name=name icon_id=icon/></button>
+            <span class="guild-mentions" aria-hidden="true"><super::friends::CountBubble count=Signal::derive(move ||indicator.get().1) label="mentions"/></span></li>
     }
 }
 
@@ -509,6 +532,7 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
     leptos::task::spawn_local(async move {
         refresh(ui).await;
     });
+    super::server_unread::host(ui);
     let open = move |create| {
         creating.set(create);
         name.set(String::new());

@@ -13,6 +13,8 @@ enum Action {
     Page(GuildId, &'static str, Option<AccountId>),
     ChannelPermissions(GuildId, ChannelId),
     Read(GuildId, ChannelId),
+    /// Mark every unread channel of a server read.
+    ReadServer(GuildId),
     Preference(ChannelId, bool),
     Notifications(thiscord_shared::notifications::Target, String),
     Snooze(
@@ -573,6 +575,12 @@ async fn items(ui: Ui, target: Target) -> Result<(String, Vec<Item>), String> {
         crate::i18n::t("Open server"),
         Action::Page(guild.id, "servers", None),
     ));
+    if !super::server_unread::unread_channels(guild.id).is_empty() {
+        items.push(Item::new(
+            crate::i18n::t("Mark server as read"),
+            Action::ReadServer(guild.id),
+        ));
+    }
     if home.can_manage_roles {
         items.push(Item::new(
             crate::i18n::t("Server settings…"),
@@ -808,26 +816,21 @@ fn execute(ui: Ui, action: Action) {
             }
         }),
         Action::Read(guild_id, channel_id) => leptos::task::spawn_local(async move {
-            let token = ui.token.get_untracked();
-            let result = crate::account_client::api_request::<_, ChatResponse>(
-                CHAT_PATH,
-                &ChatRequest::Read {
-                    guild_id,
-                    channel_id,
-                    through: i64::MAX,
-                },
-                token.as_deref(),
-            )
-            .await;
-            if ui.token.get_untracked() != token {
-                return;
+            if let Err(error) = read(ui, guild_id, channel_id).await {
+                ui.status.set(error);
             }
-            match result {
-                Ok(_) => {
-                    ui.unread
-                        .update(|rows| rows.retain(|r| r.channel_id != channel_id));
+        }),
+        Action::ReadServer(guild_id) => leptos::task::spawn_local(async move {
+            // One channel at a time, like marking each channel read.
+            let token = ui.token.get_untracked();
+            for channel_id in super::server_unread::unread_channels(guild_id) {
+                if ui.token.get_untracked() != token {
+                    return;
                 }
-                Err(error) => ui.status.set(error),
+                if let Err(error) = read(ui, guild_id, channel_id).await {
+                    ui.status.set(error);
+                    return;
+                }
             }
         }),
         Action::Change(guild_id, revision, change, _) => leptos::task::spawn_local(async move {
@@ -836,6 +839,30 @@ fn execute(ui: Ui, action: Action) {
         Action::Nickname(guild, account) => super::nickname::open(ui, guild, account),
         Action::Move(from, to) => super::huddles::move_member(ui, from, to),
     }
+}
+
+/// Marks a channel read through its latest message; a result that arrives
+/// after a session change is ignored.
+async fn read(ui: Ui, guild_id: GuildId, channel_id: ChannelId) -> Result<(), String> {
+    let token = ui.token.get_untracked();
+    let result = crate::account_client::api_request::<_, ChatResponse>(
+        CHAT_PATH,
+        &ChatRequest::Read {
+            guild_id,
+            channel_id,
+            through: i64::MAX,
+        },
+        token.as_deref(),
+    )
+    .await;
+    if ui.token.get_untracked() != token {
+        return Ok(());
+    }
+    result?;
+    ui.unread
+        .update(|rows| rows.retain(|r| r.channel_id != channel_id));
+    super::server_unread::read(guild_id, channel_id);
+    Ok(())
 }
 
 fn conversation_menu(ui: Ui, event_target: Option<web_sys::EventTarget>, x: f64, y: f64) -> bool {

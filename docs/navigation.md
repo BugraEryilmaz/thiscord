@@ -49,3 +49,20 @@ The order is computed once per app session, from the first server list after
 sign-in or launch, and then stays fixed so the rail does not move while you use
 it. Servers created or joined during the session go to the end until the next
 launch. Ctrl+Alt+↑/↓ and the keyboard roving order follow the rail.
+
+## Unread servers on the rail
+
+A server with unread messages shows a short pill at the rail's left edge, and
+a red count when messages mention you; the button's accessible name says so.
+Muted channels never count, the same as their sidebar badges. The open server's
+counts come live from its chat subscription. Other servers are read with
+`ChatRequest::Unread` (only channels you may read, see `docs/chat.md`) when they
+first appear in the session's server list, after a server message alert and
+every two minutes while the app is visible. Requests go one at a time, each
+server at most once every 15 seconds, and alert bursts within two seconds share
+one request, so a busy server cannot cause a request storm. Counts reset with
+the session.
+
+**Mark server as read** in a server's context menu (shown while it has unread
+channels) marks each unread channel read through its latest message, one
+channel at a time, like the channel menu's **Mark as read**.
