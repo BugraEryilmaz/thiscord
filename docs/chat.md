@@ -635,9 +635,10 @@ fixed above the scrolling history behind a one-line "N pinned messages" bar.
 The bar is a disclosure button with `aria-expanded`; it starts collapsed so pins
 never push history down, and the expanded/collapsed choice is remembered on the
 device for every channel. Expanded, it shows authors, timestamps, Markdown bodies
-and attachment filenames in a height-limited area so history remains usable. Jump controls navigate to the original without dismissing pins;
-moderators can unpin directly there. Empty channels show no pinned area. Search
-temporarily hides the area so its history space contains only matching messages.
+and attachment filenames in a height-limited area so history remains usable.
+Jump controls navigate to the original without dismissing pins; moderators can
+unpin directly there. Empty channels show no pinned area. Search temporarily
+hides the area so its history space contains only matching messages.
 Edits, unpins and deletions update the fixed area through normal socket events;
 reconnects reload it and access resets discard it. Pin/reaction changes increment
 message revision and publish existing message events after commit; they do not

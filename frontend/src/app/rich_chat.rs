@@ -460,7 +460,7 @@ pub(super) fn Pins(chat: Chat) -> impl IntoView {
             && chat.permissions.with(|p|p.contains(&Permission::ReadHistory))
             && chat.rich.with(|r|!r.pins_open() || !r.pins().is_empty())>
             <section class="shrink-0 border-b border-white/10 bg-surface" aria-label=move ||crate::i18n::t("Pinned messages")>
-                <Show when=move ||count() == 0 && chat.rich.with(RichChat::pins_loading)>
+                <Show when=move ||chat.rich.with(RichChat::pins_loading)>
                     <p class="px-4 py-2 text-xs text-white/60" role="status">{move ||crate::i18n::t("Loading pinned messages…")}</p>
                 </Show>
                 <Show when=move ||chat.rich.with(|r|!r.pins_open() && !r.pins_loading())>
