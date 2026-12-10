@@ -617,16 +617,41 @@ struct RestoreRetry {
 /// Rotates the saved desktop session. Only a definitive rejection leads to
 /// the login form; unreachable servers are retried with backoff.
 async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRetry, token: String) {
+    use futures_util::future::{Either, select};
     use thiscord_frontend::session_restore::{Refused, refused, retry_delay_ms};
     retry.token.set_value(Some(token.clone()));
+    // Without a change notification the screen would rebuild (losing focus).
+    let unreachable = move || {
+        if restoring.get_untracked() != Restore::Unreachable {
+            restoring.set(Restore::Unreachable);
+        }
+    };
     let mut attempt = 0;
     loop {
-        let result = client::send_once::<_, AccountResponse>(
+        retry.now.set_value(false);
+        let request = Box::pin(client::send_once::<_, AccountResponse>(
             thiscord_shared::account::ACCOUNT_PATH,
             &AccountRequest::Rotate,
             Some(&token),
+        ));
+        // A silently dropped connection can take minutes to fail. Offer Retry
+        // and another account meanwhile, but keep awaiting this request: a
+        // resend after the server already rotated would replay the old token
+        // and revoke the session.
+        let result = match select(
+            request,
+            Box::pin(gloo_timers::future::TimeoutFuture::new(10_000)),
         )
-        .await;
+        .await
+        {
+            Either::Left((result, _)) => result,
+            Either::Right((_, request)) => {
+                if !restoring.is_disposed() {
+                    unreachable();
+                }
+                request.await
+            }
+        };
         if restoring.is_disposed() {
             return;
         }
@@ -640,6 +665,8 @@ async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRet
         }
         let refusal = match result {
             Ok(response) => {
+                // Remove the account choice before `apply` awaits the keyring.
+                restoring.set(Restore::Loading);
                 apply(ui, response).await;
                 return;
             }
@@ -659,7 +686,7 @@ async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRet
         }
         attempt += 1;
         // Stays on this screen across retries instead of flashing the splash.
-        restoring.set(Restore::Unreachable);
+        unreachable();
         let deadline = js_sys::Date::now() + f64::from(retry_delay_ms(attempt));
         while js_sys::Date::now() < deadline && !retry.now.get_value() {
             gloo_timers::future::TimeoutFuture::new(250).await;
@@ -667,7 +694,6 @@ async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRet
                 return;
             }
         }
-        retry.now.set_value(false);
     }
 }
 #[component]
