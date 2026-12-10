@@ -276,9 +276,10 @@ fn OverlayRow(
             </span>
             <Show when=move || get(|p| p.is_self)>
                 <span class="overlay-actions">
-                    <button aria-pressed=move || get(|p| p.muted) disabled=move || busy.get()
+                    // Deafened also silences your microphone; Unmute undeafens too.
+                    <button aria-pressed=move || get(|p| p.muted || p.deafened) disabled=move || busy.get()
                         on:click=move |_| toggle.run(thiscord_shared::audio::AudioToggle::Mute)>
-                        {move || if get(|p| p.muted) { crate::i18n::t("Unmute") } else { crate::i18n::t("Mute") }}
+                        {move || if get(|p| p.muted || p.deafened) { crate::i18n::t("Unmute") } else { crate::i18n::t("Mute") }}
                     </button>
                     <button aria-pressed=move || get(|p| p.deafened) disabled=move || busy.get()
                         on:click=move |_| toggle.run(thiscord_shared::audio::AudioToggle::Deafen)>

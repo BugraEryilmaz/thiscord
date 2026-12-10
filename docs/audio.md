@@ -505,6 +505,9 @@ microphone transmission and all playback (voices, screen-share audio, soundboard
 undeafening preserves your manual mute choice. Deafen is audio-only: your screen
 share (with its system audio) and camera keep publishing, and others' screens and
 cameras stay visible ([screen-sharing.md](screen-sharing.md)).
+While deafened your own mute buttons (voice bar and overlay) show the microphone
+as muted, and Unmute (button, shortcut or overlay) undeafens and unmutes in one
+step, even if you had muted before deafening.
 Shortcuts also work before joining voice. Backend speak restrictions remain
 independent and cannot be bypassed by unmuting.
 

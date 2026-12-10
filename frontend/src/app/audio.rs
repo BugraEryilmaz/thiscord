@@ -459,8 +459,10 @@ pub(super) fn toggle(ui: Ui, action: AudioToggle) {
 #[component]
 fn VoiceControls(ui: Ui) -> impl IntoView {
     let available = move || voice_available(ui);
+    // Deafened also silences the microphone; unmuting then undeafens too.
+    let mic_off = move || ui.audio.with(|a| a.muted || a.deafened);
     view! {<div class="flex shrink-0 items-center">
-        <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Mute") data-tip=move ||if !available(){crate::i18n::t("Microphone requires desktop")}else if ui.audio.get().muted{crate::i18n::t("Unmute")}else{crate::i18n::t("Mute")} aria-pressed=move || ui.audio.get().muted on:click=move |_|toggle(ui, AudioToggle::Mute)>{move||view!{<Icon kind=if ui.audio.get().muted{Glyph::MicOff}else{Glyph::Mic}/>}}</button>
+        <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Mute") data-tip=move ||if !available(){crate::i18n::t("Microphone requires desktop")}else if mic_off(){crate::i18n::t("Unmute")}else{crate::i18n::t("Mute")} aria-pressed=mic_off on:click=move |_|toggle(ui, AudioToggle::Mute)>{move||view!{<Icon kind=if mic_off(){Glyph::MicOff}else{Glyph::Mic}/>}}</button>
         <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Deafen") data-tip=move ||if !available(){crate::i18n::t("Audio requires desktop")}else if ui.audio.get().deafened{crate::i18n::t("Undeafen")}else{crate::i18n::t("Deafen")} aria-pressed=move || ui.audio.get().deafened on:click=move |_|toggle(ui, AudioToggle::Deafen)>{move||view!{<Icon kind=if ui.audio.get().deafened{Glyph::Deafen}else{Glyph::Headphones}/>}}</button>
     </div>}
 }
