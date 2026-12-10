@@ -161,8 +161,9 @@ Soundboard: the voice-bar Soundboard grid works as on desktop; see
 [soundboard.md](soundboard.md#web-client).
 
 Settings persist in `localStorage` (`thiscord.browser-audio.v1`; per-speaker voice
-and stream-audio volumes in `thiscord.browser-volumes.v1`, keyed by guild, account
-and voice/stream, bounded to 512 entries; per-person soundboard levels in
+and stream-audio volumes in `thiscord.browser-volumes.v1`, keyed by guild (the
+conversation for private and group calls), account and voice/stream, bounded to
+512 entries; per-person soundboard levels in
 `thiscord.browser-soundboard-volumes.v1`, at most 1000); they are not secrets.
 Browser defaults turn on the browser's echo cancellation, noise suppression and
 automatic gain; changing them or the input device reopens the microphone and swaps
@@ -320,7 +321,13 @@ have separate volume and mute controls beside their video; changing either level
 does not change the other. Gains persist locally per
 guild/account ID in `speaker-volumes.json`, including 0% mutes, and restore on
 rejoin/reconnect/restart regardless of username or stream slot. The same person
-can have different gains in different guilds. Preferences belong to this local
+can have different gains in different guilds. Private and group calls save gains
+per conversation (the call room and signaling keep the call ID), so they carry
+over to the next call with the same people. The file keeps at most 4096 scopes and
+4096 levels, pruning whole scopes (those with the fewest levels first) when saving
+and dropping out-of-range levels. A corrupt file plays everyone at 100% instead of
+keeping voice from starting, and the next saved level replaces it; a file that
+cannot be read at the moment fails that save rather than losing every level. Preferences belong to this local
 installation, are not synced to the backend and are shared by accounts using this
 OS profile. Test-stream gains are temporary. Device IDs, master gain, microphone boost, activation
 threshold, mute/deafen,

@@ -51,6 +51,9 @@ pub(super) struct VoiceLocation {
     pub channel_id: ChannelId,
     pub channel_name: String,
     pub guild_name: String,
+    /// Saves speaker levels under this scope instead of `guild_id`: a private
+    /// or group call's conversation, while the room stays the call ID.
+    pub volume_scope: Option<GuildId>,
 }
 
 pub(super) fn join(
@@ -76,6 +79,7 @@ pub(super) fn join(
             channel_id: channel.id,
             channel_name: channel.name,
             guild_name: guild.name,
+            volume_scope: None,
         },
     );
 }
@@ -100,7 +104,7 @@ pub(super) fn join_location(ui: Ui, location: VoiceLocation) {
     ui.voice_joining.set(true);
     let settings = ui.audio.get_untracked();
     leptos::task::spawn_local(async move {
-        let result = ui.audio_control.invoke::<()>("voice_join", json!({"token":token,"guildId":location.guild_id,"channelId":location.channel_id,"settings":settings})).await;
+        let result = ui.audio_control.invoke::<()>("voice_join", json!({"token":token,"guildId":location.guild_id,"channelId":location.channel_id,"settings":settings,"volumeScope":location.volume_scope})).await;
         ui.voice_joining.set(false);
         if ui.token.get_untracked().as_deref() != Some(&token) {
             return;

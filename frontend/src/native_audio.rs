@@ -8,13 +8,37 @@ use thiscord_shared::audio::*;
 pub struct AudioState {
     pub engine: AudioEngine,
     file_lock: Mutex<Option<AudioSettings>>,
+    /// The latest joined room whose speaker levels are saved under another
+    /// scope: a private or group call's conversation (stable across calls).
+    volume_scope: Mutex<Option<(thiscord_shared::GuildId, thiscord_shared::GuildId)>>,
 }
 impl Default for AudioState {
     fn default() -> Self {
         Self {
             engine: AudioEngine::new(),
             file_lock: Mutex::new(None),
+            volume_scope: Mutex::new(None),
         }
+    }
+}
+impl AudioState {
+    pub fn set_volume_scope(
+        &self,
+        room: thiscord_shared::GuildId,
+        saved_as: Option<thiscord_shared::GuildId>,
+    ) {
+        if let Ok(mut scope) = self.volume_scope.lock() {
+            *scope = saved_as.map(|saved_as| (room, saved_as));
+        }
+    }
+    /// Where `room`'s speaker levels are saved; the room itself for guilds.
+    fn saved_volume_scope(&self, room: thiscord_shared::GuildId) -> thiscord_shared::GuildId {
+        self.volume_scope
+            .lock()
+            .ok()
+            .and_then(|scope| *scope)
+            .filter(|(joined, _)| *joined == room)
+            .map_or(room, |(_, saved_as)| saved_as)
     }
 }
 /// The push-to-talk key currently registered, so a changed key unregisters
@@ -426,7 +450,9 @@ pub fn start_voice(
         .app_config_dir()
         .map_err(|_| "Settings directory unavailable")?
         .join("speaker-volumes.json");
-    let volumes = audio::volumes::Store::load(&path)?.profile(guild);
+    // A missing, corrupt or oversized level file never keeps voice from starting.
+    let volumes = audio::volumes::Store::load_or_default(&path)
+        .profile_saved_as(guild, state.saved_volume_scope(guild));
     state.engine.command(Command::VoiceStart {
         volumes,
         connection,
@@ -450,18 +476,23 @@ pub async fn audio_volume(
             .app_config_dir()
             .map_err(|_| "Settings directory unavailable")?
             .join("speaker-volumes.json");
-        let mut store = if target.is_some() {
-            Some(audio::volumes::Store::load(&path)?)
-        } else {
-            None
-        };
+        // Read before applying, as before: a file that cannot be read now
+        // rejects the change (the slider snaps back, nothing plays louder), and
+        // a corrupt file is replaced instead of failing every change.
+        let mut store = target
+            .map(|_| audio::volumes::Store::load_for_save(&path))
+            .transpose()?;
         let status = state.engine.command(Command::Volume {
             stream,
             gain,
             target,
         })?;
         if let (Some(store), Some(target)) = (&mut store, target) {
-            store.save(&path, target, gain)?;
+            let saved = SpeakerVolumeTarget {
+                guild_id: state.saved_volume_scope(target.guild_id),
+                ..target
+            };
+            store.save(&path, saved, gain)?;
         }
         Ok(status)
     })

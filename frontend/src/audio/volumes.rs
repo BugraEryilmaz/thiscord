@@ -46,54 +46,116 @@ fn validate(gain: f32) -> Result<(), String> {
     Ok(())
 }
 impl Store {
+    /// Saved scopes (guilds, and conversations for private/group calls) and
+    /// saved levels are each bounded; scopes with the fewest levels go first.
+    const MAX: usize = 4096;
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read(path).map_err(|(_, message)| message.into())
+    }
+    /// `Err((true, _))` when the file could not be read, `Err((false, _))`
+    /// when its contents are unusable.
+    fn read(path: &Path) -> Result<Self, (bool, &'static str)> {
+        const UNREADABLE: &str = "Cannot read speaker volume settings";
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(_) => return Err("Cannot read speaker volume settings".into()),
+            Err(_) => return Err((true, UNREADABLE)),
         };
         use std::io::Read;
         let mut data = Vec::new();
         file.take(524_289)
             .read_to_end(&mut data)
-            .map_err(|_| "Cannot read speaker volume settings")?;
+            .map_err(|_| (true, UNREADABLE))?;
         if data.len() > 524_288 {
-            return Err("Speaker volume settings file is too large".into());
+            return Err((false, "Speaker volume settings file is too large"));
         }
-        let store: Self =
-            serde_json::from_slice(&data).map_err(|_| "Invalid speaker volume settings file")?;
-        store.validate()?;
+        let mut store: Self = serde_json::from_slice(&data)
+            .map_err(|_| (false, "Invalid speaker volume settings file"))?;
+        // Out-of-range levels are dropped, so one bad entry never costs every
+        // other saved level. An oversized store is pruned on the next save.
+        for gains in store
+            .guilds
+            .values_mut()
+            .chain(store.shared_audio.values_mut())
+        {
+            gains.retain(|_, gain| validate(*gain).is_ok());
+        }
         Ok(store)
     }
-    fn validate(&self) -> Result<(), String> {
-        if self.guilds.len() + self.shared_audio.len() > 4096
+    /// Voice must start even when the file is unreadable or corrupt: such a
+    /// file plays everyone at 100%.
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_default()
+    }
+    /// The store a new level is saved into: a corrupt or oversized file is
+    /// replaced, but a read failure (a file briefly locked by a scanner, say)
+    /// fails the save instead of wiping every saved level.
+    pub fn load_for_save(path: &Path) -> Result<Self, String> {
+        match Self::read(path) {
+            Err((true, message)) => Err(message.into()),
+            stored => Ok(stored.unwrap_or_default()),
+        }
+    }
+    fn over_limit(&self) -> bool {
+        self.guilds.len() + self.shared_audio.len() > Self::MAX
             || self
                 .guilds
                 .values()
                 .chain(self.shared_audio.values())
                 .map(BTreeMap::len)
                 .sum::<usize>()
-                > 4096
-        {
-            return Err("Too many saved speaker volumes".into());
+                > Self::MAX
+    }
+    /// Drops whole scopes other than the one holding `keep` until the store
+    /// fits, those with the fewest saved levels first.
+    fn prune(&mut self, keep: SpeakerVolumeTarget) {
+        while self.over_limit() {
+            let levels = |scope: &GuildId| {
+                self.guilds.get(scope).map_or(0, BTreeMap::len)
+                    + self.shared_audio.get(scope).map_or(0, BTreeMap::len)
+            };
+            let smallest = self
+                .guilds
+                .keys()
+                .chain(self.shared_audio.keys())
+                .filter(|scope| **scope != keep.guild_id)
+                .min_by_key(|scope| (levels(scope), **scope))
+                .copied();
+            let Some(scope) = smallest else {
+                break;
+            };
+            self.guilds.remove(&scope);
+            self.shared_audio.remove(&scope);
         }
-        for gain in self
-            .guilds
-            .values()
-            .chain(self.shared_audio.values())
-            .flat_map(BTreeMap::values)
-        {
-            validate(*gain)?;
+        // Only `keep`'s scope is left and it alone is too large: trim other
+        // people's levels from it, never the one just saved.
+        while self.over_limit() {
+            let removed = [&mut self.guilds, &mut self.shared_audio]
+                .into_iter()
+                .flat_map(|scopes| scopes.values_mut())
+                .find_map(|gains| {
+                    let account = gains.keys().copied().find(|a| *a != keep.account_id)?;
+                    gains.remove(&account)
+                });
+            if removed.is_none() {
+                break;
+            }
         }
-        Ok(())
+        self.guilds.retain(|_, gains| !gains.is_empty());
+        self.shared_audio.retain(|_, gains| !gains.is_empty());
     }
     pub fn profile(&self, guild_id: GuildId) -> Profile {
+        self.profile_saved_as(guild_id, guild_id)
+    }
+    /// Levels for the room `guild_id`, saved under `saved_as`: a private or
+    /// group call's conversation, so levels outlive the call ID.
+    pub fn profile_saved_as(&self, guild_id: GuildId, saved_as: GuildId) -> Profile {
         Profile {
             guild_id,
-            gains: self.guilds.get(&guild_id).cloned().unwrap_or_default(),
+            gains: self.guilds.get(&saved_as).cloned().unwrap_or_default(),
             shared_audio: self
                 .shared_audio
-                .get(&guild_id)
+                .get(&saved_as)
                 .cloned()
                 .unwrap_or_default(),
         }
@@ -114,7 +176,7 @@ impl Store {
             .entry(target.guild_id)
             .or_default()
             .insert(target.account_id, gain);
-        self.validate()?;
+        self.prune(target);
         let data = serde_json::to_vec(self).map_err(|_| "Invalid speaker volume settings")?;
         std::fs::create_dir_all(path.parent().ok_or("Invalid settings directory")?)
             .map_err(|_| "Cannot create settings directory")?;
@@ -204,5 +266,93 @@ mod tests {
                 .gain(a.account_id, false),
             1.0
         );
+    }
+
+    #[test]
+    fn call_levels_follow_the_conversation_not_the_call() {
+        let conversation = target(7, 1).guild_id;
+        let first_call = target(8, 1);
+        let mut store = Store::default();
+        let mut profile = store.profile_saved_as(first_call.guild_id, conversation);
+        // Volume controls address the room; only storage uses the conversation.
+        profile.set(first_call, 0.3).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("thiscord-call-volumes-{}.json", std::process::id()));
+        let saved = SpeakerVolumeTarget {
+            guild_id: conversation,
+            ..first_call
+        };
+        store.save(&path, saved, 0.3).unwrap();
+        let next_call = target(9, 1).guild_id;
+        let loaded = Store::load(&path).unwrap();
+        let profile = loaded.profile_saved_as(next_call, conversation);
+        assert_eq!(profile.guild_id, next_call);
+        assert_eq!(profile.gain(first_call.account_id, false), 0.3);
+        assert_eq!(
+            loaded.profile(next_call).gain(first_call.account_id, false),
+            1.0
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_or_invalid_files_degrade_instead_of_blocking_voice() {
+        let path = std::env::temp_dir().join(format!(
+            "thiscord-volumes-limit-{}.json",
+            std::process::id()
+        ));
+        // A file from before call levels followed conversations: one scope per call.
+        let mut guilds = serde_json::Map::new();
+        for scope in 0..Store::MAX + 10 {
+            let t = target(0, 1);
+            let scope = format!("00000000-0000-0000-0001-{scope:012}");
+            guilds.insert(scope, serde_json::json!({t.account_id.to_string(): 0.5}));
+        }
+        // Keyed below the per-call scopes but with two valid levels, so
+        // pruning (fewest levels first) keeps it.
+        let bad = SpeakerVolumeTarget {
+            guild_id: "00000000-0000-0000-0000-000000000099".parse().unwrap(),
+            ..target(1, 2)
+        };
+        guilds.insert(
+            bad.guild_id.to_string(),
+            serde_json::json!({
+                bad.account_id.to_string(): 9.0,
+                target(1, 3).account_id.to_string(): 0.25,
+                target(1, 4).account_id.to_string(): 0.75,
+            }),
+        );
+        std::fs::write(&path, serde_json::json!({ "guilds": guilds }).to_string()).unwrap();
+        let mut store = Store::load(&path).unwrap();
+        let kept = store.profile(bad.guild_id);
+        assert_eq!(
+            kept.gain(bad.account_id, false),
+            1.0,
+            "invalid level dropped"
+        );
+        assert_eq!(kept.gain(target(1, 3).account_id, false), 0.25);
+        // Saving into a full store keeps the new level and stays bounded.
+        let fresh = target(2, 1);
+        store.save(&path, fresh, 1.5).unwrap();
+        let loaded = Store::load(&path).unwrap();
+        assert!(!loaded.over_limit());
+        assert_eq!(
+            loaded.profile(fresh.guild_id).gain(fresh.account_id, false),
+            1.5
+        );
+        // Pruning took single-level per-call scopes, not the two-level one.
+        assert_eq!(
+            loaded
+                .profile(bad.guild_id)
+                .gain(target(1, 3).account_id, false),
+            0.25
+        );
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(Store::load(&path).is_err());
+        let defaults = Store::load_or_default(&path).profile(fresh.guild_id);
+        assert_eq!(defaults.gain(fresh.account_id, false), 1.0);
+        // A corrupt file is replaced by the next save.
+        assert!(Store::load_for_save(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 }
