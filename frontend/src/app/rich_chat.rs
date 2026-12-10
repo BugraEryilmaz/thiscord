@@ -389,8 +389,8 @@ pub(super) fn Actions(
                             </Show>
                             <Show when=can_edit>
                                 <button type="button" class="context-item" on:click=move |_| {
-                                    let (id, content) = message.with_untracked(|m| (m.id, m.content.clone()));
-                                    composer.begin_edit(id, content);
+                                    let (id, revision, content) = message.with_untracked(|m| (m.id, m.revision, m.content.clone()));
+                                    composer.begin_edit(id, revision, content);
                                 }><Icon kind=Glyph::Edit/>{move ||crate::i18n::t("Edit message")}</button>
                             </Show>
                             <Show when=move ||!own()>

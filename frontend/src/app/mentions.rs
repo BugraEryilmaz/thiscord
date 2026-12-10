@@ -20,7 +20,11 @@ pub(super) struct Picker {
 }
 
 impl Picker {
-    pub fn new(chat: Chat, draft: RwSignal<String>) -> Self {
+    pub fn new(
+        chat: Chat,
+        draft: RwSignal<String>,
+        input: NodeRef<leptos::html::Textarea>,
+    ) -> Self {
         let context = RwSignal::new(None::<(String, Query)>);
         let dismissed = RwSignal::new(false);
         let composing = RwSignal::new(false);
@@ -42,7 +46,7 @@ impl Picker {
         let picker = Self {
             chat,
             draft,
-            input: NodeRef::new(),
+            input,
             context,
             dismissed,
             composing,

@@ -31,6 +31,10 @@ Mentioned messages are highlighted; channel badges show unread counts and
 an `@` for unread mentions. Online/typing indicators describe people viewing the
 same channel, not deployment-wide availability. Voice uses its separate media transport.
 
+Server channels and private (1:1 and group) conversations share one frontend
+implementation of the composer, pending sends, attachment queue and message rows,
+over their separate wire APIs. Replies, reactions, pins and mentions exist only in
+channels; private conversations do not offer them.
 The composer shows sending/failed states. Retry reuses the original client UUID,
 so a response lost after commit cannot create a duplicate. Unsent drafts are kept
 in memory per channel and private conversation while you switch between them; they
@@ -92,7 +96,8 @@ Drop images, videos or other files onto an open text channel, or choose them wit
 the composer's attachment button. Review/remove queued files before sending;
 message text is optional when files are attached. A message accepts up to four
 files, each at most 25 MiB. Sending still requires the channel's SendMessages
-permission. Private messages use their own attachment pipeline ([friends.md](friends.md#private-attachments)).
+permission. Private conversations share this composer, queue and card code over
+their own attachment API and access rules ([friends.md](friends.md#private-attachments)).
 
 Supported pictures render as previews. Videos have a thumbnail with a play button;
 opening one starts playback in a full-window viewer with native playback controls.

@@ -1,5 +1,5 @@
 //! Authenticated, bounded attachment transfers. No credential-bearing URLs.
-use super::Chat;
+use super::thread::Thread;
 use crate::account_client as client;
 use futures_util::future::{AbortHandle, Abortable};
 use leptos::prelude::*;
@@ -56,28 +56,28 @@ fn remember_image_ratio(id: thiscord_shared::AttachmentId, image: &web_sys::Html
 struct Download {
     _url: ObjectUrl,
     _asset: Rc<Loaded>,
-    chat: Chat,
+    thread: Thread,
     generation: u64,
     message: thiscord_shared::MessageId,
     pending: RwSignal<Option<String>>,
 }
 
-pub(super) fn clear_downloads(chat: Chat) {
-    DOWNLOADS.with_borrow_mut(|v| v.retain(|_, d| d.chat.epoch != chat.epoch));
+pub(super) fn clear_downloads(thread: Thread) {
+    DOWNLOADS.with_borrow_mut(|v| v.retain(|_, d| d.thread.key != thread.key));
 }
-pub(super) fn revoke_message(chat: Chat, message: thiscord_shared::MessageId) {
+pub(super) fn revoke_message(thread: Thread, message: thiscord_shared::MessageId) {
     DOWNLOADS
-        .with_borrow_mut(|v| v.retain(|_, d| d.chat.epoch != chat.epoch || d.message != message));
+        .with_borrow_mut(|v| v.retain(|_, d| d.thread.key != thread.key || d.message != message));
 }
 fn finish_download(url: &str, success: Option<bool>) {
     if let Some(d) = DOWNLOADS.with_borrow_mut(|v| v.remove(url)) {
         if !d.pending.is_disposed() {
             d.pending.set(None);
         }
-        if current(d.chat, d.generation)
+        if current(d.thread, d.generation)
             && let Some(success) = success
         {
-            d.chat.status.set(
+            d.thread.status.set(
                 if success {
                     crate::i18n::t("Saved to Downloads")
                 } else {
@@ -90,11 +90,11 @@ fn finish_download(url: &str, success: Option<bool>) {
 }
 
 #[component]
-pub(super) fn DownloadHost(chat: Chat) -> impl IntoView {
+pub(in crate::app) fn DownloadHost(thread: Thread) -> impl IntoView {
     let listener = StoredValue::new_local(None::<client::EventListener>);
     on_cleanup(move || {
         listener.set_value(None);
-        clear_downloads(chat);
+        clear_downloads(thread);
     });
     if client::desktop() {
         leptos::task::spawn_local(async move {
@@ -102,7 +102,7 @@ pub(super) fn DownloadHost(chat: Chat) -> impl IntoView {
                 finish_download(&event.url, Some(event.success))
             })
             .await;
-            if chat.alive() {
+            if thread.alive() {
                 listener.set_value(result.ok());
             }
         });
@@ -329,16 +329,14 @@ pub(in crate::app) async fn transfer(
     Ok(blob)
 }
 
-fn upload_current(chat: Chat, generation: u64) -> bool {
-    chat.alive()
-        && chat.access_generation.try_get_untracked() == Some(generation)
-        && chat
-            .permissions
-            .with_untracked(|p| p.contains(&thiscord_shared::permissions::Permission::SendMessages))
+fn upload_current(thread: Thread, generation: u64) -> bool {
+    thread.alive()
+        && thread.access_generation.try_get_untracked() == Some(generation)
+        && thread.writable.try_get_untracked() == Some(true)
 }
 
-fn current(chat: Chat, generation: u64) -> bool {
-    chat.alive() && chat.attachment_generation.try_get_untracked() == Some(generation)
+fn current(thread: Thread, generation: u64) -> bool {
+    thread.alive() && thread.attachment_generation.try_get_untracked() == Some(generation)
 }
 
 #[derive(Clone)]
@@ -355,8 +353,8 @@ struct Queued {
     spoiler: bool,
 }
 #[derive(Clone, Copy)]
-pub(super) struct Queue {
-    chat: Chat,
+pub(in crate::app) struct Queue {
+    thread: Thread,
     items: RwSignal<Vec<Queued>>,
     files: StoredValue<HashMap<u64, web_sys::File>, LocalStorage>,
     urls: StoredValue<HashMap<u64, ObjectUrl>, LocalStorage>,
@@ -364,9 +362,9 @@ pub(super) struct Queue {
     next: RwSignal<u64>,
 }
 impl Queue {
-    pub(super) fn new(chat: Chat) -> Self {
+    pub(super) fn new(thread: Thread) -> Self {
         let queue = Self {
-            chat,
+            thread,
             items: RwSignal::new(vec![]),
             files: StoredValue::new_local(HashMap::new()),
             urls: StoredValue::new_local(HashMap::new()),
@@ -374,7 +372,7 @@ impl Queue {
             next: RwSignal::new(0),
         };
         Effect::new(move |_| {
-            chat.access_generation.track();
+            thread.access_generation.track();
             queue.clear();
         });
         on_cleanup(move || queue.clear());
@@ -412,22 +410,18 @@ impl Queue {
         (items.into_iter().map(|(a, _)| a).collect(), spoilers)
     }
     pub(super) fn add(self, files: web_sys::FileList) {
-        if !self
-            .chat
-            .permissions
-            .with_untracked(|p| p.contains(&thiscord_shared::permissions::Permission::SendMessages))
-        {
+        if !self.thread.writable.get_untracked() {
             return;
         }
         for file in (0..files.length()).filter_map(|i| files.get(i)) {
             if let Err(error) =
                 validate_file(file.size() as u64, self.items.with_untracked(Vec::len))
             {
-                self.chat.status.set(error.into());
+                self.thread.status.set(error.into());
                 break;
             }
             if file.name().len() > MAX_ATTACHMENT_FILENAME_BYTES {
-                self.chat
+                self.thread
                     .status
                     .set("Filename is too long (maximum 255 UTF-8 bytes)".into());
                 continue;
@@ -489,11 +483,7 @@ impl Queue {
         self.start_next();
     }
     fn start_next(self) {
-        if !self
-            .chat
-            .permissions
-            .with_untracked(|p| p.contains(&thiscord_shared::permissions::Permission::SendMessages))
-        {
+        if !self.thread.writable.get_untracked() {
             self.clear();
             return;
         }
@@ -510,10 +500,10 @@ impl Queue {
         let Some(file) = self.files.with_value(|v| v.get(&item.key).cloned()) else {
             return;
         };
-        let Some(token) = self.chat.ui.token.get_untracked() else {
+        let Some(token) = self.thread.ui.token.get_untracked() else {
             return;
         };
-        let generation = self.chat.access_generation.get_untracked();
+        let generation = self.thread.access_generation.get_untracked();
         let key = item.key;
         self.items.update(|v| {
             if let Some(i) = v.iter_mut().find(|i| i.key == key) {
@@ -525,24 +515,10 @@ impl Queue {
         leptos::task::spawn_local(async move {
             let _ = Abortable::new(
                 async move {
-                    let metadata = AttachmentUpload {
-                        guild_id: self.chat.guild,
-                        channel_id: self.chat.channel,
-                        filename: item.filename,
-                        content_type: item.mime,
-                        voice: false,
-                        waveform: None,
-                    };
-                    let path = format!(
-                        "{ATTACHMENTS_PATH}?guild_id={}&channel_id={}&filename={}&content_type={}",
-                        metadata.guild_id,
-                        metadata.channel_id,
-                        js_sys::encode_uri_component(&metadata.filename),
-                        js_sys::encode_uri_component(&metadata.content_type)
-                    );
+                    let path = self.thread.target.upload_path(&item.filename, &item.mime);
                     let result =
                         transfer("POST", &path, &token, Some(&file), 32768, move |percent| {
-                            if upload_current(self.chat, generation) {
+                            if upload_current(self.thread, generation) {
                                 self.items.update(|v| {
                                     if let Some(i) = v.iter_mut().find(|i| i.key == key) {
                                         i.progress = Some(percent);
@@ -551,7 +527,7 @@ impl Queue {
                             }
                         })
                         .await;
-                    if !upload_current(self.chat, generation) {
+                    if !upload_current(self.thread, generation) {
                         return;
                     }
                     let result = match result {
@@ -564,7 +540,7 @@ impl Queue {
                         },
                         Err(error) => Err(error),
                     };
-                    if !upload_current(self.chat, generation) {
+                    if !upload_current(self.thread, generation) {
                         return;
                     }
                     self.task.set_value(None);
@@ -592,19 +568,9 @@ impl Queue {
 }
 
 #[component]
-pub(super) fn Picker(
-    queue: Queue,
-    editing: RwSignal<Option<thiscord_shared::MessageId>>,
-) -> impl IntoView {
+pub(super) fn Picker(queue: Queue, disabled: Signal<bool>) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
-    let disabled = move || {
-        editing.get().is_some()
-            || queue.count() >= MAX_MESSAGE_ATTACHMENTS
-            || !queue
-                .chat
-                .permissions
-                .with(|p| p.contains(&thiscord_shared::permissions::Permission::SendMessages))
-    };
+    let disabled = move || disabled.get() || queue.count() >= MAX_MESSAGE_ATTACHMENTS;
     view! {
         <input node_ref=input type="file" multiple class="hidden" disabled=disabled on:change=move |ev| {
             let input = event_target::<web_sys::HtmlInputElement>(&ev);
@@ -659,7 +625,7 @@ pub(super) fn QueuedFiles(queue: Queue) -> impl IntoView {
 
 #[component]
 pub(super) fn Card(
-    chat: Chat,
+    thread: Thread,
     message: thiscord_shared::MessageId,
     attachment: ChatAttachment,
 ) -> impl IntoView {
@@ -667,7 +633,7 @@ pub(super) fn Card(
     if super::super::voice_message::is_voice(&attachment) {
         return view! {
             <super::super::message_content::SpoilerCover spoiler>
-                <super::super::voice_message::Player ui=chat.ui attachment private=false/>
+                <super::super::voice_message::Player ui=thread.ui attachment private=thread.target.private()/>
             </super::super::message_content::SpoilerCover>
         }
         .into_any();
@@ -682,8 +648,8 @@ pub(super) fn Card(
     let alive = RwSignal::new(true);
     let viewer = RwSignal::new(false);
     let download = RwSignal::new(None::<String>);
-    let generation = chat.attachment_generation.get_untracked();
-    let valid = move || current(chat, generation) && alive.try_get_untracked() == Some(true);
+    let generation = thread.attachment_generation.get_untracked();
+    let valid = move || current(thread, generation) && alive.try_get_untracked() == Some(true);
     on_cleanup(move || {
         alive.set(false);
         if let Some(task) = task.get_value() {
@@ -692,7 +658,7 @@ pub(super) fn Card(
         loaded.set_value(None);
     });
     Effect::new(move |_| {
-        if chat.attachment_generation.get() != generation {
+        if thread.attachment_generation.get() != generation {
             if let Some(task) = task.get_value() {
                 task.abort();
             }
@@ -738,7 +704,7 @@ pub(super) fn Card(
                     Download {
                         _url: object,
                         _asset: asset,
-                        chat,
+                        thread,
                         generation,
                         message,
                         pending: download,
@@ -747,7 +713,7 @@ pub(super) fn Card(
             });
             link.click();
             link.remove();
-            chat.status.set("Download started".into());
+            thread.status.set("Download started".into());
             // Generic files belong only to the in-flight download. Clicking again
             // after completion fetches a fresh, authenticated Blob.
             if kind == PreviewKind::File {
@@ -801,7 +767,7 @@ pub(super) fn Card(
             return;
         }
         let a = attachment.get_value();
-        let Some(token) = chat.ui.token.get_untracked() else {
+        let Some(token) = thread.ui.token.get_untracked() else {
             return;
         };
         busy.set(true);
@@ -827,7 +793,7 @@ pub(super) fn Card(
                     }
                     let result = transfer(
                         "GET",
-                        &format!("{ATTACHMENTS_PATH}/{}", a.id),
+                        &thread.target.download_path(a.id),
                         &token,
                         None,
                         a.size_bytes,
@@ -894,7 +860,7 @@ pub(super) fn Card(
     let card = NodeRef::<leptos::html::Div>::new();
     if kind != PreviewKind::File {
         Effect::new(move |_| {
-            let (Some(node), Some(root)) = (card.get(), chat.list.get()) else {
+            let (Some(node), Some(root)) = (card.get(), thread.list.get()) else {
                 return;
             };
             let near = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {

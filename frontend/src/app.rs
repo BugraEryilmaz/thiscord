@@ -13,7 +13,6 @@ mod chat;
 mod context_menu;
 mod diagnostics;
 mod dialog;
-mod direct_attachments;
 mod edit_history;
 mod emoji;
 mod friends;

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use thiscord_frontend::chat_history::{Merge, MessageCache};
 use thiscord_frontend::rich_chat::{RichChat, SnapshotStatus};
 use thiscord_shared::{
-    ChannelId, ClientMessageId, GuildId, MessageId,
+    ChannelId, GuildId, MessageId,
     chat::*,
     permissions::{Permission, Permissions},
 };
@@ -22,10 +22,14 @@ mod attachments;
 mod mentions;
 #[path = "rich_chat.rs"]
 mod rich;
+#[path = "thread.rs"]
+mod thread;
+pub(super) use attachments::DownloadHost;
 pub(super) use attachments::{Permit as AttachmentPermit, transfer as attachment_transfer};
-use thiscord_frontend::attachments::{PendingSend as Pending, can_send};
-
-const PENDING_LIMIT: usize = 20;
+pub(super) use thread::{
+    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, StatusPill,
+    Target, Thread,
+};
 
 /// A message row and its offset from the top of the visible list.
 #[derive(Clone, PartialEq)]
@@ -36,18 +40,14 @@ struct Keep {
 
 #[derive(Clone, Copy)]
 pub(super) struct Chat {
-    ui: Ui,
+    /// What every conversation view has; fields are reachable directly on `Chat`.
+    thread: Thread,
     epoch: u64,
-    attachment_generation: RwSignal<u64>,
-    access_generation: RwSignal<u64>,
     guild: GuildId,
     channel: ChannelId,
     messages: RwSignal<MessageCache<ArcRwSignal<ChatMessage>>>,
-    pending: RwSignal<Vec<Pending>>,
-    status: RwSignal<String>,
     online: RwSignal<Vec<OnlineMember>>,
     permissions: RwSignal<Permissions>,
-    list: NodeRef<leptos::html::Div>,
     rows: NodeRef<leptos::html::Ul>,
     /// The last scroll offset the app wrote, to tell its writes from the user's.
     programmatic_top: RwSignal<Option<i32>>,
@@ -77,39 +77,10 @@ pub(super) struct Chat {
     first_unread: RwSignal<Option<MessageId>>,
 }
 
-/// Composer text plus in-place edit state. Starting an edit stashes the unsent
-/// draft; finishing or cancelling the edit restores it.
-#[derive(Clone, Copy)]
-pub(super) struct Composer {
-    draft: RwSignal<String>,
-    editing: RwSignal<Option<MessageId>>,
-    stash: StoredValue<Option<String>>,
-    input: NodeRef<leptos::html::Textarea>,
-}
-impl Composer {
-    fn begin_edit(self, id: MessageId, content: String) {
-        if self.editing.get_untracked().is_none() {
-            self.stash.set_value(Some(self.draft.get_untracked()));
-        }
-        self.editing.set(Some(id));
-        self.draft.set(content);
-        if let Some(input) = self.input.get_untracked() {
-            leptos::task::spawn_local(async move {
-                leptos::task::tick().await;
-                let _ = input.focus();
-                let end = input.value().encode_utf16().count() as u32;
-                let _ = input.set_selection_range(end, end);
-            });
-        }
-    }
-    fn end_edit(self) {
-        self.editing.set(None);
-        self.draft.set(
-            self.stash
-                .try_update_value(Option::take)
-                .flatten()
-                .unwrap_or_default(),
-        );
+impl std::ops::Deref for Chat {
+    type Target = Thread;
+    fn deref(&self) -> &Thread {
+        &self.thread
     }
 }
 impl Chat {
@@ -118,7 +89,7 @@ impl Chat {
         (self.guild, self.channel)
     }
     fn alive(self) -> bool {
-        self.ui.chat_epoch.try_get_untracked() == Some(self.epoch)
+        self.ui.chat_epoch.try_get_untracked() == Some(self.epoch) && self.thread.alive()
     }
     async fn request(self, command: &ChatRequest) -> Result<ChatResponse, String> {
         let ticket = self
@@ -279,7 +250,7 @@ impl Chat {
                 if self.reply_to.get_untracked() == Some(message.id) {
                     self.reply_to.set(None);
                 }
-                attachments::revoke_message(self, message.id);
+                attachments::revoke_message(self.thread, message.id);
             }
         }
         let delivered: HashSet<_> = messages.iter().map(|m| m.client_id).collect();
@@ -352,7 +323,7 @@ impl Chat {
         self.rich.update(RichChat::reset);
         self.reply_to.set(None);
         self.highlight.set(None);
-        attachments::clear_downloads(self);
+        attachments::clear_downloads(self.thread);
         self.attachment_generation.update(|g| *g += 1);
         // An interrupted request may have committed; retries keep its exact IDs.
         self.pending
@@ -477,55 +448,6 @@ impl Chat {
                 && self.alive()
             {
                 self.last_read.set(0);
-            }
-        });
-    }
-    fn send(self, pending: Pending) {
-        if !self
-            .permissions
-            .with_untracked(|p| p.contains(&Permission::SendMessages))
-        {
-            return;
-        }
-        if self
-            .pending
-            .with_untracked(|p| p.len() >= PENDING_LIMIT && !p.iter().any(|p| p.id == pending.id))
-        {
-            self.status
-                .set("Resolve or discard a pending message before sending more".into());
-            return;
-        }
-        self.pending.update(|items| {
-            if let Some(p) = items.iter_mut().find(|p| p.id == pending.id) {
-                p.failed = false;
-            } else {
-                items.push(pending.clone());
-            }
-        });
-        self.latest();
-        let generation = self.access_generation.get_untracked();
-        leptos::task::spawn_local(async move {
-            let response = self
-                .request(&pending.request(self.guild, self.channel))
-                .await;
-            if !self.alive() || self.access_generation.get_untracked() != generation {
-                return;
-            }
-            match response {
-                Ok(ChatResponse::Message { message }) => {
-                    self.status.set("Message sent".into());
-                    self.merge(*message);
-                    self.read();
-                }
-                Err(error) => {
-                    self.status.set(error);
-                    self.pending.update(|items| {
-                        if let Some(p) = items.iter_mut().find(|p| p.id == pending.id) {
-                            p.failed = true;
-                        }
-                    });
-                }
-                _ => {}
             }
         });
     }
@@ -964,11 +886,11 @@ fn MessageRow(
     // This arena handle belongs to the keyed row, not the chat panel. The cache
     // retains only the Arc; evicted rows release their state.
     let message = RwSignal::from(message);
-    let divider = move || chat.first_unread.get() == Some(id);
+    let divider = Signal::derive(move || chat.first_unread.get() == Some(id));
     // Follow-ups from the same author share the previous row's header. The
     // cache lookup is O(log n).
     let grouped = Memo::new(move |_| {
-        if divider() || message.with(|m| m.reply.is_some()) {
+        if divider.get() || message.with(|m| m.reply.is_some()) {
             return false;
         }
         let Some(previous) = chat
@@ -988,12 +910,6 @@ fn MessageRow(
             })
         })
     });
-    let edited = move || message.with(|m| m.edited_at.is_some() && !m.deleted);
-    let edited_at = Signal::derive(move || message.with(|m| m.edited_at));
-    let created_at = Signal::derive(move || message.with(|m| m.created_at));
-    let current = Signal::derive(move || message.with(|m| m.content.clone()));
-    let full_time = move || message.with(|m| crate::i18n::datetime(m.created_at));
-    let author = move || message.with(|m| m.author_id.map(|id| id.to_string()));
     // The member list keeps names and colours current (nicknames, role edits)
     // without reloading history; messages carry the name at delivery time.
     let identity = Memo::new(move |_| {
@@ -1006,44 +922,33 @@ fn MessageRow(
             .with(|i| i.as_ref().map(|i| i.name.clone()))
             .unwrap_or_else(|| message.with(|m| m.display_name().to_owned()))
     });
-    let color =
-        move || identity.with(|i| i.as_ref().and_then(|i| super::members::name_color(i.color)));
+    let mentioned = Signal::derive(move || {
+        message.with(|m| {
+            chat.ui
+                .account
+                .with(|a| a.as_ref().is_some_and(|a| m.mentions.contains(&a.id)))
+        })
+    });
     view! {
-        <li class="message-row" class:message-grouped=move || grouped.get() data-message-id=id.to_string()>
-            <Show when=divider>
-                <div class="unread-divider" role="separator"><span>{move || crate::i18n::t("New messages")}</span></div>
+        <MessageFrame id divider grouped name
+            color=Signal::derive(move || identity.with(|i| i.as_ref().and_then(|i| super::members::name_color(i.color))))
+            avatar=Signal::derive(move || message.with(|m| m.author_avatar_id))
+            author=Signal::derive(move || message.with(|m| m.author_id.map(|id| id.to_string())))
+            created_at=Signal::derive(move || message.with(|m| m.created_at))
+            mentioned
+            highlighted=Signal::derive(move || chat.highlight.get() == Some(id))
+            editing=Signal::derive(move || composer.editing.get() == Some(id))>
+            <rich::Reply chat message/>
+            <MessageText thread=chat.thread id
+                content=Signal::derive(move || message.with(|m| m.content.clone()))
+                deleted=Signal::derive(move || message.with(|m| m.deleted))
+                edited_at=Signal::derive(move || message.with(|m| m.edited_at))
+                created_at=Signal::derive(move || message.with(|m| m.created_at))/>
+            <Show when=move || message.with(|m| !m.deleted)>
+                <Attachments thread=chat.thread message=id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
+                <rich::Actions chat message composer/>
             </Show>
-            <article tabindex="-1" aria-label=move || format!("{}, {}", name.get(), full_time()) class=move || if message.with(|m| chat.ui.account.with(|a| a.as_ref().is_some_and(|a| m.mentions.contains(&a.id)))) {
-                "message-body message-mentioned"
-            } else { "message-body" } class:ring-2=move || chat.highlight.get()==Some(id) class:ring-brand=move || chat.highlight.get()==Some(id) class:message-editing=move || composer.editing.get()==Some(id)>
-                <div class="message-gutter">
-                    <Show when=move || !grouped.get() fallback=move || view! {
-                        <time class="message-hover-time" title=full_time>{move || message.with(|m| crate::i18n::clock(m.created_at))}</time>
-                    }>
-                        <span class="block" aria-hidden="true" data-context-user=author data-context-name=name>
-                            <crate::avatar::Avatar class="size-10 text-sm" name avatar_id=Signal::derive(move || message.with(|m| m.author_avatar_id))/>
-                        </span>
-                    </Show>
-                </div>
-                <div class="min-w-0 flex-1">
-                    <Show when=move || !grouped.get()>
-                        <div class="flex flex-wrap items-baseline gap-x-2">
-                            <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=color>{name}</button>
-                            <time class="message-time" title=full_time>{move || message.with(|m| crate::i18n::message_time(m.created_at))}</time>
-                        </div>
-                    </Show>
-                    <rich::Reply chat message/>
-                    <div class="message-text whitespace-pre-wrap break-words">
-                        {move || message.with(|m| super::message_content::render(if m.deleted { "Message deleted" } else { &m.content }, chat.ui, Some(chat.guild)))}
-                        <Show when=edited><super::edit_history::Edited ui=chat.ui scope=super::edit_history::Scope::Guild { guild: chat.guild, channel: chat.channel } message=id edited_at created_at content=current/></Show>
-                    </div>
-                    <Show when=move || message.with(|m| !m.deleted)>
-                        <For each=move || message.with(|m| m.attachments.clone()) key=|a| a.id children=move |attachment| view! { <attachments::Card chat message=id attachment/> }/>
-                        <rich::Actions chat message composer/>
-                    </Show>
-                </div>
-            </article>
-        </li>
+        </MessageFrame>
     }
 }
 
@@ -1114,19 +1019,21 @@ pub(super) fn ChatPanel(
         })
     };
     let epoch = ui.chat_epoch.get_untracked();
-    let chat = Chat {
+    let permissions = RwSignal::new(Permissions::new());
+    let thread = Thread::new(
         ui,
+        Target::Channel { guild, channel },
+        Signal::derive(move || permissions.with(|p| p.contains(&Permission::SendMessages))),
+        "Connecting…",
+    );
+    let chat = Chat {
+        thread,
         epoch,
-        attachment_generation: RwSignal::new(0),
-        access_generation: RwSignal::new(0),
         guild,
         channel,
         messages: RwSignal::new(MessageCache::default()),
-        pending: RwSignal::new(vec![]),
-        status: RwSignal::new("Connecting…".into()),
         online: RwSignal::new(vec![]),
-        permissions: RwSignal::new(Permissions::new()),
-        list: NodeRef::new(),
+        permissions,
         rows: NodeRef::new(),
         programmatic_top: RwSignal::new(None),
         keep: RwSignal::new(None),
@@ -1173,24 +1080,12 @@ pub(super) fn ChatPanel(
         }
         searching
     });
-    let editing = RwSignal::new(None::<MessageId>);
-    let draft = super::draft_signal(ui, super::Draft::Channel(channel), move || {
-        editing.get_untracked().is_some()
-    });
-    let mentions = mentions::Picker::new(chat, draft);
-    let composer = Composer {
-        draft,
-        editing,
-        stash: StoredValue::new(None),
-        input: mentions.input,
-    };
-    let loading = RwSignal::new(false);
-    let queue = attachments::Queue::new(chat);
+    let composer = Composer::new(thread);
     Effect::new(move |_| {
         ui.token.track();
         chat.access_generation.update(|g| *g += 1);
         chat.rich.update(RichChat::reset);
-        attachments::clear_downloads(chat);
+        attachments::clear_downloads(thread);
         chat.attachment_generation.update(|g| *g += 1);
     });
     Effect::new(move |_| {
@@ -1217,150 +1112,13 @@ pub(super) fn ChatPanel(
         }
     });
     on_cleanup(move || {
-        if chat.alive() {
+        // Only the epoch: the thread may already have closed itself.
+        if ui.chat_epoch.try_get_untracked() == Some(epoch) {
             ui.active_chat.set(None);
             ui.chat_epoch.update(|e| *e += 1);
         }
     });
-    let composer_ready = move || {
-        if let Some(id) = editing.get() {
-            let count = chat.messages.with(|m| {
-                m.get(id)
-                    .map(|m| m.with(|m| m.attachments.len()))
-                    .unwrap_or(0)
-            });
-            draft.with(|content| can_send(content, count))
-        } else {
-            queue.ready() && draft.with(|content| can_send(content, queue.count()))
-        }
-    };
-    let send = move || {
-        if loading.get_untracked()
-            || !chat
-                .permissions
-                .with_untracked(|p| p.contains(&Permission::SendMessages))
-        {
-            return;
-        }
-        let content = draft.get_untracked();
-        if !composer_ready() || content.chars().count() > MAX_MESSAGE_CHARS {
-            return;
-        }
-        if let Some(id) = editing.get_untracked() {
-            let Some(revision) = chat
-                .messages
-                .with_untracked(|m| m.get(id).map(|m| m.with_untracked(|m| m.revision)))
-            else {
-                chat.status
-                    .set("That message left the history window; load it again to edit".into());
-                return;
-            };
-            loading.set(true);
-            let generation = chat.access_generation.get_untracked();
-            leptos::task::spawn_local(async move {
-                let result = chat
-                    .request(&ChatRequest::Edit {
-                        guild_id: guild,
-                        channel_id: channel,
-                        message_id: id,
-                        revision,
-                        content,
-                    })
-                    .await;
-                if !chat.alive() {
-                    return;
-                }
-                loading.set(false);
-                if chat.access_generation.get_untracked() != generation {
-                    return;
-                }
-                match result {
-                    Ok(ChatResponse::Message { message }) => {
-                        chat.merge(*message);
-                        // The user may have cancelled (restoring the draft) while saving.
-                        if editing.get_untracked() == Some(id) {
-                            composer.end_edit();
-                        }
-                    }
-                    Err(e) => chat.status.set(e),
-                    _ => {}
-                }
-            });
-        } else {
-            if chat.pending.with_untracked(|p| p.len() >= PENDING_LIMIT) {
-                chat.status
-                    .set("Resolve or discard a pending message before sending more".into());
-                return;
-            }
-            let id = window()
-                .crypto()
-                .ok()
-                .and_then(|c| c.random_uuid().parse::<ClientMessageId>().ok());
-            if let Some(id) = id {
-                let (attachments, spoilers) = queue.take();
-                chat.send(Pending {
-                    attachment_ids: attachments.iter().map(|a| a.id).collect(),
-                    spoilers,
-                    filenames: attachments.into_iter().map(|a| a.filename).collect(),
-                    id,
-                    content,
-                    failed: false,
-                    reply_to: chat.reply_to.get_untracked(),
-                });
-                draft.set(String::new());
-                chat.reply_to.set(None);
-            } else {
-                chat.status
-                    .set("Secure random IDs are unavailable; use HTTPS or localhost".into());
-            }
-        }
-    };
-    let submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        send();
-    };
-    // Voice messages are sent on their own; the draft and queued files stay.
-    let send_voice = Callback::new(move |recorded: super::voice_message::Recorded| {
-        if chat.pending.with_untracked(|p| p.len() >= PENDING_LIMIT) {
-            chat.status
-                .set("Resolve or discard a pending message before sending more".into());
-            return;
-        }
-        let Some(id) = window()
-            .crypto()
-            .ok()
-            .and_then(|c| c.random_uuid().parse::<ClientMessageId>().ok())
-        else {
-            chat.status
-                .set("Secure random IDs are unavailable; use HTTPS or localhost".into());
-            return;
-        };
-        let attachment = recorded.attachment.id;
-        chat.send(Pending {
-            attachment_ids: vec![attachment],
-            spoilers: if recorded.spoiler {
-                vec![attachment]
-            } else {
-                vec![]
-            },
-            filenames: vec![crate::i18n::t("Voice message").into()],
-            id,
-            content: String::new(),
-            failed: false,
-            reply_to: chat.reply_to.get_untracked(),
-        });
-        chat.reply_to.set(None);
-    });
-    // Playback stops when access changes or the channel closes.
-    Effect::new(move |previous: Option<u64>| {
-        let generation = chat.access_generation.get();
-        if previous.is_some_and(|p| p != generation) {
-            super::voice_message::stop_all();
-        }
-        generation
-    });
-    on_cleanup(super::voice_message::stop_all);
-    let typing_notice = Memo::new(move |_| {
+    let typing_notice = Signal::derive(move || {
         let names = chat.online.with(|members| {
             members
                 .iter()
@@ -1383,57 +1141,18 @@ pub(super) fn ChatPanel(
             )
         }
     });
-    let keydown = move |ev: leptos::ev::KeyboardEvent| {
-        if mentions.keydown(&ev) {
-            return;
-        }
-        let plain = !ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
-        if ev.key() == "Escape" && editing.get_untracked().is_some() {
-            ev.prevent_default();
-            composer.end_edit();
-            return;
-        }
-        // Up in an empty composer edits your newest editable message.
-        if ev.key() == "ArrowUp"
-            && plain
-            && !ev.is_composing()
-            && editing.get_untracked().is_none()
-            && draft.with_untracked(String::is_empty)
-            && chat
-                .permissions
-                .with_untracked(|p| p.contains(&Permission::EditOwnMessages))
-            && let Some(me) = ui.account.with_untracked(|a| a.as_ref().map(|a| a.id))
-            && let Some((id, content)) = chat.messages.with_untracked(|cache| {
-                let id = cache.latest_where(|row| {
-                    row.with_untracked(|m| m.author_id == Some(me) && !m.deleted)
-                })?;
-                Some((id, cache.get(id)?.with_untracked(|m| m.content.clone())))
-            })
-        {
-            ev.prevent_default();
-            composer.begin_edit(id, content);
-            return;
-        }
-        // Leave Enter available for IME candidate selection and Shift+Enter newlines.
-        if ev.key() == "Enter" && !ev.shift_key() && !ev.is_composing() && ev.key_code() != 229 {
-            ev.prevent_default();
-            if !ev.repeat() {
-                send();
-            }
-        }
-    };
     view! {
         <div class="chat-layout">
         <section class="chat-pane flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label=move || crate::i18n::t("Text chat")
-            on:dragover=move |ev: leptos::ev::DragEvent| { ev.prevent_default(); if let Some(data) = ev.data_transfer() { data.set_drop_effect(if editing.get_untracked().is_some() { "none" } else { "copy" }); } }
-            on:drop=move |ev: leptos::ev::DragEvent| { ev.prevent_default(); if editing.get_untracked().is_none() && let Some(files) = ev.data_transfer().and_then(|d| d.files()) { queue.add(files); } }>
-            <attachments::DownloadHost chat/>
+            on:dragover=move |ev: leptos::ev::DragEvent| composer.drag_over(&ev)
+            on:drop=move |ev: leptos::ev::DragEvent| composer.drop_files(&ev)>
+            <DownloadHost thread/>
             <header class="pane-header">
                 <div class="flex min-w-0 flex-1 items-center gap-2">
                     <super::servers::BackButton ui/>
                     <span class="pane-header-icon" aria-hidden="true">"#"</span>
                     <h2 class="pane-title min-w-0 truncate"><span class="sr-only">"# "</span>{move ||name.get()}</h2>
-                    <p class="pane-status" class:sr-only=move ||chat.status.with(|s|s=="Connected") role="status">{move||crate::i18n::message(chat.status.get())}</p>
+                    <StatusPill thread/>
                     <span class="flex-1"></span>
                     <OnlineMembers chat/>
                     <super::search::Launcher state=search/>
@@ -1467,72 +1186,15 @@ pub(super) fn ChatPanel(
                         children=move |(_, id, message)| view! { <MessageRow chat id message composer/> }
                     />
                 </ul>
-                <ul node_ref=pending_rows class="mt-4 space-y-3">
-                    <For each=move || chat.pending.with(|p| p.iter().map(|p| p.id).collect::<Vec<_>>()) key=|id| *id
-                        children=move |id| {
-                            let pending = Memo::new(move |_| chat.pending.with(|p| p.iter().find(|p| p.id == id).cloned()));
-                            view! {
-                                <li class="whitespace-pre-wrap break-words text-white/60">
-                                    <div>{move || pending.with(|p| super::message_content::render(p.as_ref().map(|p| p.content.as_str()).unwrap_or_default(), chat.ui, Some(chat.guild)))}</div>
-                                    <p class="text-xs">{move || pending.with(|p| p.as_ref().map(|p| p.filenames.join(", ")).unwrap_or_default())}</p>
-                                    {move || if pending.with(|p| p.as_ref().is_some_and(|p| p.failed)) { crate::i18n::t("Failed to send") } else { crate::i18n::t("Sending…") }}
-                                    <Show when=move || pending.with(|p| p.as_ref().is_some_and(|p| p.failed))>
-                                        <button class="icon-button" aria-label=move || crate::i18n::t("Retry message") data-tip=move || crate::i18n::t("Retry") on:click=move |_| {
-                                            if let Some(p) = chat.pending.with_untracked(|p| p.iter().find(|p| p.id == id).cloned()) { chat.send(p); }
-                                        }><Icon kind=Glyph::Refresh/></button>
-                                        <button class="icon-button" aria-label=move || crate::i18n::t("Discard message") data-tip=move || crate::i18n::t("Discard") on:click=move |_| chat.pending.update(|p| p.retain(|p| p.id != id))><Icon kind=Glyph::Trash/></button>
-                                    </Show>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
+                <PendingRows room=Room::Channel(chat) node=pending_rows/>
             </div>
             <Show when=move || !search.active.get() && (!chat.bottom.get() || chat.messages.with(|m| m.newer))>
                 <button class="jump-latest" on:click=move |_| chat.latest()>{move || crate::i18n::t("Jump to latest / mark read")}</button>
             </Show>
             </div>
-            <footer class="composer-area" style:display=move ||if search.active.get(){"none"}else{""}>
-                <p class="composer-hint" class:sr-only=move ||typing_notice.with(String::is_empty) aria-live="polite" aria-atomic="true">{move ||typing_notice.get()}</p>
-                <Show when=move||editing.get().is_some()><p class="composer-banner"><button class="composer-banner-action" on:click=move |_|composer.end_edit()>{move || crate::i18n::t("Cancel edit")}</button>" · "{move || crate::i18n::t("Escape to cancel · Enter to save")}</p></Show>
-                <Show when=move ||chat.reply_to.get().is_some()><div class="composer-banner"><Icon kind=Glyph::Reply/><span class="min-w-0 flex-1 truncate">{move || chat.reply_to.get().map(|id|chat.messages.with(|cache|cache.get(id).map(|m|m.with(|m|thiscord_frontend::localized_format!(crate::i18n::language(), "Reply to {}: {}",m.display_name(),thiscord_shared::chat::mask_spoilers(&m.content).chars().take(80).collect::<String>()))).unwrap_or_else(||crate::i18n::t("Reply selected").into())))}</span><button class="composer-banner-action" on:click=move |_|chat.reply_to.set(None)>{move ||crate::i18n::t("Cancel reply")}</button></div></Show>
-                <attachments::QueuedFiles queue/>
-                <form class="composer" on:submit=submit>
-                    <div class="relative min-w-0 flex-1 self-stretch">
-                        <mentions::Suggestions picker=mentions/>
-                        <label class="block"><span class="sr-only">{move || crate::i18n::t("Message")}</span>
-                            <textarea node_ref=mentions.input id="chat-composer" class="composer-input block w-full resize-none"
-                                aria-autocomplete="list" aria-controls="mention-suggestions" aria-expanded=move || mentions.expanded().to_string()
-                                aria-activedescendant=move || mentions.active_descendant()
-                                on:keydown=keydown on:click=move |_| mentions.refresh() on:select=move |_| mentions.refresh()
-                                on:keyup=move |ev| if matches!(ev.key().as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") { mentions.refresh(); }
-                                on:blur=move |_| mentions.dismiss()
-                                on:compositionstart=move |_| mentions.composition(true) on:compositionend=move |_| mentions.composition(false)
-                                rows="1" maxlength="4000" placeholder=move || thiscord_frontend::localized_format!(crate::i18n::language(), "Message #{}", name.get()) prop:value=move||draft.get()
-                                disabled=move||!chat.permissions.with(|p|p.contains(&Permission::SendMessages))
-                                on:paste=move |ev: leptos::ev::ClipboardEvent| {
-                                    // Screenshots and copied files become attachments; text pastes normally.
-                                    if editing.get_untracked().is_none()
-                                        && let Some(files) = ev.clipboard_data().and_then(|d| d.files())
-                                        && files.length() > 0
-                                    {
-                                        ev.prevent_default();
-                                        queue.add(files);
-                                    }
-                                }
-                                on:input=move|ev|{draft.set(event_target_value(&ev));chat.typing.set(true);mentions.input();}/>
-                        </label>
-                    </div>
-                    <div class="composer-tools">
-                        <super::emoji::ComposerEmoji input=mentions.input draft disabled=Signal::derive(move ||!chat.permissions.with(|p|p.contains(&Permission::SendMessages)))/>
-                        <attachments::Picker queue editing/>
-                        <super::voice_message::Recorder ui target=super::voice_message::Target::Guild { guild, channel }
-                            disabled=Signal::derive(move || editing.get().is_some() || !chat.permissions.with(|p| p.contains(&Permission::SendMessages)))
-                            on_send=send_voice/>
-                        <button class="composer-send" aria-label=move ||if editing.get().is_some(){crate::i18n::t("Save message")}else{crate::i18n::t("Send message")} data-tip=move ||if editing.get().is_some(){crate::i18n::t("Save")}else{crate::i18n::t("Send")} disabled=move||loading.get()||!composer_ready()||!chat.permissions.with(|p|p.contains(&Permission::SendMessages))><Icon kind=Glyph::Send/></button>
-                    </div>
-                </form>
-            </footer>
+            <ComposerBox room=Room::Channel(chat) composer
+                placeholder=Signal::derive(move || thiscord_frontend::localized_format!(crate::i18n::language(), "Message #{}", name.get()))
+                typing=typing_notice hidden=search.active/>
         </section>
         </div>
     }

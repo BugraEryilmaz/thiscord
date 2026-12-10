@@ -2,6 +2,8 @@
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId,
     chat::{ChatRequest, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS},
+    friends,
+    ids::ConversationId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,16 @@ impl PendingSend {
             reply_to: self.reply_to,
             content: self.content.clone(),
             attachment_ids: self.attachment_ids.clone(),
+            spoilers: self.spoilers.clone(),
+        }
+    }
+    /// The same frozen send for a private conversation (which has no replies).
+    pub fn direct_request(&self, conversation_id: ConversationId) -> friends::Request {
+        friends::Request::Send {
+            conversation_id,
+            client_id: self.id,
+            content: self.content.clone(),
+            attachments: self.attachment_ids.clone(),
             spoilers: self.spoilers.clone(),
         }
     }

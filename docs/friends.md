@@ -71,8 +71,9 @@ or a different conversation conflicts. Timestamps increase under the relationshi
 lock. History uses the shared reverse `(created_at,id)` keyset cursor, defaults to
 50 messages and caps pages at 100. The frontend uses the shared safe message renderer, keeps a live
 50-message snapshot, and pages older history separately. Jump to latest restores
-the current snapshot. Failed sends retain their UUID and content for explicit retry;
-drafts and retries are in memory for the open conversation.
+the current snapshot. Sends are optimistic, as in channels: several can be pending
+at once, and a failed one keeps its UUID and content for Retry or Discard (at most
+20 unresolved). Drafts and pending sends are in memory for the open conversation.
 Each friendship stores separate read timestamps for its two participants. The
 client acknowledges a displayed message ID only while the conversation is focused,
 at the bottom of its latest history, and settings are closed. Merely selecting a
@@ -254,14 +255,17 @@ Bytes are PostgreSQL `bytea`, included in DB backups. Download MIME is classifie
 from bytes: PNG/JPEG/GIF/WebP and MP4/WebM can be previewed, everything else is a
 file download. Responses are `no-store`, `nosniff` and attachment disposition.
 
-The private composer supports file selection, removing staged attachments,
+Private conversations use the channel composer, upload queue and attachment cards
+([chat.md](chat.md#attachments)) over this API: up to four files from the picker,
+paste or drag and drop, uploaded one after another with progress and cancel,
 spoiler marks, voice messages ([chat.md](chat.md#voice-messages); uploads with
 `voice=true` follow the same consent and quota rules, at most 5 MiB),
-attachment-only sends and retrying frozen text/file IDs and spoiler marks. View/Download fetch through
-authenticated bounded browser transport (no token-bearing URLs). Images/video use
-Blob URLs; each explicit View/Download reauthorizes. Closing, switching conversations,
-deletion, logout or loss of the friends socket clears previews and aborts transfers.
-Download Blob retention is capped at 60 seconds; saved copies are outside app control.
+attachment-only sends and retrying frozen text/file IDs and spoiler marks. Cards fetch through
+authenticated bounded browser transport (no token-bearing URLs) into Blob URLs;
+image and video previews load as they come near the visible list and generic
+files download on click. Closing or switching conversations, deletion, logout or
+loss of the friends socket clears previews and aborts transfers; saved copies are
+outside app control.
 Physical codec playback/download acceptance on all three platforms remains pending.
 
 ## Blocking and reports
