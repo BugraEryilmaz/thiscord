@@ -1089,7 +1089,7 @@ pub(in crate::app) fn Attachments(
     #[prop(into)] attachments: Signal<Vec<thiscord_shared::chat::ChatAttachment>>,
 ) -> impl IntoView {
     // Cards capture the access generation when they mount; remount them
-    // when it changes so a reconnect re-enables previews and downloads.
+    // when previews are dropped (new session or reconnect) so they reload.
     move || {
         thread.attachment_generation.track();
         view! {

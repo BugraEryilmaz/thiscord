@@ -982,8 +982,8 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             .unwrap_or(0),
     );
     let loading = RwSignal::new(false);
-    // A new session drops uploads, sends and previews; losing the friends
-    // socket drops previews (private access is rechecked on reconnect).
+    // A new session drops uploads, sends and previews; a friends-socket
+    // reconnect, which rechecks private access, reloads previews.
     Effect::new(move |_| {
         ui.token.track();
         thread.access_generation.update(|g| *g += 1);
@@ -991,7 +991,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     });
     Effect::new(move |was: Option<bool>| {
         let connected = ui.friends.connected.get();
-        if was == Some(true) && !connected {
+        if was == Some(false) && connected {
             thread.drop_attachments();
         }
         connected
