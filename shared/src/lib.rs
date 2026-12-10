@@ -8,6 +8,7 @@ pub mod account;
 pub mod bots;
 pub mod camera;
 pub mod chat;
+pub mod diagnostics;
 pub mod error;
 pub mod friends;
 pub mod h264;

@@ -130,6 +130,29 @@ diesel::table! {
 }
 
 diesel::table! {
+    diagnostic_reports (id) {
+        id -> Uuid,
+        account_id -> Uuid,
+        received_at -> Timestamptz,
+        started_at -> Timestamptz,
+        severity -> Text,
+        client_version -> Text,
+        platform -> Text,
+        summary -> Jsonb,
+        report -> Jsonb,
+        server -> Jsonb,
+    }
+}
+
+diesel::table! {
+    diagnostic_watches (account_id) {
+        account_id -> Uuid,
+        created_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     direct_attachments (id) {
         id -> Uuid,
         conversation_id -> Uuid,
@@ -565,6 +588,7 @@ diesel::joinable!(attachments -> accounts (owner_id));
 diesel::joinable!(attachments -> messages (message_id));
 diesel::joinable!(channel_categories -> guilds (guild_id));
 diesel::joinable!(channels -> guilds (guild_id));
+diesel::joinable!(diagnostic_reports -> accounts (account_id));
 diesel::joinable!(direct_attachments -> accounts (owner_id));
 diesel::joinable!(direct_attachments -> direct_messages (message_id));
 diesel::joinable!(direct_message_edits -> direct_messages (message_id));
@@ -621,6 +645,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     channel_reads,
     channels,
     chat_presence,
+    diagnostic_reports,
+    diagnostic_watches,
     direct_attachments,
     direct_message_edits,
     direct_messages,

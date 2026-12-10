@@ -40,6 +40,8 @@ pub mod video_bridge;
 pub mod video_feedback;
 pub mod voice_clip;
 pub mod voice_overlay;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod voice_report;
 pub mod web_notifications;
 pub mod web_shortcuts;
 pub mod window_geometry;

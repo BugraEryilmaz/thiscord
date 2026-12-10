@@ -1590,6 +1590,11 @@ retry, audio-failure and audio-session-end events carry that `request_id`, which
 matches the backend HTTP and voice lifecycle logs. A retry gets a new connection
 and request ID. Older servers or proxies that omit the header leave it null.
 
+`voice_candidate` records the kind of each gathered ICE candidate (`host`,
+`srflx`, `prflx` or `relay`) and `voice_ice_state` each ICE connection state;
+neither carries an address, port or server URL. Automatic reports for watched
+accounts reuse these records ([diagnostic-reports.md](diagnostic-reports.md)).
+
 Native join admission emits `voice_join_outcome` with a local `join_id` and a
 fixed outcome code. Follow that ID to `voice_attempt_finished` and device opens.
 A click suppressed by a webview guard never reaches native admission.

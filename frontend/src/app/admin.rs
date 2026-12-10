@@ -1,6 +1,8 @@
 use super::{Ui, run};
 use leptos::prelude::*;
 use thiscord_shared::{ApiError, account::AccountRequest, admin::*};
+#[path = "admin_reports.rs"]
+mod reports;
 
 #[component]
 pub(super) fn Dashboard(ui: Ui) -> impl IntoView {
@@ -112,6 +114,10 @@ pub(super) fn Dashboard(ui: Ui) -> impl IntoView {
             })
         })
     });
+    // Voice reports mount once access is confirmed and stay through brief errors.
+    let admitted = Memo::new(move |was: Option<&bool>| {
+        was.copied().unwrap_or(false) || data.with(|d| d.is_some())
+    });
     let (abort, registration) = futures_util::future::AbortHandle::new_pair();
     on_cleanup(move || abort.abort());
     leptos::task::spawn_local(async move {
@@ -175,6 +181,7 @@ pub(super) fn Dashboard(ui: Ui) -> impl IntoView {
                         </section>
                     }
                 })}
+                <Show when=move || admitted.get()><reports::VoiceReports ui=ui/></Show>
                 <For each=move || {selected.get().into_iter().collect::<Vec<_>>()} key=|s| (s.connection, s.name.clone()) children=move |selection| view! {<RemoteAudioPanel ui=ui selection=selection close=Callback::new(move |_| selected.set(None))/>}/>
                 <footer class="border-t border-slate-800 pt-5 text-xs leading-relaxed text-slate-500">{move || crate::i18n::t("Instance diagnostics and remote desktop audio support. Host values describe the Linux host or VM. Room data covers this backend process. No message content or media is exposed.")}</footer>
             </div>

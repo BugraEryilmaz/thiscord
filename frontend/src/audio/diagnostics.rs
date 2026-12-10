@@ -117,16 +117,78 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 
 /// Call only on control/background threads, never from a realtime callback.
 pub fn event(name: &'static str, details: serde_json::Value) {
-    let Some(logger) = LOGGER.get() else {
+    let logger = LOGGER.get();
+    if TAPPED.load(Ordering::Acquire) {
+        match logger.filter(|logger| logger.collecting()) {
+            Some(logger) => {
+                tap_send(name, details.clone());
+                logger.event(name, details);
+            }
+            None => tap_send(name, details),
+        }
+        return;
+    }
+    let Some(logger) = logger else {
         return;
     };
     logger.event(name, details);
 }
 
 pub(super) fn collecting() -> bool {
-    LOGGER
-        .get()
-        .is_some_and(|logger| logger.active.try_lock().is_ok_and(|s| s.is_some()))
+    TAPPED.load(Ordering::Acquire) || LOGGER.get().is_some_and(Logger::collecting)
+}
+
+/// One event as the tap receives it.
+#[derive(Debug)]
+pub struct Tapped {
+    /// Wall clock when the event was produced.
+    pub at: SystemTime,
+    /// Monotonic clock when the event was produced.
+    pub instant: std::time::Instant,
+    pub name: &'static str,
+    pub details: serde_json::Value,
+}
+
+/// The one cheap check every event pays while no tap is installed.
+static TAPPED: AtomicBool = AtomicBool::new(false);
+static TAP: Mutex<Option<mpsc::SyncSender<Tapped>>> = Mutex::new(None);
+static TAP_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Installs (`Some`) or removes (`None`) a second consumer of every event,
+/// independent of the user's file log. While installed, lazy snapshots are
+/// produced even with the file log off. Sends never block: a full or busy
+/// queue drops the event and counts it (see [`tap_lost`]).
+pub fn tap(sender: Option<mpsc::SyncSender<Tapped>>) {
+    let mut slot = TAP.lock().unwrap_or_else(|e| e.into_inner());
+    TAPPED.store(sender.is_some(), Ordering::Release);
+    TAP_LOST.store(0, Ordering::Relaxed);
+    // Dropping the previous sender lets its receiver see the disconnect.
+    *slot = sender;
+}
+
+/// Events the tap had to drop since the last call.
+pub fn tap_lost() -> u64 {
+    TAP_LOST.swap(0, Ordering::Relaxed)
+}
+
+fn tap_send(name: &'static str, details: serde_json::Value) {
+    // Never wait for `tap()` on a control thread.
+    let Ok(slot) = TAP.try_lock() else {
+        TAP_LOST.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let Some(sender) = slot.as_ref() else {
+        return;
+    };
+    let tapped = Tapped {
+        at: SystemTime::now(),
+        instant: std::time::Instant::now(),
+        name,
+        details,
+    };
+    if sender.try_send(tapped).is_err() {
+        TAP_LOST.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Like [`event`], but builds the details only while logging is on, so periodic
@@ -139,8 +201,20 @@ pub fn event_with(name: &'static str, details: impl FnOnce() -> serde_json::Valu
 
 /// Lazy numeric snapshots: opt-out performs no serialization or writer work.
 pub fn quality(snapshot: impl FnOnce() -> thiscord_shared::audio::AudioQuality) {
-    if let Some(logger) = LOGGER.get() {
-        logger.quality(snapshot);
+    let logger = LOGGER.get();
+    if !TAPPED.load(Ordering::Acquire) {
+        if let Some(logger) = logger {
+            logger.quality(snapshot);
+        }
+        return;
+    }
+    let mut quality = snapshot();
+    // The tap gets the call-wide record only; per-stream records stay in the file log.
+    let streams = std::mem::take(&mut quality.streams);
+    tap_send("voice_quality", serde_json::json!(quality));
+    if let Some(logger) = logger.filter(|logger| logger.collecting()) {
+        quality.streams = streams;
+        logger.write_quality(quality);
     }
 }
 
@@ -151,11 +225,16 @@ struct Logger {
 }
 
 impl Logger {
+    fn collecting(&self) -> bool {
+        self.active.try_lock().is_ok_and(|s| s.is_some())
+    }
     fn quality(&self, snapshot: impl FnOnce() -> thiscord_shared::audio::AudioQuality) {
-        if !self.active.try_lock().is_ok_and(|s| s.is_some()) {
+        if !self.collecting() {
             return;
         }
-        let mut quality = snapshot();
+        self.write_quality(snapshot());
+    }
+    fn write_quality(&self, mut quality: thiscord_shared::audio::AudioQuality) {
         let streams = std::mem::take(&mut quality.streams);
         self.event("voice_quality", serde_json::json!(quality));
         // Each record stays below the existing 16 KiB limit even at room capacity.
@@ -519,6 +598,64 @@ mod tests {
         assert_eq!(fs::read(&logger.preference).unwrap(), b"true");
         drop(logger);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One test owns the process-wide tap; other tests' events are filtered by name.
+    #[test]
+    fn tap_receives_events_and_snapshots_without_the_file_log_and_never_blocks() {
+        let mine = |rx: &mpsc::Receiver<Tapped>| {
+            rx.try_iter()
+                .filter(|t| t.name.starts_with("tap_test_") || t.name == "voice_quality")
+                .collect::<Vec<_>>()
+        };
+        let (tx, rx) = mpsc::sync_channel(64);
+        tap(Some(tx));
+        assert!(collecting());
+        let before = SystemTime::now();
+        event("tap_test_plain", serde_json::json!({"n":1}));
+        let mut built = false;
+        event_with("tap_test_lazy", || {
+            built = true;
+            serde_json::json!({"n":2})
+        });
+        assert!(built, "a tap must make lazy details");
+        quality(|| thiscord_shared::audio::AudioQuality {
+            capture_blocks: 4242,
+            streams: vec![thiscord_shared::audio::StreamQuality::default(); 3],
+            ..Default::default()
+        });
+        let received = mine(&rx);
+        let plain = received
+            .iter()
+            .find(|t| t.name == "tap_test_plain")
+            .unwrap();
+        assert_eq!(plain.details["n"], 1);
+        assert!(plain.at >= before);
+        assert!(received.iter().any(|t| t.name == "tap_test_lazy"));
+        let snapshot = received
+            .iter()
+            .find(|t| t.name == "voice_quality" && t.details["capture_blocks"] == 4242)
+            .expect("quality snapshot reaches the tap");
+        assert_eq!(snapshot.details["streams"], serde_json::json!([]));
+
+        // A full queue drops and counts instead of blocking.
+        let (tx, rx) = mpsc::sync_channel(1);
+        tap(Some(tx));
+        for _ in 0..3 {
+            event("tap_test_overflow", serde_json::json!({}));
+        }
+        assert!(tap_lost() >= 2);
+        assert!(mine(&rx).len() <= 1);
+
+        // Removing the tap disconnects its receiver and restores the cheap path.
+        tap(None);
+        assert!(rx.recv().is_err() || rx.recv().is_err());
+        event("tap_test_after", serde_json::json!({}));
+        if LOGGER.get().is_none() {
+            assert!(!collecting());
+            event_with("tap_test_after", || panic!("no consumer: nothing to build"));
+            quality(|| panic!("no consumer: no snapshot"));
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use diesel::Connection;
+use diesel::{Connection, PgConnection};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -89,6 +89,36 @@ pub(super) fn router() -> Router<Option<DbPool>> {
         .layer(DefaultBodyLimit::max(32 * 1024))
 }
 
+/// Instance owner/admin authorization with `work` in the same transaction.
+/// The access snapshot is captured before authentication: deliver it while the
+/// response is serialized, so a logout or demotion meanwhile refuses it.
+pub(crate) fn instance_admin<T>(
+    pool: &DbPool,
+    token: &str,
+    work: impl FnOnce(&mut PgConnection, &store::Session, InstanceRole) -> Result<T, Failure>,
+) -> Result<(access::Snapshot, T), Failure> {
+    let mut c = store::connection(pool)?;
+    let identity = store::token_session(&mut c, token)?;
+    let authorized = access::snapshot(
+        &access::account(identity.account_id),
+        Some(&access::instance_role(identity.account_id)),
+    )
+    .and_then(|s| s.including(&access::session(identity.id)))
+    .ok_or(Failure::Forbidden)?;
+    let session = store::authenticate(&mut c, token)?;
+    let result = c.transaction::<_, Failure, _>(|c| {
+        store::read_session(c, token, &session)?;
+        // Held to the commit: a role change waits for `work`, never the reverse.
+        store::execute(c, "SELECT singleton FROM instance FOR SHARE", &[])?;
+        let role = crate::permissions::store::instance(c, session.account_id)?.role;
+        if !matches!(role, InstanceRole::Owner | InstanceRole::Admin) {
+            return Err(Failure::Forbidden);
+        }
+        work(c, &session, role)
+    })?;
+    Ok((authorized, result))
+}
+
 async fn authorize(
     pool: DbPool,
     token: String,
@@ -96,24 +126,7 @@ async fn authorize(
 ) -> Result<(access::Snapshot, InstanceRole), Failure> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut c = store::connection(&pool)?;
-        let identity = store::token_session(&mut c, &token)?;
-        let authorized = access::snapshot(
-            &access::account(identity.account_id),
-            Some(&access::instance_role(identity.account_id)),
-        )
-        .and_then(|s| s.including(&access::session(identity.id)))
-        .ok_or(Failure::Forbidden)?;
-        let session = store::authenticate(&mut c, &token)?;
-        let role = c.transaction::<_, Failure, _>(|c| {
-            store::read_session(c, &token, &session)?;
-            let role = crate::permissions::store::instance(c, session.account_id)?.role;
-            if !matches!(role, InstanceRole::Owner | InstanceRole::Admin) {
-                return Err(Failure::Forbidden);
-            }
-            Ok(role)
-        })?;
-        Ok((authorized, role))
+        instance_admin(&pool, &token, |_, _, role| Ok(role))
     })
     .await
     .map_err(|_| Failure::Unavailable)?

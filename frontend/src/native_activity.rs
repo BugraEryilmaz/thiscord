@@ -97,8 +97,13 @@ fn run(app: tauri::AppHandle) {
             let status = &inner.status;
             (status.enabled, status.games.clone(), status.hidden.clone())
         };
+        let mut label = None;
         let detected = if enabled {
-            detect(&mut league, &games, &hidden)
+            let names = processes::names();
+            let mut in_match = false;
+            let detected = detect(&mut league, &mut in_match, &names, &games, &hidden);
+            label = report_label(detected.as_ref(), in_match, &names, &hidden);
+            detected
         } else {
             league = None;
             None
@@ -107,6 +112,12 @@ fn run(app: tauri::AppHandle) {
         // Disabling during a scan wins; enabling or editing games sets `woken`,
         // so a result from the old lists is skipped and replaced by the rescan.
         let detected = detected.filter(|_| inner.status.enabled);
+        // Voice diagnostic reports get the matched label only, under the same
+        // switch and lists: a scan made before they changed is not used.
+        crate::native_voice_report::activity_detection(inner.status.enabled);
+        if !inner.woken {
+            crate::native_voice_report::activity(label);
+        }
         let changed = (!inner.woken && inner.status.activity != detected).then(|| {
             inner.status.activity = detected;
             inner.status.clone()
@@ -126,11 +137,14 @@ fn run(app: tauri::AppHandle) {
 
 fn detect(
     league: &mut Option<&'static str>,
+    in_match: &mut bool,
+    names: &[String],
     games: &[CustomGame],
     hidden: &[String],
 ) -> Option<Activity> {
-    match game_activity::detect_with(processes::names(), games, hidden) {
+    match game_activity::detect_with(names, games, hidden) {
         Some(Detected::LeagueMatch) => {
+            *in_match = true;
             if league.is_none() {
                 *league = league_mode();
             }
@@ -146,6 +160,36 @@ fn detect(
             }
         }
     }
+}
+
+/// Launchers named only in voice diagnostic reports, never shown to friends.
+/// Normalized process names (see `game_activity::process_key`).
+const REPORT_LAUNCHERS: &[(&str, &str)] = &[("riotclientservices", "Riot Client")];
+
+/// The display label voice diagnostic reports may carry: the detected game
+/// (marked while a League match runs), else a known launcher. Process names
+/// never leave this module.
+fn report_label(
+    detected: Option<&Activity>,
+    in_match: bool,
+    names: &[String],
+    hidden: &[String],
+) -> Option<String> {
+    if let Some(activity) = detected {
+        return Some(if in_match {
+            format!("{} · in match", activity.name)
+        } else {
+            activity.name.clone()
+        });
+    }
+    let keys: std::collections::HashSet<String> = names
+        .iter()
+        .map(|n| game_activity::process_key(n))
+        .collect();
+    REPORT_LAUNCHERS
+        .iter()
+        .find(|(key, label)| keys.contains(*key) && !hidden.iter().any(|h| h == label))
+        .map(|(_, label)| (*label).to_owned())
 }
 
 /// League of Legends and Teamfight Tactics share one game executable; the
@@ -205,6 +249,8 @@ pub async fn activity_set_enabled(
                 inner.status.activity = None;
             }
             inner.woken = true;
+            // Labels marked under the earlier setting are not reported either.
+            crate::native_voice_report::activity_reset();
             inner.status.clone()
         };
         state.wake.notify_all();
@@ -240,6 +286,8 @@ pub async fn activity_set_games(
             inner.status.games = games;
             inner.status.hidden = hidden;
             inner.woken = true;
+            // Labels marked under the earlier lists are not reported either.
+            crate::native_voice_report::activity_reset();
             inner.status.clone()
         };
         state.wake.notify_all();
@@ -501,6 +549,32 @@ mod tests {
         std::fs::write(&path, "invalid").unwrap();
         assert_eq!(load(&path), Preferences::default());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn report_labels_name_games_and_launchers_only() {
+        let names = vec![
+            r"C:\Riot Games\Riot Client\RiotClientServices.exe".to_owned(),
+            "explorer.exe".to_owned(),
+        ];
+        assert_eq!(
+            report_label(None, false, &names, &[]).as_deref(),
+            Some("Riot Client")
+        );
+        assert_eq!(report_label(None, false, &names[1..], &[]), None);
+        let league = Activity::playing(LEAGUE_OF_LEGENDS);
+        assert_eq!(
+            report_label(Some(&league), true, &names, &[]).as_deref(),
+            Some("League of Legends · in match")
+        );
+        assert_eq!(
+            report_label(Some(&league), false, &names, &[]).as_deref(),
+            Some("League of Legends")
+        );
+        assert_eq!(
+            report_label(None, false, &names, &["Riot Client".into()]),
+            None
+        );
     }
 
     #[test]

@@ -58,3 +58,4 @@ uuid_id!(ClientMessageId);
 uuid_id!(ConversationId);
 uuid_id!(CallId);
 uuid_id!(ReportId);
+uuid_id!(DiagnosticReportId);

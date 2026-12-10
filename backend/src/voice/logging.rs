@@ -29,6 +29,8 @@ pub(super) struct Socket {
     control_window: Instant,
     control_frames: u32,
     reason: Option<&'static str>,
+    /// The media connection's record (`recent`); a reattach moves it here.
+    pub media: Option<super::recent::Media>,
 }
 impl Socket {
     pub fn new(inner: WebSocket, id: RequestId) -> Self {
@@ -51,6 +53,7 @@ impl Socket {
             control_window: Instant::now(),
             control_frames: 0,
             reason: None,
+            media: None,
         }
     }
     pub fn internal(
@@ -82,6 +85,7 @@ impl Socket {
                 control_window: Instant::now(),
                 control_frames: 0,
                 reason: None,
+                media: None,
             },
             tx,
             rx,
@@ -208,6 +212,10 @@ impl Drop for Socket {
             received_messages = self.received, sent_messages = self.sent,
             received_pings = self.pings, received_pongs = self.pongs,
             "voice connection ended");
+        // Only the socket serving the media connection at its end holds it.
+        if let Some(media) = self.media.take() {
+            media.end(self.reason.unwrap_or("cancelled"), self.stage);
+        }
     }
 }
 

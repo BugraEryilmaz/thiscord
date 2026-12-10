@@ -29,6 +29,7 @@ pub fn router() -> Router<Option<DbPool>> {
     Router::new()
         .route(DIAGNOSTICS_PATH, get(handle))
         .merge(audio::router())
+        .merge(crate::diagnostics::admin_router())
         .layer(Extension(Instant::now()))
 }
 

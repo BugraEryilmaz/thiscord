@@ -10,6 +10,7 @@ mod ice;
 mod layers;
 mod logging;
 mod membership;
+pub(crate) mod recent;
 mod red;
 mod refusal;
 mod resumption;
@@ -529,6 +530,9 @@ impl PeerConnectionEventHandler for Handler {
     }
     async fn on_connection_state_change(&self, s: RTCPeerConnectionState) {
         tracing::info!(request_id = %self.request_id, state = ?s, "voice peer state changed");
+        if s == RTCPeerConnectionState::Connected {
+            recent::connected(self.request_id);
+        }
         if matches!(
             s,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
@@ -1262,6 +1266,7 @@ async fn serve(
     // Rate-limit once per join, not once per optimistic authorization retry.
     let p = pool.clone();
     let account = info.account_id;
+    socket.media = recent::start(id, &info, bot.is_none() && !token.starts_with("bot_"));
     match crate::performance::blocking(move || {
         crate::auth::store::rate_limit(
             &p,
@@ -1437,6 +1442,7 @@ async fn serve(
         loop {
             if let Some(report) = stats_peer.sample().await {
                 *network.write().await = diagnostics::network(&report);
+                recent::sample(id, &*network.read().await);
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -1507,11 +1513,13 @@ async fn serve(
             )
             .await?;
             tracing::info!(request_id = %id, elapsed_ms = negotiation_started.elapsed().as_millis(), "voice offer sent");
+            recent::offer_sent(id);
             socket.stage = "answer";
             let Some(Ok(answer)) = socket.recv().await else {
                 return Err(());
             };
             tracing::info!(request_id = %id, elapsed_ms = negotiation_started.elapsed().as_millis(), "voice answer received");
+            recent::answer_received(id);
             let Some(ClientEvent::Answer {
                 browser_publisher: browser,
                 sdp,
@@ -1876,6 +1884,7 @@ async fn serve(
                     tracing::info!(request_id = %resume.socket.id, media_request_id = %id, sequence = resume.sequence, "voice signaling reattached");
                     // The same media connection continues: keep its main slot.
                     resume.socket.permit = socket.permit.take();
+                    resume.socket.media = socket.media.take();
                     socket = resume.socket;
                     socket.stage = "active";
                     socket.recoverable = true;
@@ -1998,6 +2007,7 @@ async fn serve(
                         let Some(answer) = answer else { socket.end("invalid_ice_restart_answer"); break; };
                         if peer.restart_answer(answer, browser_session).await.is_err() { socket.end("ice_restart_failed"); break; }
                         tracing::info!(request_id = %id, elapsed_ms = ice_offered.map_or(0, |at| at.elapsed().as_millis()), "voice ICE restart answered");
+                        recent::ice_restart(id);
                         // Log the new route once it is selected.
                         route_logged = false;
                         continue;

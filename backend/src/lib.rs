@@ -6,6 +6,7 @@ pub mod bots;
 pub mod chat;
 pub mod client_ip;
 pub mod db;
+pub mod diagnostics;
 pub mod friends;
 pub mod limits;
 pub mod notifications;

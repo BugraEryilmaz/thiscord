@@ -99,6 +99,8 @@ pub async fn save_session(token: String) -> Result<(), String> {
 pub async fn clear_session(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     let _ = crate::native_notifications::notification_clear(app.clone());
+    // Voice diagnostics recorded for this account are not kept for the next one.
+    crate::native_voice_report::signed_out();
     // Clearing credentials also cancels a sleeping/in-flight voice retry.
     crate::native_voice::voice_leave(app.clone(), app.state()).await?;
     tauri::async_runtime::spawn_blocking(|| {

@@ -252,6 +252,24 @@ impl PeerConnectionEventHandler for Handler {
         );
         self.media_state.observe(state);
     }
+    // Candidate kind only: never an address, port, foundation or server URL.
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        let kind = match event.candidate.typ {
+            RTCIceCandidateType::Host => "host",
+            RTCIceCandidateType::Srflx => "srflx",
+            RTCIceCandidateType::Prflx => "prflx",
+            RTCIceCandidateType::Relay => "relay",
+            _ => return,
+        };
+        self.connection
+            .event("voice_candidate", serde_json::json!({"kind":kind}));
+    }
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        self.connection.event(
+            "voice_ice_state",
+            serde_json::json!({"state":format!("{state:?}")}),
+        );
+    }
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
         let screen_receiver = MediaKind::from_relay_ssrc(ssrc)
@@ -410,6 +428,7 @@ pub async fn voice_join(
     settings
         .validate()
         .inspect_err(|_| outcome(JoinOutcome::InvalidSettings))?;
+    crate::native_voice_report::session(&token);
     let update_app = app.clone();
     let update_state = update_app.state::<crate::native_update::UpdateState>();
     let _voice_admission = update_state.voice_admission.try_lock().map_err(|_| {
