@@ -24,6 +24,8 @@ pub struct OverlayState {
     /// Set before showing and cleared after hiding, so snapshots (which query
     /// the audio worker) are only built while the overlay can be seen.
     visible: AtomicBool,
+    /// "You’re muted" from the levels each snapshot already reads.
+    muted_speech: Mutex<thiscord_frontend::voice_cues::MutedSpeech>,
 }
 impl OverlayState {
     fn settings(&self) -> OverlaySettings {
@@ -457,6 +459,29 @@ pub async fn overlay_snapshot(app: tauri::AppHandle) -> Result<Option<OverlaySna
         person.deafened = audio_settings.deafened;
         person.speaking &= !audio_settings.muted && !audio_settings.deafened;
     }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ms = EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0;
+    snapshot.muted_speech = state
+        .muted_speech
+        .lock()
+        .map(|mut detector| {
+            detector.update(
+                now_ms,
+                thiscord_frontend::voice_cues::Controls {
+                    muted: audio_settings.muted,
+                    deafened: audio_settings.deafened,
+                },
+                audio_settings.mode == thiscord_shared::audio::TransmitMode::PushToTalk,
+                audio_settings.activation_threshold,
+                audio_settings.input_gain,
+                audio.raw_input_level,
+            )
+        })
+        .unwrap_or(false);
     snapshot.layout = layout;
     Ok(Some(snapshot))
 }

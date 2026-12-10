@@ -573,6 +573,34 @@ fn VoiceControls(ui: Ui) -> impl IntoView {
 }
 #[component]
 pub(super) fn VoiceBar(ui: Ui) -> impl IntoView {
+    // Talking while muted: fed by the existing in-call status polls (500 ms).
+    let detector = StoredValue::new(thiscord_frontend::voice_cues::MutedSpeech::default());
+    let muted_speech = Memo::new(move |_| {
+        let raw = ui
+            .audio_status
+            .with(|s| s.as_ref().map_or(0.0, |s| s.raw_input_level));
+        let (controls, push_to_talk, threshold, gain) = ui.audio.with(|a| {
+            (
+                controls(a),
+                a.mode == TransmitMode::PushToTalk,
+                a.activation_threshold,
+                a.input_gain,
+            )
+        });
+        let mut shown = false;
+        detector.update_value(|detector| {
+            shown = !ui.audio_control.is_remote()
+                && detector.update(
+                    js_sys::Date::now(),
+                    controls,
+                    push_to_talk,
+                    threshold,
+                    gain,
+                    raw,
+                );
+        });
+        shown
+    });
     let location = move || {
         let channel = ui.voice.get().channel_id;
         ui.voice_location
@@ -610,6 +638,13 @@ pub(super) fn VoiceBar(ui: Ui) -> impl IntoView {
                 <button class="icon-button voice-action" aria-label=move || crate::i18n::t("Audio settings") data-tip=move || crate::i18n::t("Audio settings") on:click=move |_|ui.page.set("audio")><Icon kind=Glyph::Sliders/></button>
                 <Show when=move||!ui.audio_control.is_remote() && ui.audio.get().mode==TransmitMode::PushToTalk><button class="icon-button voice-action touch-none select-none" aria-label=move || crate::i18n::t("Hold to talk") data-tip=move || crate::i18n::t("Hold to talk") on:pointerdown=move |_|pressed(true) on:pointerup=move |_|pressed(false) on:pointerleave=move |_|pressed(false) on:pointercancel=move |_|pressed(false) on:keydown=move|e|{if matches!(e.key().as_str()," "|"Enter"){e.prevent_default();pressed(true);}} on:keyup=move|_|pressed(false) on:blur=move |_|pressed(false)><Icon kind=Glyph::Mic/></button></Show>
             </div>
+        <Show when=move ||muted_speech.get()>
+            <div class="mt-2 flex items-center gap-2 rounded-md bg-red-500/15 px-2 py-1 text-xs font-semibold text-red-200" role="status">
+                <span class="shrink-0"><Icon kind=Glyph::MicOff/></span>
+                <span class="min-w-0 flex-1 truncate">{move || crate::i18n::t("You’re muted")}</span>
+                <button class="shrink-0 rounded px-2 py-0.5 text-white hover:bg-white/10" on:click=move |_|toggle(ui, AudioToggle::Mute)>{move || crate::i18n::t("Unmute")}</button>
+            </div>
+        </Show>
         <super::huddles::HuddleStatus ui=ui/>
         <super::huddles::HuddleShortcut ui=ui/>
         <ResumeNotice ui=ui/>

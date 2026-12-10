@@ -240,6 +240,9 @@ fn OverlayRow(
         if p.soundboard {
             states.push(crate::i18n::t("Playing a sound"));
         }
+        if p.is_self && snapshot.with(|s| s.muted_speech) {
+            states.push(crate::i18n::t("You’re muted"));
+        }
         if states.is_empty() {
             states.push(crate::i18n::t("Listening"));
         }
@@ -272,6 +275,10 @@ fn OverlayRow(
                         <Show when=move || get(|p| p.muted && !p.deafened)><span class="overlay-icon"><StrokeIcon path=MIC_OFF/></span></Show>
                         <Show when=move || get(|p| p.speaking && !p.muted && !p.deafened)>"•"</Show>
                     </span>
+                </Show>
+                // Talking for a second while muted or deafened.
+                <Show when=move || get(|p| p.is_self) && snapshot.with(|s| s.muted_speech)>
+                    <span class="overlay-muted-hint">{move || crate::i18n::t("You’re muted")}</span>
                 </Show>
             </span>
             <Show when=move || get(|p| p.is_self)>

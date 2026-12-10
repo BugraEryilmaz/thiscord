@@ -130,6 +130,73 @@ impl SelfCue {
     }
 }
 
+/// Notices talking while self-muted or deafened, from levels the existing
+/// status polls already read (no audio-callback work): the raw microphone peak
+/// times the microphone boost at or above the voice-activation threshold (at
+/// least [`MutedSpeech::FLOOR`]). It shows after about a second in which loud
+/// samples are never more than [`MutedSpeech::GAP_MS`] apart, number at least
+/// [`MutedSpeech::MIN_LOUD`] and make up at least half of the samples, so
+/// clicks and typing do not count. Quiet for
+/// [`MutedSpeech::QUIET_MS`], unmuting, or push-to-talk mode (where people
+/// talk to the room without holding the key) clears it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MutedSpeech {
+    since: f64,
+    last_loud: Option<f64>,
+    loud: u32,
+    samples: u32,
+    shown: bool,
+}
+impl MutedSpeech {
+    pub const HOLD_MS: f64 = 1000.0;
+    /// One missed 500 ms dock poll (plus poll jitter) between words keeps it.
+    pub const GAP_MS: f64 = 1300.0;
+    /// At least this many loud samples, so two spikes never show it.
+    pub const MIN_LOUD: u32 = 3;
+    pub const QUIET_MS: f64 = 1200.0;
+    /// Keeps a very low threshold from turning steady room noise into a hint.
+    pub const FLOOR: f32 = 0.02;
+
+    /// Feeds one sample at `now_ms`; returns whether to show "You’re muted".
+    pub fn update(
+        &mut self,
+        now_ms: f64,
+        controls: Controls,
+        push_to_talk: bool,
+        settings_threshold: f32,
+        input_gain: f32,
+        raw_level: f32,
+    ) -> bool {
+        if push_to_talk || !(controls.muted || controls.deafened) {
+            *self = Self::default();
+            return false;
+        }
+        let limit = if self.shown {
+            Self::QUIET_MS
+        } else {
+            Self::GAP_MS
+        };
+        if self.last_loud.is_some_and(|last| now_ms - last > limit) {
+            *self = Self::default();
+        }
+        let level = raw_level * input_gain.max(1.0);
+        if level.is_finite() && level >= settings_threshold.max(Self::FLOOR) {
+            if self.last_loud.is_none() {
+                self.since = now_ms;
+            }
+            self.last_loud = Some(now_ms);
+            self.loud += 1;
+        }
+        if let Some(last) = self.last_loud {
+            self.samples += 1;
+            self.shown |= last - self.since >= Self::HOLD_MS
+                && self.loud >= Self::MIN_LOUD
+                && self.loud * 2 >= self.samples;
+        }
+        self.shown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +295,94 @@ mod tests {
             serde_json::json!({"before":{"muted":true,"deafened":true},"after":{"muted":false,"deafened":false}})
         );
         assert_eq!(serde_json::from_value::<Toggled>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn muted_speech_needs_a_second_of_talking_and_clears_after_silence() {
+        let muted = controls(true, false);
+        let mut detector = MutedSpeech::default();
+        let mut feed = |at: f64, controls: Controls, level: f32| {
+            detector.update(at, controls, false, 0.015, 1.0, level)
+        };
+        assert!(!feed(0.0, muted, 0.3));
+        assert!(!feed(500.0, muted, 0.3));
+        // One quiet poll between words does not restart the second.
+        assert!(!feed(750.0, muted, 0.001));
+        assert!(feed(1000.0, muted, 0.3));
+        assert!(feed(1500.0, muted, 0.001));
+        assert!(!feed(2300.0, muted, 0.001), "cleared after silence");
+        assert!(!feed(2400.0, muted, 0.3), "a new second starts");
+        assert!(!feed(2900.0, muted, 0.3));
+        assert!(feed(3400.0, muted, 0.3));
+        assert!(
+            !feed(3500.0, controls(false, false), 0.3),
+            "unmuting clears it"
+        );
+        assert!(!feed(4600.0, controls(false, true), 0.3));
+        assert!(!feed(5100.0, controls(false, true), 0.3));
+        assert!(
+            feed(5600.0, controls(false, true), 0.3),
+            "deafened counts as muted"
+        );
+        // A long gap (overlay hidden) never joins two separate loud moments.
+        assert!(!feed(60_000.0, muted, 0.3));
+    }
+
+    #[test]
+    fn clicks_typing_and_push_to_talk_do_not_count_as_talking() {
+        let muted = controls(true, false);
+        // Two separate spikes a second apart, at the dock's 500 ms polls.
+        let mut detector = MutedSpeech::default();
+        let spikes = [(0.0, 0.3), (500.0, 0.0), (1000.0, 0.3), (1500.0, 0.0)];
+        assert!(
+            spikes
+                .iter()
+                .all(|(at, level)| !detector.update(*at, muted, false, 0.015, 1.0, *level))
+        );
+        // The trade-off for tolerating a missed poll: a steady loud/quiet
+        // pattern for two seconds (three loud of five) does count as talking.
+        assert!(detector.update(2000.0, muted, false, 0.015, 1.0, 0.3));
+        // Keystrokes caught by every third 100 ms overlay sample.
+        let mut detector = MutedSpeech::default();
+        assert!((0..30).all(|n| {
+            let level = if n % 3 == 0 { 0.3 } else { 0.0 };
+            !detector.update(f64::from(n) * 100.0, muted, false, 0.015, 1.0, level)
+        }));
+        // Speech with one missed dock poll still shows it by 1.5 s.
+        let mut detector = MutedSpeech::default();
+        let speech = [(0.0, 0.3), (500.0, 0.0), (1000.0, 0.3), (1600.0, 0.3)];
+        let shown: Vec<bool> = speech
+            .iter()
+            .map(|(at, level)| detector.update(*at, muted, false, 0.015, 1.0, *level))
+            .collect();
+        assert_eq!(shown, [false, false, false, true]);
+        // Push-to-talk users talk to the room without holding the key.
+        let mut detector = MutedSpeech::default();
+        assert!((0..30).all(|n| !detector.update(
+            f64::from(n) * 100.0,
+            muted,
+            true,
+            0.015,
+            1.0,
+            0.3
+        )));
+    }
+
+    #[test]
+    fn muted_speech_uses_boost_threshold_and_a_noise_floor() {
+        let muted = controls(true, false);
+        let held = |threshold: f32, gain: f32, level: f32| {
+            let mut detector = MutedSpeech::default();
+            [0.0, 500.0, 1000.0]
+                .into_iter()
+                .map(|at| detector.update(at, muted, false, threshold, gain, level))
+                .last()
+                .unwrap()
+        };
+        assert!(held(0.05, 1.0, 0.06));
+        assert!(!held(0.05, 1.0, 0.04));
+        assert!(held(0.05, 4.0, 0.02), "the boost lifts quiet microphones");
+        assert!(!held(0.001, 1.0, 0.01), "room noise below the floor");
+        assert!(!held(0.05, 1.0, f32::NAN));
     }
 }

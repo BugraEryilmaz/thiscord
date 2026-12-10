@@ -526,6 +526,20 @@ it plays through the WebView's default output (not the voice output device chose
 in settings) at the output volume (at most 100%), also while deafened. Server
 mute/deafen plays none; a toggle relayed by an instance administrator plays on
 the desktop, not on the administrator's page.
+
+"You’re muted": while you are self-muted or deafened in a call and the raw
+microphone peak times the microphone boost stays at or above the voice-activation
+threshold (at least 0.02) for about a second (at least three loud samples, at most
+1.3 s apart and at least half of all samples, so clicks and typing do not count),
+the voice dock shows **You’re muted** with an Unmute button, and the overlay shows a red
+**You’re muted** chip on your row. It clears after about 1.2 s of quiet or when you
+unmute, and never shows in push-to-talk mode, where people talk to the room without
+holding the key. The microphone keeps being captured and metered while muted, so
+this only reuses levels the existing status polls read (dock: every 500 ms;
+overlay: each 100 ms snapshot while visible); no audio-callback work is added
+(`voice_cues::MutedSpeech`). Desktop voice reports the raw level while muted, and so do
+the browser's processed send routes; the browser's raw route disables the captured
+track while muted, so the hint does not show there.
 Shortcuts also work before joining voice. Backend speak restrictions remain
 independent and cannot be bypassed by unmuting.
 
