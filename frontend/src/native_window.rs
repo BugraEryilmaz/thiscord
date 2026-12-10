@@ -204,7 +204,15 @@ pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
         }
     }
-    window.show()
+    window.show()?;
+    // First launch: remember the default bounds, so a window maximized right
+    // away still restores maximized.
+    if saved.is_none()
+        && let Some(state) = app.try_state::<Geometry>()
+    {
+        record(&window.as_ref().window(), &state);
+    }
+    Ok(())
 }
 
 /// Saves the main window's placement shortly after the last move or resize, or
@@ -300,7 +308,13 @@ pub fn start(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-open" => restore(app),
-            "tray-quit" => app.exit(0),
+            "tray-quit" => {
+                // Quitting skips CloseRequested; save a move made just before.
+                if let Some(window) = app.get_webview_window("main") {
+                    geometry_changed(&window.as_ref().window(), true);
+                }
+                app.exit(0)
+            }
             _ => {}
         });
     if let Some(icon) = app.default_window_icon() {
