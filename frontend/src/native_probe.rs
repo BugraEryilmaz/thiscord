@@ -415,7 +415,7 @@ mod load {
 
     #[cfg(not(target_os = "windows"))]
     #[derive(Default)]
-    pub struct Sampler;
+    pub struct Sampler {}
 
     #[cfg(not(target_os = "windows"))]
     impl Sampler {
