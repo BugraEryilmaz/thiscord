@@ -21,6 +21,10 @@ directly; the ribbon's channel name opens call controls. Hovering or focusing
 server-hop loss and local transport drops. Intentional control discards are
 excluded; unavailable metrics remain labeled unavailable. Sidebar rosters are available before
 joining through permission-filtered chat socket updates; see [chat.md](chat.md).
+An occupied voice channel shows how many of its `ROOM_CAPACITY` (8) places are
+taken, and **Full** (with a tooltip) at capacity. Clicking or choosing **Join
+voice** for a full channel you are not in says it is full instead of attempting
+the join.
 
 ## Browser voice
 

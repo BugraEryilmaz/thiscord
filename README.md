@@ -101,7 +101,8 @@ channels and friends, **Alt+↑/↓** (with Shift: unread only) moves between ch
 lists every shortcut. Lists use arrow keys, dialogs keep and restore focus, and screen
 readers get landmarks and polite announcements (see [accessibility](docs/accessibility.md)).
 Sidebar controls show immediate hover/focus hints
-outside the scroll area. Visible voice channels show participants before joining;
+outside the scroll area. Visible voice channels show participants (n/8, or Full
+at capacity) before joining;
 clicking a voice channel joins directly while keeping the current text chat open.
 Clicking that channel again opens its voice room without reconnecting.
 Hover **Voice connected** for brief latency, health and drop diagnostics; click

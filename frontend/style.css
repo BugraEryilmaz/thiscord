@@ -224,6 +224,8 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 .channel-item.channel-selected .channel-glyph, .channel-item:hover .channel-glyph { color: color-mix(in srgb, var(--color-muted) 100%, transparent); }
 .channel-badge { flex-shrink: 0; min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--tint-10); color: var(--color-content); font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
 .channel-badge.channel-badge-mention { background: color-mix(in srgb, var(--color-danger) 80%, black); color: #fff; }
+.voice-occupancy { flex-shrink: 0; padding: 0 6px; border-radius: 999px; background: var(--tint-6); color: var(--color-muted); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
+.voice-occupancy.voice-full { background: color-mix(in srgb, var(--color-danger) 22%, transparent); color: color-mix(in srgb, var(--color-danger) 70%, var(--color-content)); text-transform: uppercase; letter-spacing: .02em; }
 .count-bubble { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--color-danger) 80%, black); color: #fff; font-size: 12px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
 
 /* Segmented filters (Friends). */

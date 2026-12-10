@@ -461,8 +461,35 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
     </ul>}
 }
 
+/// People connected to a voice channel of the open server, from its roster.
+pub(super) fn voice_occupancy(ui: Ui, channel: thiscord_shared::ChannelId) -> usize {
+    ui.voice_roster.with(|rosters| {
+        rosters
+            .iter()
+            .find(|r| r.channel_id == channel)
+            .map_or(0, |r| r.members.len())
+    })
+}
+
+/// Whether a voice channel of the open server is at the SFU's room capacity
+/// and you are not already in it, here or on another device (the server hands
+/// your own place over): joining would be refused.
+pub(super) fn voice_full(ui: Ui, channel: thiscord_shared::ChannelId) -> bool {
+    let me = super::groups::me(ui);
+    ui.voice.with(|v| v.channel_id != Some(channel))
+        && ui.voice_roster.with(|rosters| {
+            rosters
+                .iter()
+                .find(|r| r.channel_id == channel)
+                .is_some_and(|r| {
+                    r.members.len() >= thiscord_shared::voice::ROOM_CAPACITY
+                        && !r.members.iter().any(|m| Some(m.account_id) == me)
+                })
+        })
+}
+
 /// Screen-reader name for a sidebar channel: its name, kind, unread count,
-/// mentions and voice connection (the visual badges are not announced).
+/// mentions, occupancy and voice connection (the visual badges are not announced).
 fn channel_label(
     ui: Ui,
     guild: GuildId,
@@ -506,6 +533,21 @@ fn channel_label(
         if mentions > 0 {
             parts.push(crate::i18n::t("mentions you").to_owned());
         }
+    }
+    let people = if voice {
+        voice_occupancy(ui, channel)
+    } else {
+        0
+    };
+    if people >= thiscord_shared::voice::ROOM_CAPACITY {
+        parts.push(crate::i18n::t("Full").to_owned());
+    } else if people > 0 {
+        parts.push(thiscord_frontend::localized_format!(
+            crate::i18n::language(),
+            "{} of {} people",
+            people,
+            thiscord_shared::voice::ROOM_CAPACITY
+        ));
     }
     if voice && ui.voice.with(|v| v.channel_id == Some(channel)) {
         parts.push(crate::i18n::t("Connected").to_owned());
@@ -892,6 +934,7 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
                                 <span class="min-w-0 flex-1 truncate">{name.clone()}</span>
                                 <Show when=move ||ui.sidebar_preferences.get().pinned.contains(&id)><span aria-label=move || crate::i18n::t("Pinned") class="channel-indicator"><Icon kind=Glyph::Pin/></span></Show>
                                 <Show when=move ||super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id })><span aria-label=move || crate::i18n::t("Notifications muted") class="channel-indicator"><Icon kind=Glyph::BellOff/></span></Show>
+                                {move ||(is_voice && voice_occupancy(ui,id)>0).then(||{let people=voice_occupancy(ui,id);let full=people>=thiscord_shared::voice::ROOM_CAPACITY;view!{<span class="voice-occupancy" class:voice-full=full aria-hidden="true" data-tip=move ||if full{crate::i18n::t("This voice channel is full")}else{crate::i18n::t("People in this voice channel")}>{if full{crate::i18n::t("Full").to_owned()}else{format!("{people}/{}",thiscord_shared::voice::ROOM_CAPACITY)}}</span>}})}
                                 {move||if super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id }){None}else{unread.with(|unread|unread.iter().find(|u|u.channel_id==id&&u.count>0).map(|u|(if u.count>=thiscord_shared::chat::UNREAD_COUNT_LIMIT{"999+".into()}else{u.count.to_string()},u.mentions>0)))}.map(|(count,mention)|view!{<span class="channel-badge" class:channel-badge-mention=mention>{count}{mention.then_some(" @")}</span>})}
                             </button>{is_voice.then(||view!{<VoiceRoster ui=ui guild=guild_id channel=id/>})}</li>}
                         }).collect_view()}}</ul>

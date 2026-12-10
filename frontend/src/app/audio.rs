@@ -63,6 +63,11 @@ pub(super) fn join(
         ui.page.set("servers");
         return;
     }
+    // The roster shows the room at capacity: explain instead of failing.
+    if untrack(|| super::servers::voice_full(ui, channel.id)) {
+        ui.status.set("This voice channel is full".into());
+        return;
+    }
     super::friends::end_call(ui);
     join_location(
         ui,
