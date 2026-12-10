@@ -130,7 +130,7 @@ fn main() {
                     native_window::geometry_changed(window, true);
                 }
                 tauri::WindowEvent::Destroyed => {
-                    // Quit from the tray closes without CloseRequested.
+                    // Fallback for exits that skip CloseRequested (tray Quit saves first).
                     native_window::geometry_changed(window, true);
                     thiscord_frontend::audio::diagnostics::event(
                         "window_destroyed",
