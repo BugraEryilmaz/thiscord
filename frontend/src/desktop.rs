@@ -11,6 +11,7 @@ mod native_links;
 mod native_notifications;
 mod native_overlay;
 mod native_performance;
+mod native_probe;
 mod native_remote_audio;
 mod native_screen;
 mod native_shortcuts;
@@ -20,6 +21,7 @@ mod native_update;
 mod native_video_diagnostics;
 mod native_voice;
 mod native_voice_message;
+mod native_voice_report;
 mod native_window;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod system_audio;
@@ -81,6 +83,7 @@ fn main() {
             {
                 eprintln!("{error}");
             }
+            native_voice_report::start(app.handle());
             app.state::<native_audio::AudioState>()
                 .engine
                 .diagnostic_snapshot();
