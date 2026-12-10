@@ -1079,7 +1079,8 @@ mod tests {
             .can_speak = false;
         assert!(!allowed(&room, 1, MediaKind::Camera, Instant::now()).await);
         // Deafen is audio-only: it keeps the viewer's subscriptions.
-        update_voice_state(&room, 1, false, true, &live).await;
+        assert!(update_voice_state(&room, 1, false, true, &live).await);
+        assert!(room.members.read().await[&1].info.deafened);
         assert!(room.members.read().await[&1].views[MediaKind::Camera.view_index(0)].is_some());
     }
 }
