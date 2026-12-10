@@ -175,6 +175,12 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 .composer-hint { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; }
 .composer-length { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; text-align: right; }
 .composer-length.composer-length-over { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-weight: 600; text-align: left; }
+.pins-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 16px; color: color-mix(in srgb, var(--color-content) 85%, var(--color-muted)); font-size: 13px; font-weight: 600; cursor: pointer; }
+.pins-toggle:hover { background: var(--tint-4); }
+.pins-toggle svg { width: 16px; height: 16px; flex-shrink: 0; }
+.pins-toggle > svg { color: var(--brand-ink); }
+.pins-chevron { display: grid; transition: transform .15s ease; }
+.pins-toggle[aria-expanded="false"] .pins-chevron { transform: rotate(180deg); }
 @media (hover: none), (pointer: coarse) { .settings-close span, .mention-popover-hint { display: none; } }
 @media (max-width: 767px) { .pane-header .presence-pill { display: none; } }
 .composer-error { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-size: 14px; }

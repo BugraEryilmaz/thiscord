@@ -430,22 +430,56 @@ pub(super) fn Actions(
         </Show>
     }
 }
+/// Device preference: whether the pinned-messages bar is expanded.
+const PINS_EXPANDED_KEY: &str = "thiscord.pins.expanded";
+
+fn pins_storage() -> Option<web_sys::Storage> {
+    window().local_storage().ok().flatten()
+}
+
+/// Pinned messages behind a one-line "N pinned messages" bar. Collapsed by
+/// default so pins never take a third of the window; the choice is remembered
+/// on this device for every channel.
 #[component]
 pub(super) fn Pins(chat: Chat) -> impl IntoView {
+    let expanded = RwSignal::new(
+        pins_storage()
+            .and_then(|s| s.get_item(PINS_EXPANDED_KEY).ok().flatten())
+            .is_some_and(|value| value == "1"),
+    );
+    let toggle = move |_| {
+        let open = !expanded.get_untracked();
+        expanded.set(open);
+        if let Some(storage) = pins_storage() {
+            let _ = storage.set_item(PINS_EXPANDED_KEY, if open { "1" } else { "0" });
+        }
+    };
+    let count = move || chat.rich.with(|r| r.pins().len());
     view! {
         <Show when=move || !chat.searching.get() && chat.ready.get()
             && chat.permissions.with(|p|p.contains(&Permission::ReadHistory))
             && chat.rich.with(|r|!r.pins_open() || !r.pins().is_empty())>
-            <section class="max-h-[30vh] shrink-0 overflow-y-auto overscroll-contain border-b border-white/10 bg-surface"
-                aria-label=move ||crate::i18n::t("Pinned messages")>
-                <Show when=move ||chat.rich.with(RichChat::pins_loading)>
+            <section class="shrink-0 border-b border-white/10 bg-surface" aria-label=move ||crate::i18n::t("Pinned messages")>
+                <Show when=move ||count() == 0 && chat.rich.with(RichChat::pins_loading)>
                     <p class="px-4 py-2 text-xs text-white/60" role="status">{move ||crate::i18n::t("Loading pinned messages…")}</p>
                 </Show>
                 <Show when=move ||chat.rich.with(|r|!r.pins_open() && !r.pins_loading())>
                     <button class="m-3 rounded px-3 py-2 text-sm text-link hover:bg-white/5" on:click=move |_|chat.load_pins()>{move ||crate::i18n::t("Retry pinned messages")}</button>
                 </Show>
-                <For each=move ||chat.rich.with(|r|r.pins().iter().map(|m|m.id).collect::<Vec<_>>()) key=|id|*id
-                    children=move |id|view!{<PinnedMessage chat id/>}/>
+                <Show when=move ||count() != 0>
+                    <button type="button" class="pins-toggle" aria-expanded=move ||expanded.get().to_string() aria-controls="pinned-messages" on:click=toggle>
+                        <Icon kind=Glyph::Pin/>
+                        <span class="min-w-0 flex-1 truncate text-left">{move ||match count() {
+                            1 => crate::i18n::t("1 pinned message").to_owned(),
+                            n => thiscord_frontend::localized_format!(crate::i18n::language(), "{} pinned messages", n),
+                        }}</span>
+                        <span class="pins-chevron" aria-hidden="true"><Icon kind=Glyph::Chevron/></span>
+                    </button>
+                    <div id="pinned-messages" class="max-h-[30vh] overflow-y-auto overscroll-contain border-t border-white/5" hidden=move ||!expanded.get()>
+                        <For each=move ||chat.rich.with(|r|r.pins().iter().map(|m|m.id).collect::<Vec<_>>()) key=|id|*id
+                            children=move |id|view!{<PinnedMessage chat id/>}/>
+                    </div>
+                </Show>
             </section>
         </Show>
     }.into_any()

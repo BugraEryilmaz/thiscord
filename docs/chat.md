@@ -631,9 +631,11 @@ outside the original ten.
 Message pins are shared channel data, distinct from personal sidebar channel pins.
 Pin changes require ReadHistory, ManageMessages and the current message revision.
 A channel holds at most 50 pins. Pins load automatically with the channel and stay
-fixed above the scrolling history, showing authors, timestamps, Markdown bodies
-and attachment filenames. Multiple pins share a height-limited area so history
-remains usable. Jump controls navigate to the original without dismissing pins;
+fixed above the scrolling history behind a one-line "N pinned messages" bar.
+The bar is a disclosure button with `aria-expanded`; it starts collapsed so pins
+never push history down, and the expanded/collapsed choice is remembered on the
+device for every channel. Expanded, it shows authors, timestamps, Markdown bodies
+and attachment filenames in a height-limited area so history remains usable. Jump controls navigate to the original without dismissing pins;
 moderators can unpin directly there. Empty channels show no pinned area. Search
 temporarily hides the area so its history space contains only matching messages.
 Edits, unpins and deletions update the fixed area through normal socket events;
