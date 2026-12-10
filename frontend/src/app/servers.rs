@@ -24,6 +24,7 @@ pub(super) fn home(ui: Ui) {
 pub(super) fn reset_session(ui: Ui) {
     ui.invites.clear_links();
     home(ui);
+    super::recall::begin_session(ui);
     ui.server_refresh
         .update(|generation| *generation = generation.wrapping_add(1));
 }
@@ -104,6 +105,7 @@ pub(super) async fn refresh(ui: Ui) {
             let joined = guilds.iter().map(|g| g.id).collect();
             super::recall::update(ui, |memory| memory.retain_servers(&joined));
             ui.guilds.set(guilds.clone());
+            super::recall::servers_loaded(ui, &guilds);
             // Selection owns its ViewGuild response while loading. A list is not
             // an access grant and must not restore the previous guild's content.
             if current(ui, selection)
@@ -530,6 +532,8 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
             error.set(String::new());
             if super::dialog::open(&dialog) {
                 ui.invites.pending.set(None);
+                // The invite wins over reopening the last place.
+                super::recall::skip_restore();
                 super::invites::clear_fragment();
             }
         }

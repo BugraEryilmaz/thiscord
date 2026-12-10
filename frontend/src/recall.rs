@@ -1,10 +1,11 @@
 //! Per-account, per-device navigation memory (`docs/navigation.md`): the last
-//! text channel read in each server. Presentation only: the backend still
+//! text channel read in each server and the last place open. Presentation only: the backend still
 //! authorizes every view, so remembered IDs are hints, never access grants.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiscord_shared::{
     ChannelId, GuildId,
+    ids::ConversationId,
     permissions::{Category, Channel, ChannelKind},
 };
 
@@ -18,6 +19,50 @@ pub const SERVER_LIMIT: usize = 256;
 pub struct Memory {
     /// The last text channel opened in each server.
     pub channels: BTreeMap<GuildId, ChannelId>,
+    /// Where the account was last, reopened at launch.
+    #[serde(deserialize_with = "lenient")]
+    pub last: Option<Place>,
+}
+
+/// A value a newer or older client wrote differently loads as `None`
+/// instead of discarding the rest of the memory.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)
+        .ok()
+        .and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// A place the app can reopen at launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Place {
+    Home,
+    /// A server, at its remembered channel.
+    Server {
+        guild: GuildId,
+    },
+    /// A direct message or group conversation.
+    Conversation {
+        conversation: ConversationId,
+    },
+}
+
+/// Where launch reopens: the last place while it is still listed for this
+/// account, otherwise Home, silently.
+pub fn restore(
+    last: Option<Place>,
+    server_listed: impl Fn(GuildId) -> bool,
+    conversation_listed: impl Fn(ConversationId) -> bool,
+) -> Place {
+    match last {
+        Some(Place::Server { guild }) if server_listed(guild) => Place::Server { guild },
+        Some(Place::Conversation { conversation }) if conversation_listed(conversation) => {
+            Place::Conversation { conversation }
+        }
+        _ => Place::Home,
+    }
 }
 
 pub fn storage_key(account: thiscord_shared::AccountId) -> String {
@@ -116,6 +161,43 @@ mod tests {
         // Only voice channels: the empty view stays.
         let voice = vec![channel(1, ChannelKind::Voice, 0)];
         assert!(opening_channel(&voice, &[], &none, Some(id(1))).is_none());
+    }
+
+    #[test]
+    fn restore_reopens_only_places_still_listed() {
+        let (server, conversation) = (
+            Place::Server { guild: id(1) },
+            Place::Conversation {
+                conversation: id(2),
+            },
+        );
+        fn yes<T>(_: T) -> bool {
+            true
+        }
+        fn no<T>(_: T) -> bool {
+            false
+        }
+        assert_eq!(restore(Some(server), yes, no), server);
+        assert_eq!(restore(Some(server), no, yes), Place::Home);
+        assert_eq!(restore(Some(conversation), no, yes), conversation);
+        assert_eq!(restore(Some(conversation), yes, no), Place::Home);
+        assert_eq!(restore(Some(Place::Home), yes, yes), Place::Home);
+        assert_eq!(restore(None, yes, yes), Place::Home);
+        // Stored as tagged JSON; an unknown kind forgets only the place.
+        let memory = Memory {
+            last: Some(conversation),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&memory).unwrap();
+        assert!(text.contains(r#""kind":"conversation""#));
+        assert_eq!(Memory::load(Some(&text)), memory);
+        let other = Memory::load(Some(&format!(
+            r#"{{"channels":{{"{}":"{}"}},"last":{{"kind":"elsewhere"}}}}"#,
+            id::<GuildId>(1),
+            id::<ChannelId>(3)
+        )));
+        assert_eq!(other.last, None);
+        assert_eq!(other.channels.get(&id(1)), Some(&id(3)));
     }
 
     #[test]

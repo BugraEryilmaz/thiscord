@@ -842,6 +842,7 @@ pub fn App() -> impl IntoView {
             restoring.set(Restore::Done);
         });
     }
+    recall::track(ui);
     // Selecting a channel or conversation opens it on phones, unless the app
     // chose it (a server opening at its remembered channel).
     let opened = Memo::new(move |_| {

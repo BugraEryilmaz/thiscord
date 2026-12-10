@@ -22,3 +22,16 @@ highlighted; tapping it opens it. Navigation that names a channel (quick
 switcher channel entries, message links, notification banners) opens that
 channel as before. Memory for at most 256 servers is kept, and servers you left
 are dropped the next time the server list loads.
+
+## Restoring the last place at launch
+
+After sign-in or a restored session, the app reopens where the account last was
+on this device: the last server (at its remembered channel), the last direct or
+group conversation, or Home. The server is reopened once the session's server
+list has loaded and only if it is still listed; a conversation waits for the
+friends snapshot and reopens only while that friend or group is still listed.
+Anything else, or a `ViewGuild` refusal, falls back to Home without an error.
+A pending invite link and anything that navigates before the lists load (your
+own clicks, a notification, a message link, a settings page) win over the
+restore. Phones reopen a server at its channel list, like a rail tap; a
+conversation opens as it does from the list.

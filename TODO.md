@@ -142,6 +142,7 @@ and single-process chat/media enforcement.
 - [x] Create/edit/delete guild HTTP commands, list memberships, join by ID/password and leave.
 - [x] Joined-server rail with circular initials avatars, names on hover, create/join dialogs.
 - [x] Servers open at the last text channel read there (per account, per device; docs/navigation.md).
+- [x] Launch reopens the last server, conversation or Home, falling back silently when access is gone.
 - [x] Custom server icons: upload/replace/remove with ManageGuild, live rail/header/banner updates.
 - [x] Server join-password change/removal in Overview (ManageGuild, revision-checked).
 - [x] Invite links with optional expiry/use limits, revocation and join validation.
