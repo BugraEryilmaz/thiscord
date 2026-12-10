@@ -264,7 +264,7 @@ fn OverlayRow(
             <span class="contents" aria-hidden="true"><crate::avatar::Avatar class="overlay-avatar" name=Signal::derive(name) avatar_id=Signal::derive(move || person.with(|p| p.as_ref().and_then(|p| p.avatar_id)))/></span>
             <span class="overlay-label" aria-hidden="true"><span class="truncate">{name}</span>
                 {move || own_huddle().map(|huddle| view! {
-                    <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span>{huddle_name(huddle)}</span>
+                    <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span><span class="truncate">{huddle_name(huddle)}</span></span>
                 })}
                 // Marks combine: mute/deafen stay visible for people in other huddles.
                 <Show when=move || get(|p| !p.audible || p.soundboard || p.deafened || p.muted || p.speaking)>
