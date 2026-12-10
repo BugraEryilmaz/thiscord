@@ -349,7 +349,7 @@ impl Chat {
             // between an HTTP latest page and concurrent socket updates.
             self.reset();
             self.refresh.update(|generation| *generation += 1);
-            self.status.set("Loading latest messages…".into());
+            self.set_status("Loading latest messages…");
         }
         self.keep.set(None);
         self.settle();
@@ -552,7 +552,7 @@ pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
                         if let Some(chat) = ui.active_chat.get_untracked() {
                             chat.online.set(vec![]);
                             // A planned restart is not an error: say so calmly.
-                            chat.status.set(if calm {
+                            chat.set_status(if calm {
                                 crate::i18n::t("Thiscord is restarting. Reconnecting…").to_owned()
                             } else {
                                 thiscord_frontend::localized_format!(
@@ -824,7 +824,7 @@ fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
             chat.ready.set(true);
             chat.mark_first_unread();
             chat.load_pins();
-            chat.status.set("Connected".into());
+            chat.set_status("Connected");
             chat.read();
         }
         ServerEvent::Message { message, .. } => {

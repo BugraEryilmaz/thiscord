@@ -221,6 +221,13 @@ impl Thread {
     pub(in crate::app) fn forget_downloads(self, message: MessageId) {
         attachments::revoke_message(self, message);
     }
+    /// A connection-state change replaces any transient error at once.
+    pub(in crate::app) fn set_status(self, status: impl Into<String>) {
+        self.notice_serial
+            .set_value(self.notice_serial.get_value().wrapping_add(1));
+        self.notice.set(String::new());
+        self.status.set(status.into());
+    }
     /// A success: no visual status, only a screen-reader announcement. It also
     /// clears a showing error.
     pub(in crate::app) fn done(self, message: &str) {
@@ -587,14 +594,20 @@ impl Composer {
 pub(in crate::app) fn StatusPill(thread: Thread) -> impl IntoView {
     let text = move || {
         let notice = thread.notice.get();
-        if notice.is_empty() {
-            thread.status.get()
+        if !notice.is_empty() {
+            return notice;
+        }
+        // "Connected" is announced by the app-wide socket status; repeating it
+        // here would be read out every time an error clears.
+        let status = thread.status.get();
+        if status == "Connected" {
+            String::new()
         } else {
-            notice
+            status
         }
     };
     view! {
-        <p class="pane-status" class:sr-only=move ||text().is_empty() || text()=="Connected" role="status">{move||crate::i18n::message(text())}</p>
+        <p class="pane-status" class:sr-only=move ||text().is_empty() role="status">{move||crate::i18n::message(text())}</p>
     }
 }
 
