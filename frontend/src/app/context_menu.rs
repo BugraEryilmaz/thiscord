@@ -789,6 +789,9 @@ fn execute(ui: Ui, action: Action) {
                     ui.permission_channel.set(None);
                     ui.moderation_target.set(member);
                     ui.page.set(page);
+                    if page == "servers" {
+                        super::servers::preselect(ui, guild);
+                    }
                 }
                 Err(error) => ui.status.set(error),
             }

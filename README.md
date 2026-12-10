@@ -90,6 +90,8 @@ colours and tags, profile cards and member actions (see
 [member list](docs/chat.md#member-list-and-profile-cards)). Members can set a
 per-server nickname, and role colours tint names in chat, voice and mentions
 ([role colors and nicknames](docs/permissions.md#role-colors-sections-and-nicknames)).
+Servers open at the text channel you last read there, remembered per account on
+each device (see [navigation memory](docs/navigation.md)).
 The UI works from the keyboard: **Ctrl/⌘+K** opens a quick switcher for servers,
 channels and friends, **Alt+↑/↓** (with Shift: unread only) moves between channels,
 **Ctrl+Alt+↑/↓** between servers, **Esc** marks the open channel read and **Ctrl/⌘+/**

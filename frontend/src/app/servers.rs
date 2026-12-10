@@ -101,6 +101,8 @@ pub(super) async fn refresh(ui: Ui) {
     }
     match result {
         Ok(PermissionResponse::Guilds { guilds }) => {
+            let joined = guilds.iter().map(|g| g.id).collect();
+            super::recall::update(ui, |memory| memory.retain_servers(&joined));
             ui.guilds.set(guilds.clone());
             // Selection owns its ViewGuild response while loading. A list is not
             // an access grant and must not restore the previous guild's content.
@@ -201,6 +203,43 @@ pub(super) fn select(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, S
     }
 }
 
+/// Opens the loaded server's remembered text channel, or its first one, unless
+/// a channel is already open (`docs/navigation.md`).
+pub(super) fn preselect(ui: Ui, id: GuildId) {
+    if ui.selected_channel.with_untracked(Option::is_some) {
+        return;
+    }
+    let Some(home) = ui.server.get_untracked().filter(|h| h.guild.id == id) else {
+        return;
+    };
+    let remembered = super::recall::read(ui).channels.get(&id).copied();
+    let channel = ui.sidebar_preferences.with_untracked(|p| {
+        thiscord_frontend::recall::opening_channel(
+            &home.channels,
+            &home.categories,
+            &p.pinned,
+            remembered,
+        )
+        .cloned()
+    });
+    if let Some(channel) = channel {
+        super::recall::preselect(ui, channel);
+    }
+}
+
+/// [`select`] for opening a server without a destination channel (rail,
+/// keyboard, create/join): it opens at the remembered channel.
+pub(super) fn open(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, String>> {
+    let selection = select(ui, id);
+    async move {
+        let opened = selection.await?;
+        if opened {
+            preselect(ui, id);
+        }
+        Ok(opened)
+    }
+}
+
 pub(super) fn navigate(ui: Ui, id: GuildId) {
     // Keep the open conversation/draft and don't restart a pending selection.
     // A failed selection has no loaded view and remains retryable.
@@ -210,7 +249,7 @@ pub(super) fn navigate(ui: Ui, id: GuildId) {
     if !ui.navigation.get_untracked().needs_navigation(id, loaded) {
         return;
     }
-    let selection = select(ui, id);
+    let selection = open(ui, id);
     leptos::task::spawn_local(async move {
         if let Err(error) = selection.await {
             ui.status.set(error);
@@ -556,7 +595,7 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
                     if current(ui, selection)
                         && ui.token.get_untracked() == token
                         && let Some(id) = id
-                        && let Err(message) = select(ui, id).await
+                        && let Err(message) = self::open(ui, id).await
                     {
                         ui.status.set(message);
                     }
@@ -769,6 +808,19 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
                 .is_none_or(|s| !s.channels.iter().any(|c| c.id == channel.id))
         {
             selected.set(None);
+        }
+    });
+    // The server opens at this channel next time (docs/navigation.md).
+    Effect::new(move |_| {
+        let channel = selected.with(|c| {
+            c.as_ref()
+                .filter(|c| c.kind == ChannelKind::Text)
+                .map(|c| c.id)
+        });
+        if let Some(guild) = guild_id.get()
+            && let Some(channel) = channel
+        {
+            super::recall::update(ui, |memory| memory.remember_channel(guild, channel));
         }
     });
     view! {
