@@ -59,20 +59,33 @@ struct Handler {
 struct Moderation {
     own: Option<(u64, bool, bool)>,
 }
+/// What changed since the previous roster. Every server mute/deafen edge is an
+/// audio boundary; only server mute edges (counted by the publication revision)
+/// retire screen and camera, because deafen is audio-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ModerationEdges {
+    audio: bool,
+    publication: bool,
+}
 impl Moderation {
-    fn observe(&mut self, own: &Participant) -> bool {
+    fn observe(&mut self, own: &Participant) -> ModerationEdges {
         let next = (
             own.publication_revision,
             own.server_muted,
             own.server_deafened,
         );
-        let boundary = self.own.is_some_and(|old| old != next);
+        let edges = self
+            .own
+            .map_or(ModerationEdges::default(), |old| ModerationEdges {
+                audio: old != next,
+                publication: (old.0, old.1) != (next.0, next.1),
+            });
         self.own = Some(next);
-        boundary
+        edges
     }
+    /// Screen and camera publishing: server mute blocks it, deafen does not.
     fn can_publish(&self) -> bool {
-        self.own
-            .is_some_and(|(_, muted, deafened)| !muted && !deafened)
+        self.own.is_some_and(|(_, muted, _)| !muted)
     }
     fn deafened(&self) -> bool {
         self.own.is_none_or(|(_, _, deafened)| deafened)
@@ -1375,7 +1388,7 @@ async fn run(
                         attempt.connection.event("voice_media_connected",serde_json::json!({}));
                         if screen_video { app.state::<crate::native_screen::ScreenState>().bind(crate::native_screen::Binding {
                             own_slot, local_epoch: Default::default(), local_visible: Default::default(),
-                            connection: attempt.connection.clone(), video: screen_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish() && !settings.lock().map_err(|_|"Settings unavailable")?.deafened,
+                            connection: attempt.connection.clone(), video: screen_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish(),
                             subscriptions: screen_subscriptions, profiles: screen_profiles, high_profile: Default::default(),
                             layers: screen_layers.then(|| crate::native_screen::LayerBinding::new(low_track.clone())),
                             demand: Default::default(), network_demand: Default::default(),
@@ -1384,7 +1397,7 @@ async fn run(
                         }); }
                         if camera_video { app.state::<crate::native_camera::CameraState>().bind(crate::native_screen::Binding {
                             own_slot, local_epoch: Default::default(), local_visible: Default::default(),
-                            connection: attempt.connection.clone(), video: camera_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish() && !settings.lock().map_err(|_|"Settings unavailable")?.deafened, subscriptions: screen_subscriptions, profiles: false, high_profile: Default::default(), layers: None,
+                            connection: attempt.connection.clone(), video: camera_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish(), subscriptions: screen_subscriptions, profiles: false, high_profile: Default::default(), layers: None,
                             demand: Default::default(), network_demand: Default::default(), force_keyframe: Default::default(), metrics: Default::default(), video_sequence: Default::default(), audio_sequence: Default::default(), audio_timestamp: Default::default(), started: Instant::now(),
                         }); }
                         engine.notify_control(Command::Roster{connection:attempt.connection.clone(),members:roster.clone()})?;
@@ -1536,14 +1549,14 @@ async fn run(
                         roster_compatibility.observe(&members)?;
                         let own = members.iter().find(|m| m.slot == own_slot).ok_or("Missing own participant")?;
                         let changed = moderation.observe(own);
-                        transmit_control.server_restrictions(own.server_muted, own.server_deafened, changed);
-                        let deafened = settings.lock().map_err(|_|"Settings unavailable")?.deafened || moderation.deafened();
-                        let allowed = can_speak && moderation.can_publish() && !deafened;
+                        transmit_control.server_restrictions(own.server_muted, own.server_deafened, changed.audio);
+                        // Deafen is audio-only: own shares and others' video continue.
+                        let allowed = can_speak && moderation.can_publish();
                         let screen = app.state::<crate::native_screen::ScreenState>();
                         let camera = app.state::<crate::native_camera::CameraState>();
-                        shares.publication(&screen, &camera, allowed, changed);
-                        screen.roster(if deafened { &[] } else { &members });
-                        camera.views.roster(if deafened { &[] } else { &members });
+                        shares.publication(&screen, &camera, allowed, changed.publication);
+                        screen.roster(&members);
+                        camera.views.roster(&members);
                         roster = members.iter().filter(|m|m.slot!=own_slot).cloned().collect();
                         engine.notify_control(Command::Roster{connection:attempt.connection.clone(),members:roster.clone()})?;
                         if let Ok(mut s)=status.lock(){s.participants=members;s.own_slot=Some(own_slot);}
@@ -1609,8 +1622,7 @@ async fn run(
                     let heartbeat_connection=attempt.connection.clone();
                     audio_control.start(move||e.command(Command::Keepalive(heartbeat_connection)));
                 }
-                let deafened = self_deafened || moderation.deafened();
-                let allowed = can_speak && moderation.can_publish() && !deafened;
+                let allowed = can_speak && moderation.can_publish();
                 let screen = app.state::<crate::native_screen::ScreenState>();
                 let camera = app.state::<crate::native_camera::CameraState>();
                 shares.publication(&screen, &camera, allowed, false);
@@ -1633,8 +1645,8 @@ async fn run(
                     signaling.send(ClientEvent::State{muted,deafened:self_deafened});
                 }
                 if screen_subscriptions && !signaling.recovering() {
-                    let mut views = if deafened { vec![] } else { app.state::<crate::native_screen::ScreenState>().subscriptions() };
-                    if !deafened { views.extend(camera.views.subscriptions()); }
+                    let mut views = screen.subscriptions();
+                    views.extend(camera.views.subscriptions());
                     if views_sent.due(&views, !views.is_empty(), now) {
                         signaling.send(ClientEvent::ScreenViews { views });
                     }
@@ -1779,7 +1791,7 @@ mod tests {
         let mut state = Moderation::default();
         let control = thiscord_frontend::audio::outgoing::Control::default();
         assert!(!state.can_publish());
-        assert!(!state.observe(&own));
+        assert_eq!(state.observe(&own), ModerationEdges::default());
         assert!(
             state.can_publish(),
             "self microphone mute does not restrict video"
@@ -1787,17 +1799,25 @@ mod tests {
         let previous = control.generation();
         own.publication_revision = 2; // Intermediate restricted roster was lost.
         let boundary = state.observe(&own);
-        assert!(boundary);
-        control.server_restrictions(own.server_muted, own.server_deafened, boundary);
+        assert!(boundary.audio && boundary.publication);
+        control.server_restrictions(own.server_muted, own.server_deafened, boundary.audio);
         assert!(control.generation() > previous);
         assert!(own.muted && !own.deafened);
-        assert!(
-            !state.observe(&own),
+        assert_eq!(
+            state.observe(&own),
+            ModerationEdges::default(),
             "periodic rosters must not retire new capture"
         );
+        // Server deafen is an audio boundary only; screen and camera continue.
         own.server_deafened = true;
-        assert!(state.observe(&own));
-        assert!(!state.can_publish() && state.deafened());
+        let edges = state.observe(&own);
+        assert!(edges.audio && !edges.publication);
+        assert!(state.can_publish() && state.deafened());
+        own.server_muted = true;
+        own.publication_revision = 3;
+        let edges = state.observe(&own);
+        assert!(edges.audio && edges.publication);
+        assert!(!state.can_publish());
     }
 
     #[test]
@@ -1819,7 +1839,7 @@ mod tests {
                             "deafened":false, "can_speak":true
                         }))
                         .unwrap();
-                        assert!(!moderation.observe(&own));
+                        assert_eq!(moderation.observe(&own), ModerationEdges::default());
                         let mut events = Vec::new();
                         // The previous publication used this same audio/layer shape.
                         shares.send_changes(
@@ -1834,14 +1854,24 @@ mod tests {
                             own.server_muted = true;
                             own.publication_revision = 1;
                             let changed = moderation.observe(&own);
-                            assert!(changed);
-                            shares.publication(&screen, &camera, moderation.can_publish(), changed);
+                            assert!(changed.publication);
+                            shares.publication(
+                                &screen,
+                                &camera,
+                                moderation.can_publish(),
+                                changed.publication,
+                            );
                         }
                         own.server_muted = false;
                         own.publication_revision = 2;
                         let changed = moderation.observe(&own);
-                        assert!(changed);
-                        shares.publication(&screen, &camera, moderation.can_publish(), changed);
+                        assert!(changed.publication);
+                        shares.publication(
+                            &screen,
+                            &camera,
+                            moderation.can_publish(),
+                            changed.publication,
+                        );
                         assert!(events.is_empty(), "a boundary does not start a publication");
                         assert_eq!(screen.sharing(), (false, false));
                         assert!(!camera.active());
@@ -1856,8 +1886,17 @@ mod tests {
                         };
                         let current_camera = if restart { true } else { camera.active() };
                         let changed = moderation.observe(&own);
-                        assert!(!changed, "a repeated roster is not a new boundary");
-                        shares.publication(&screen, &camera, moderation.can_publish(), changed);
+                        assert_eq!(
+                            changed,
+                            ModerationEdges::default(),
+                            "a repeated roster is not a new boundary"
+                        );
+                        shares.publication(
+                            &screen,
+                            &camera,
+                            moderation.can_publish(),
+                            changed.publication,
+                        );
                         shares.send_changes(
                             current_screen,
                             Some(current_camera),

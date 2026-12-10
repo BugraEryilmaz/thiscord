@@ -441,7 +441,9 @@ native platform runtime acceptance remains a separate check.
 
 Screen and system-audio publishing currently require `Speak` in addition to
 `ViewChannel`/`JoinVoice`. Microphone mute does not mute an explicitly active
-screen share. Deafen stops publishing and blocks reception. See
+screen share. Deafen is audio-only: it silences the microphone and all received
+audio but never stops screen, system-audio or camera publishing, or received
+video. See
 [screen-sharing.md](screen-sharing.md) for the media state and revocation rules.
 
 ## Server moderation
@@ -647,14 +649,18 @@ override configuration through that endpoint.
 **Moderation** includes server mute (MuteMembers), server deafen (DeafenMembers)
 and move (MoveMembers), each restricted to lower-ranked members. Server mute
 blocks all media publication, including screen/system audio/camera to prevent a
-publication bypass; reception remains available. Server deafen blocks both
-publication and reception. Persistent server flags are separate from self flags:
+publication bypass; reception remains available. Server deafen is audio-only, like
+self deafen: it blocks the microphone and all audio reception (voices, shared
+audio, soundboard) but leaves screen shares, cameras and received video running.
+Persistent server flags are separate from self flags:
 a client cannot clear a server restriction, and a moderator release does not clear
 self mute/deafen or restart stopped shares. A persistent monotonic publication
-revision records each server mute/deafen edge, including ownership-transfer
-releases. SFU refresh and native capture consume that revision even when both
-restriction and release commit before they observe a roster. Existing screen and
-camera sessions are retired; release allows only an explicit new start. Native
+revision records each server mute edge, including ownership-transfer releases;
+server deafen edges do not advance it. SFU refresh and native capture consume that
+revision even when both restriction and release commit before they observe a
+roster. Existing screen and camera sessions are retired; release allows only an
+explicit new start. Every server mute or deafen edge is still a microphone and
+receive-audio boundary. Native
 microphone admission and playback also consume server restrictions independently
 of saved self controls. Media generations fence both ingress
 and queued egress across the commit. Sidebar and overlay use the combined flags.

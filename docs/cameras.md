@@ -26,7 +26,8 @@ or keyboard-focus any avatar to see all viewers' names for that stream. These
 overlays use no extra layout space and work in fullscreen. Self-preview does not
 count as a viewer. The backend
 derives camera and screen audiences separately from authorized, live subscriptions;
-hiding, deafening, disconnecting, expiry or permission loss removes the viewer.
+hiding, disconnecting, expiry or permission loss removes the viewer. Deafen is
+audio-only: a deafened viewer keeps watching and stays listed.
 Presence updates arrive with the call roster, normally within one to two seconds;
 abandoned subscriptions expire after three seconds. Viewer lists are only sent
 inside the connected call, not in the outside-call sidebar roster.
@@ -97,7 +98,10 @@ so a returning viewer's demand reaches the encoder without a polling delay.
 Camera tracks have separate publisher/relay SSRCs, publication epochs, viewer
 leases, recovery feedback and bounded SFU egress queues. Speak permission grants
 camera publication. Both ingress and egress check current access, membership,
-deafen state and publication state. Screen audio only follows screen subscriptions.
+Speak, server mute and publication state. Deafen (self or server) never stops,
+blocks or hides cameras in either direction; you can turn your camera on while
+deafened. Screen audio only follows screen subscriptions and is withheld from
+deafened viewers.
 The wire adds camera_active/camera_epoch and camera_video capability metadata;
 old rosters/offers default these to off. Video subscription/feedback kinds default
 to screen_video, omitted when serializing screen messages for compatibility.
@@ -140,7 +144,7 @@ profiles are removed before negotiation, avoiding the transport library's MIME-o
 fallback. An unsupported camera offer fails with an error instead of publishing
 video that the receiver cannot decode.
 
-Capture stops on deafen, leaving, switching calls, disconnect/replacement, logout,
+Capture stops on leaving, switching calls, disconnect/replacement, logout,
 window destruction, lost device or expired UI lease. Cancellation stops acquired
 tracks even during negotiation; permission requests that complete after cancellation
 immediately release their tracks. Initial connection has a ten-second deadline and
@@ -214,8 +218,8 @@ label and, on phones and tablets while the camera is on, flips between front and
 back cameras (for the rest of that call, until another camera is chosen); switching
 replaces the track without a new camera epoch or renegotiation. Your own tile shows a local
 preview. A blocked, missing or busy camera shows an error and leaves voice running.
-Deafen, server mute/deafen, lost Speak permission, an ended track, leaving and
-reconnecting stop the camera; it is never restarted automatically.
+Server mute, lost Speak permission, an ended track, leaving and reconnecting
+stop the camera (deafen does not); it is never restarted automatically.
 
 Receiving cameras uses the same grid players and viewing demand as screens. Phone
 browsers (iOS Safari, Android Chrome) can publish and watch cameras; Firefox,

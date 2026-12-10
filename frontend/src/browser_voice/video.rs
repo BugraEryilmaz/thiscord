@@ -336,8 +336,11 @@ fn blocked(call: &Call, kind: MediaKind) -> Option<&'static str> {
     let Some(own) = live.own() else {
         return Some("Join voice first, then try again.");
     };
-    if !own.can_speak || own.server_muted || own.is_deafened() || super::settings().deafened {
-        return Some("You can’t share in this call while deafened or without Speak permission.");
+    // Deafen is audio-only and never blocks screen or camera publishing.
+    if !own.can_speak || own.server_muted {
+        return Some(
+            "You can’t share in this call while server-muted or without Speak permission.",
+        );
     }
     let index = sender_index(kind)?;
     if live.media.senders[index].is_none() {
@@ -490,7 +493,7 @@ async fn publish(origin: Option<Rc<Call>>, kind: MediaKind, stream: MediaStream,
             .await
             .is_ok();
     }
-    // The call may have ended, changed attempt or been deafened meanwhile.
+    // The call may have ended, changed attempt or lost permission meanwhile.
     let current = super::current().is_some_and(|c| c.id == call.id)
         && call
             .live
@@ -903,7 +906,7 @@ pub(super) fn tick(call: &Call, stats: Option<InboundVideo>) {
             MediaKind::Camera => call.publishing.borrow().camera.is_some(),
             _ => call.publishing.borrow().screen.is_some(),
         };
-        // Deafen, server mute/deafen or lost Speak stop local capture too.
+        // Server mute or lost Speak stop local capture too; deafen does not.
         if publishing && blocked(call, kind).is_some() {
             stop(call, kind, true);
         }

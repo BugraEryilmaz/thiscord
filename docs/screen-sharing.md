@@ -86,8 +86,11 @@ playing. Moves and focus changes are announced to screen readers.
 System audio captures all other applications, even for a single-window share.
 It excludes Thiscord's process tree on Windows and Linux and Thiscord's own
 process on macOS (see [platform backends](#platform-backends)). Microphone mute/PTT affects only the
-microphone. Stop sharing stops screen and shared audio. Deafen also stops local
-screen/camera publication and received media. Use a participant's right-click
+microphone. Stop sharing stops screen and shared audio. Deafen is audio-only: it
+never stops, pauses or blocks your own screen share (video and its system audio)
+or camera, and you can start them while deafened. While deafened you keep
+seeing others' screens and cameras, but their shared audio is silent until you
+undeafen. Use a participant's right-click
 menu (sidebar, or a tile's **Stream options**) for separate voice and **Stream
 audio** volume/mute.
 Both levels persist locally per guild/account; shared audio defaults to 100%
@@ -362,8 +365,8 @@ GStreamer plugins. Building needs `libgstreamer1.0-dev`,
   The observer wakes the player directly, both ways, and reconnecting after a
   visibility change skips the one-second backoff kept for failed attempts and
   leases the desktop ended,
-  while screen tiles stay subscribed for their shared audio. Replacement viewers have distinct leases. Roster/epoch,
-  deafen and connection changes revoke forwarding and close the local peer;
+  while screen tiles stay subscribed for their shared audio. Replacement viewers have distinct leases. Roster/epoch
+  and connection changes revoke forwarding and close the local peer;
   pending work checks its lease and arrival deadline. Negotiations are bounded.
   No images, video or SDP are recorded/logged. A browser preview without Tauri
   cannot join this native presentation bridge.
@@ -397,7 +400,9 @@ and both are re-sent after a signaling resume.
 Each entry binds a room slot, account ID and share epoch to a receiver bitrate
 budget. The server ignores stale identities/epochs and self-subscriptions;
 invalid bounds or duplicate slots reject signaling. Views expire after three
-seconds without renewal. Deafen clears subscriptions. Every new share has a new
+seconds without renewal. Deafen keeps subscriptions: a deafened viewer still
+receives screen video and cameras, and the SFU withholds only shared audio (and
+voices) until undeafen. Every new share has a new
 epoch, including stop/start without leaving voice. Legacy clients can still use
 microphone voice; publishing and viewing screens require updated clients. New clients
 require a subscription-capable server to publish.
@@ -576,7 +581,7 @@ surfaces.
 Low-layer input has its own FPS admission and never blocks primary queue admission.
 No raw readback or software fallback is introduced. A zero/expired low target drops
 its MFT and processor; the worker remains idle until renewed demand. Hardware unable
-to create the second session fails the share explicitly. Stop, deafen, disconnection,
+to create the second session fails the share explicitly. Stop, disconnection,
 source closure and worker failure stop and join both encoders and the audio worker.
 
 The SFU selects exactly one layer per viewer before egress admission, retaining the
@@ -698,7 +703,7 @@ Speak also grants screen/system-audio publishing in this first version. There
 is no separate screen-sharing permission/editor yet. Explicit `screen` signaling
 state gates both publisher ingress and receiver egress. Queued packets are
 checked against the current publisher identity, share state, receiver deafen
-state, viewer subscription/lease and access epoch, including slot reuse. Voice uses mutation-only packet
+state (shared audio only), viewer subscription/lease and access epoch, including slot reuse. Voice uses mutation-only packet
 admission/draining: ordinary database authorization checks do not hold the chat
 gate or stall media. Access-changing commits invalidate queued media and require
 fresh authorization, with conservative voice revocation. Transport writes hold
@@ -731,7 +736,7 @@ The version-1 voice offer adds `screen_video`, `screen_feedback` and
 into feedback/diagnostic and subscription events in its answer only when the
 server advertises support. Older clients never receive new event variants.
 Screen publishing requires subscription support. Feedback checks
-current membership/access generation, deafen, publisher Speak/sharing state and
+current membership/access generation, publisher Speak/sharing state and
 stream epoch, and coalesces requests across viewers.
 Participant snapshots add `sharing_screen` and `sharing_audio`, both defaulting
 to false, and a `screen_epoch` identifying each share incarnation. The SFU
@@ -765,7 +770,11 @@ hardware, and Linux system-audio samples (WSL's PipeWire graph does not run).
 Automated checks cover codec/RTP round trips and loss, bounded malformed input,
 wire compatibility, capture cancellation state, and real-peer SFU video/audio
 forwarding, isolation, viewer subscription/unsubscribe, lease expiry, adaptive
-budget bounds, stop/restart, mute/deafen and permission revocation.
+budget bounds, stop/restart, mute/deafen and permission revocation. The deafen
+suite (`backend/tests/voice/deafen.rs`) checks that self and server deafen keep
+screen video, shared audio and camera publishing, that deafened viewers keep
+video but not shared audio until undeafen, and that server mute and lost Speak
+still stop shares.
 CI runs portable codec tests and native compilation on all three hosts.
 
 The Windows synthetic GPU check `cargo run -p thiscord-frontend --example
@@ -1127,7 +1136,7 @@ Publishing:
   The browser's congestion control (transport-cc) and the SFU's measured limits
   still apply. Keyframes come from the browser answering the SFU's RTCP PLI.
 - Sharing stops on **Stop sharing**, the browser's own stop control or a closed
-  source (the track ends), deafen, server mute/deafen, lost Speak permission,
+  source (the track ends), server mute, lost Speak permission,
   leaving, moving, reconnecting (a new media session never restarts a share) and
   page hide. Stopping replaces both senders' tracks with `null`, stops the
   captured tracks and sends `Screen { active: false }`.

@@ -35,22 +35,14 @@ pub(super) fn browser_voice(ui: Ui) -> bool {
 pub(super) fn voice_available(ui: Ui) -> bool {
     desktop() || ui.audio_control.is_remote() || browser_voice(ui)
 }
+/// Screen and camera publishing. Deafen is audio-only and never blocks it.
 pub(super) fn media_publish_allowed(ui: Ui) -> bool {
     let voice = ui.voice.get();
     voice.connected
-        && !ui.audio.get().deafened
-        && voice.participants.iter().any(|m| {
-            Some(m.slot) == voice.own_slot && m.can_speak && !m.server_muted && !m.is_deafened()
-        })
-}
-pub(super) fn media_deafened(ui: Ui) -> bool {
-    ui.audio.get().deafened
-        || ui.voice.with(|voice| {
-            voice
-                .participants
-                .iter()
-                .any(|m| Some(m.slot) == voice.own_slot && m.server_deafened)
-        })
+        && voice
+            .participants
+            .iter()
+            .any(|m| Some(m.slot) == voice.own_slot && m.can_speak && !m.server_muted)
 }
 
 #[derive(Clone)]

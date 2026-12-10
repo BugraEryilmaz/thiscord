@@ -497,7 +497,10 @@ shortcuts; see [Browser voice](#browser-voice).
 The voice bar, global shortcuts and overlay toggle the same native preferences.
 Device/processing saves preserve the current native mute/deafen values, and the
 main view polls them so out-of-focus actions appear on return. Deafen blocks both
-capture transmission and playback; undeafening preserves your manual mute choice.
+microphone transmission and all playback (voices, screen-share audio, soundboard);
+undeafening preserves your manual mute choice. Deafen is audio-only: your screen
+share (with its system audio) and camera keep publishing, and others' screens and
+cameras stay visible ([screen-sharing.md](screen-sharing.md)).
 Shortcuts also work before joining voice. Backend speak restrictions remain
 independent and cannot be bypassed by unmuting.
 
@@ -1410,7 +1413,8 @@ if that endpoint subsequently reauthorizes. Screen identity, share epoch, viewer
 lease and ingress timestamp checks also reject stale subscriptions and packets.
 No media permit survives a pending transport poll. Each receiver gets only its
 channel's streams; own audio is not looped back. Self mute/deafen is enforced by
-the SFU. This assumes a single backend process.
+the SFU; deafen withholds voices and shared audio from the listener and silences
+its microphone, but never screen video, cameras or its own shares. This assumes a single backend process.
 
 After negotiation, transient signaling failures recover independently of media.
 The native signaling worker drops only the failed WebSocket and sends authenticated
@@ -1753,9 +1757,11 @@ revocation and enforce guild roles/hierarchy; see [permissions.md](permissions.m
 
 Server mute/deafen are persisted independently of the user's self settings and
 revalidated through the same access generation as other guild changes. Server mute
-blocks all outgoing media; server deafen also blocks all reception. Queued media
+blocks all outgoing media and stops screen and camera shares. Server deafen, like
+self deafen, is audio-only: it blocks the microphone and all audio reception but
+leaves screen shares, cameras and received video running. Queued media
 cannot cross the restriction boundary, and releasing either flag does not unmute
-or undeafen a user who chose those settings. Shares stopped by moderation need
+or undeafen a user who chose those settings. Shares stopped by server mute need
 an explicit restart. Combined flags appear in the sidebar and overlay.
 
 Moderator moves fence and close the old transport. The desktop reconnects to the

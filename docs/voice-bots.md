@@ -92,7 +92,8 @@ shares through the normal SFU viewer subscriptions. It appears in the publisher'
 viewer list and renews leases every 500 ms. It receives H.264 over DTLS-SRTP,
 reassembles and software-decodes complete video frames with OpenH264, then discards
 the pixels. Nothing is recorded or sent through HTTP/signaling except counters.
-Deafen ends viewing and shared-audio reception; un-deafen resumes current streams.
+Deafen ends shared-audio reception; viewing continues, as for people. Un-deafen
+resumes shared audio.
 Mute only stops the bot's microphone.
 
 Video receive work uses a separate bounded worker per bot so it cannot block the

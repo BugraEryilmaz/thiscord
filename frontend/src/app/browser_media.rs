@@ -73,7 +73,7 @@ pub(super) fn BrowserScreenControls(ui: Ui) -> impl IntoView {
         <div class="screen-control" aria-label=move || crate::i18n::t("Screen sharing")>
             <Show when=move ||video::state().screen fallback=move ||view!{
                 <button class="icon-button voice-action" aria-label=move || crate::i18n::t("Share screen")
-                    data-tip=move ||if !supported {crate::i18n::t("Screen sharing isn't supported in this browser")} else if !super::audio::media_publish_allowed(ui) {crate::i18n::t("Undeafen to share")} else {crate::i18n::t("Share screen")}
+                    data-tip=move ||if !supported {crate::i18n::t("Screen sharing isn't supported in this browser")} else if !super::audio::media_publish_allowed(ui) {crate::i18n::t("You can’t share in this call while server-muted or without Speak permission.")} else {crate::i18n::t("Share screen")}
                     disabled=move ||supported && (!super::audio::media_publish_allowed(ui) || busy.get()) on:click=choose><Icon kind=Glyph::Screen/></button>
             }>
                 <button class="icon-button voice-action share-stop" aria-label=move || crate::i18n::t("Stop sharing") data-tip=move || crate::i18n::t("Stop sharing") on:click=move |_|video::stop_screen()><Icon kind=Glyph::Screen/><span class="share-stop-dot"></span></button>
@@ -167,7 +167,7 @@ pub(super) fn BrowserCameraControls(ui: Ui) -> impl IntoView {
     view! {
         <button class="icon-button voice-action" class:active=active disabled=move ||busy.get() || (!active() && !super::audio::media_publish_allowed(ui))
             aria-label=move ||crate::i18n::t("Camera")
-            data-tip=move ||if active(){crate::i18n::t("Turn camera off")}else if !super::audio::media_publish_allowed(ui){crate::i18n::t("Undeafen to share")}else{crate::i18n::t("Turn camera on")} aria-pressed=move ||active().to_string() on:click=toggle>
+            data-tip=move ||if active(){crate::i18n::t("Turn camera off")}else if !super::audio::media_publish_allowed(ui){crate::i18n::t("You can’t share in this call while server-muted or without Speak permission.")}else{crate::i18n::t("Turn camera on")} aria-pressed=move ||active().to_string() on:click=toggle>
             {move ||view!{<Icon kind=if active(){Glyph::Camera}else{Glyph::CameraOff}/>}}
         </button>
         <super::camera_select::CameraMenu ui=ui flip=flip/>

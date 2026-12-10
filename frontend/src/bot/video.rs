@@ -115,7 +115,8 @@ impl Receiver {
         let mut state = self.state.lock().unwrap();
         let mut desired: Vec<_> = members
             .iter()
-            .filter(|m| m.account_id != id && !settings.deafened)
+            // Deafen is audio-only: a deafened bot keeps watching (docs/screen-sharing.md).
+            .filter(|m| m.account_id != id)
             .flat_map(|m| {
                 [MediaKind::ScreenVideo, MediaKind::Camera]
                     .into_iter()
@@ -499,7 +500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscriptions_fence_epochs_owners_deafen_and_roster_order() {
+    async fn subscriptions_fence_epochs_owners_and_roster_order_not_deafen() {
         let id: AccountId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
         let owner: AccountId = "00000000-0000-0000-0000-000000000002".parse().unwrap();
         let mut member: Participant = serde_json::from_value(serde_json::json!({
@@ -551,7 +552,7 @@ mod tests {
                 ..settings
             },
         );
-        assert!(receiver.state.lock().unwrap().streams.is_empty());
+        assert_eq!(receiver.state.lock().unwrap().streams.len(), 1);
         let state = receiver.state.clone();
         drop(receiver);
         assert!(!state.lock().unwrap().active);

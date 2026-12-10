@@ -759,14 +759,17 @@ async fn audio(peer: &mut Peer, generation: u64, primary: &[u8], history: &[u8],
         .await
         .unwrap();
 }
-async fn moderation_roster(peer: &mut Peer, revision: u64) -> voice::Participant {
+async fn moderation_roster(
+    peer: &mut Peer,
+    ready: impl Fn(&voice::Participant) -> bool,
+) -> voice::Participant {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             match event(&mut peer.socket).await {
                 ServerEvent::Participants { members } => {
                     if let Some(own) = members
                         .into_iter()
-                        .find(|m| m.slot == peer.slot && m.publication_revision >= revision)
+                        .find(|m| m.slot == peer.slot && ready(m))
                     {
                         return own;
                     }
@@ -822,8 +825,18 @@ async fn moderator_boundaries_reject_encrypted_restricted_red_and_dred_history()
                 StatusCode::OK,
             )
             .await;
-            let revision = if action == "set_server_mute" { 1 } else { 3 };
-            let own = moderation_roster(&mut target, revision).await;
+            // Only server mute edges advance the publication revision; server
+            // deafen is an audio-only boundary.
+            let revision = if action == "set_server_mute" { 1 } else { 2 };
+            let own = moderation_roster(&mut target, |m| {
+                if action == "set_server_mute" {
+                    m.server_muted
+                } else {
+                    m.server_deafened
+                }
+            })
+            .await;
+            assert_eq!(own.publication_revision, revision);
             refresh(&mut source, own.microphone_epoch).await;
             refresh(&mut target, own.microphone_epoch).await;
             let mut restricted = None;
@@ -858,7 +871,9 @@ async fn moderator_boundaries_reject_encrypted_restricted_red_and_dred_history()
                 StatusCode::OK,
             )
             .await;
-            let own = moderation_roster(&mut target, revision + 1).await;
+            let own =
+                moderation_roster(&mut target, |m| !m.server_muted && !m.server_deafened).await;
+            assert_eq!(own.publication_revision, 2);
             // Fresh outer RTP timestamps still contain history from restriction.
             // Neither direction may open before the matching refresh proof.
             audio(&mut source, old_source, &restricted, history, red_enabled).await;
@@ -927,27 +942,42 @@ async fn coalesced_committed_moderation_retires_screen_and_camera_until_explicit
             break;
         }
     }
+    #[derive(QueryableByName)]
+    struct Revision {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        publication_revision: i64,
+    }
     // No await on this current-thread runtime: two separate committed changes
     // precede any socket revalidation. The final HTTP no-op wakes access checks.
     let mut c = room._db.pool.get().unwrap();
-    for restricted in [true, false] {
-        c.transaction::<_,diesel::result::Error,_>(|c| {
-            diesel::sql_query("SELECT id FROM guilds WHERE id=$1::uuid FOR UPDATE").bind::<Text,_>(room.guild.as_str().unwrap()).execute(c)?;
-            diesel::sql_query("INSERT INTO guild_moderation(guild_id,account_id,server_deafened) VALUES($1::uuid,$2::uuid,$3::boolean) ON CONFLICT(guild_id,account_id) DO UPDATE SET server_deafened=EXCLUDED.server_deafened")
-                .bind::<Text,_>(room.guild.as_str().unwrap()).bind::<Text,_>(room.listener_id.to_string()).bind::<Text,_>(restricted.to_string()).execute(c)?;
-            Ok(())
-        }).unwrap();
+    for column in ["server_deafened", "server_muted"] {
+        for restricted in [true, false] {
+            c.transaction::<_,diesel::result::Error,_>(|c| {
+                diesel::sql_query("SELECT id FROM guilds WHERE id=$1::uuid FOR UPDATE").bind::<Text,_>(room.guild.as_str().unwrap()).execute(c)?;
+                diesel::sql_query(format!("INSERT INTO guild_moderation(guild_id,account_id,{column}) VALUES($1::uuid,$2::uuid,$3::boolean) ON CONFLICT(guild_id,account_id) DO UPDATE SET {column}=EXCLUDED.{column}"))
+                    .bind::<Text,_>(room.guild.as_str().unwrap()).bind::<Text,_>(room.listener_id.to_string()).bind::<Text,_>(restricted.to_string()).execute(c)?;
+                Ok(())
+            }).unwrap();
+        }
+        // Server deafen is audio-only, so its edges never retire publications.
+        let revision = diesel::sql_query("SELECT publication_revision FROM guild_moderation WHERE guild_id=$1::uuid AND account_id=$2::uuid")
+            .bind::<Text, _>(room.guild.as_str().unwrap())
+            .bind::<Text, _>(room.listener_id.to_string())
+            .get_result::<Revision>(&mut c)
+            .unwrap()
+            .publication_revision;
+        assert_eq!(revision, if column == "server_muted" { 2 } else { 0 });
     }
     drop(c);
     change(
         &room.app,
         &room.owner,
         &mut room.state,
-        json!({"action":"set_server_deafen","account_id":room.listener_id,"deafened":false}),
+        json!({"action":"set_server_mute","account_id":room.listener_id,"muted":false}),
         StatusCode::OK,
     )
     .await;
-    let own = moderation_roster(&mut target, 2).await;
+    let own = moderation_roster(&mut target, |m| m.publication_revision >= 2).await;
     assert_eq!(
         own.publication_revision, 2,
         "no-op must not create another edge"
@@ -963,7 +993,7 @@ async fn coalesced_committed_moderation_retires_screen_and_camera_until_explicit
     )
     .await;
     still_connected(&mut target.socket).await;
-    let still = moderation_roster(&mut target, 2).await;
+    let still = moderation_roster(&mut target, |m| m.publication_revision >= 2).await;
     assert!(!still.sharing_screen && !still.camera_active);
     send(
         &mut target.socket,
@@ -976,7 +1006,7 @@ async fn coalesced_committed_moderation_retires_screen_and_camera_until_explicit
     .await;
     send(&mut target.socket, ClientEvent::Camera { active: true }).await;
     loop {
-        let next = moderation_roster(&mut target, 2).await;
+        let next = moderation_roster(&mut target, |m| m.publication_revision >= 2).await;
         if next.sharing_screen && next.camera_active {
             assert!(next.screen_epoch > own.screen_epoch && next.camera_epoch > own.camera_epoch);
             break;

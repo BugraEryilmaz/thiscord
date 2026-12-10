@@ -240,25 +240,30 @@ impl VoiceAccess {
             {
                 return Err(Failure::Forbidden);
             }
-            let moderation_changed = member.info.publication_revision != info.publication_revision
-                || member.info.server_muted != info.server_muted
-                || member.info.server_deafened != info.server_deafened;
+            // The revision advances only on server mute edges. Server deafen is
+            // an audio boundary and leaves screen and camera publishing alone.
+            let publication_changed = member.info.publication_revision != info.publication_revision
+                || member.info.server_muted != info.server_muted;
+            let moderation_changed =
+                publication_changed || member.info.server_deafened != info.server_deafened;
             if moderation_changed {
                 if !red::moderation_boundary(room, member) {
                     return Err(Failure::Forbidden);
                 }
-                member.screen_started = Instant::now();
-                member.camera_started = Instant::now();
                 member.info.server_muted = info.server_muted;
                 member.info.server_deafened = info.server_deafened;
                 member.info.publication_revision = info.publication_revision;
+                room.changed.send_replace(());
+            }
+            if publication_changed {
+                member.screen_started = Instant::now();
+                member.camera_started = Instant::now();
                 // Even a restrict/release pair unseen by this connection retires
                 // existing publications. Release requires an explicit new start.
                 member.views = [None; ROOM_CAPACITY * 2];
                 member.info.sharing_screen = false;
                 member.info.sharing_audio = false;
                 member.info.camera_active = false;
-                room.changed.send_replace(());
             }
             member.info.username = info.username;
             member.info.display_name = info.display_name;
@@ -730,12 +735,13 @@ fn media_ssrc(index: usize) -> u32 {
     let (kind, slot) = MediaKind::from_track(index).expect("negotiated track index");
     kind.relay_ssrc(slot)
 }
+/// Deafen silences the microphone only; screen, system audio and camera keep
+/// publishing. Server mute and Speak still stop every kind.
 fn may_publish(info: &Participant, kind: MediaKind) -> bool {
     info.can_speak
-        && !info.is_deafened()
         && !info.server_muted
         && match kind {
-            MediaKind::Microphone => !info.is_muted(),
+            MediaKind::Microphone => !info.is_muted() && !info.is_deafened(),
             MediaKind::ScreenVideo => info.sharing_screen,
             MediaKind::Camera => info.camera_active,
             MediaKind::SystemAudio => info.sharing_screen && info.sharing_audio,
@@ -794,12 +800,6 @@ async fn update_voice_state(
         }
         member.info.muted = muted;
         member.info.deafened = deafened;
-        if deafened {
-            member.views = [None; ROOM_CAPACITY * 2];
-            member.info.camera_active = false;
-            member.info.sharing_screen = false;
-            member.info.sharing_audio = false;
-        }
         return true;
     }
     false
@@ -817,10 +817,7 @@ async fn update_screen_state(
     }
     let member = members.get_mut(&slot).ok_or(())?;
     if active
-        && (!member.info.can_speak
-            || member.info.is_deafened()
-            || member.info.server_muted
-            || !member.subscriptions_enabled)
+        && (!member.info.can_speak || member.info.server_muted || !member.subscriptions_enabled)
     {
         return Err(());
     }
@@ -934,7 +931,6 @@ async fn handle_signal(
             if !owner.load(Ordering::Acquire)
                 || (active
                     && (!member.info.can_speak
-                        || member.info.is_deafened()
                         || member.info.server_muted
                         || !member.subscriptions_enabled))
             {
@@ -1014,7 +1010,7 @@ async fn request_keyframe(
     if viewer == publisher
         || !members
             .get(&viewer)
-            .is_some_and(|m| m.active.load(Ordering::Acquire) && !m.info.is_deafened())
+            .is_some_and(|m| m.active.load(Ordering::Acquire))
     {
         return;
     }
@@ -2448,7 +2444,7 @@ mod send_tests {
     }
 
     #[tokio::test]
-    async fn keyframe_feedback_checks_membership_epoch_deafen_speak_and_coalescing() {
+    async fn keyframe_feedback_checks_membership_epoch_speak_and_coalescing() {
         let room = Room::default();
         let connection_access = access::Access::new();
         let epoch = connection_access.snapshot().unwrap();
@@ -2557,23 +2553,7 @@ mod send_tests {
             .unwrap()
             .info
             .deafened = true;
-        request_keyframe(
-            &room,
-            0,
-            1,
-            MediaKind::ScreenVideo,
-            7,
-            &AtomicBool::new(true),
-        )
-        .await;
-        assert!(receivers[1].try_recv().is_err());
-        room.members
-            .write()
-            .await
-            .get_mut(&0)
-            .unwrap()
-            .info
-            .deafened = false;
+        // A deafened viewer still watches, so its recovery requests still count.
         request_keyframe(
             &room,
             0,
@@ -2587,6 +2567,13 @@ mod send_tests {
             receivers[1].try_recv().unwrap(),
             (MediaKind::ScreenVideo, 7, None)
         );
+        room.members
+            .write()
+            .await
+            .get_mut(&0)
+            .unwrap()
+            .info
+            .deafened = false;
         request_keyframe(
             &room,
             0,

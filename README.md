@@ -204,8 +204,10 @@ grid sized to each stream's shape, with local previews, live quality labels
 (e.g. 1080p · 30 fps), focus, drag-to-rearrange, fullscreen and hide/restore.
 The camera button uses the webcam chosen in Settings > Voice & audio > Camera or
 the chevron beside it (system default unless chosen; up to 720p/30); right-click a
-participant for separate voice and screen-audio volume/mute controls. Camera
-publishing requires WebView H.264/WebRTC and device permissions. Screen sharing
+participant for separate voice and screen-audio volume/mute controls. Deafen
+affects audio only: your screen share and camera keep running (and can be started
+while deafened), and you keep seeing others' video while their audio is silent.
+Camera publishing requires WebView H.264/WebRTC and device permissions. Screen sharing
 works on Windows, macOS 12.3+ and Linux (xdg-desktop-portal + PipeWire) with
 native capture, GPU hardware H.264 encoding and system audio that excludes
 Thiscord's own playback. See [cameras and hardware-free tests](docs/cameras.md) and
