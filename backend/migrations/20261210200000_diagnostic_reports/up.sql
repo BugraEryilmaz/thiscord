@@ -26,3 +26,5 @@ CREATE TABLE diagnostic_reports (
 );
 CREATE INDEX diagnostic_reports_severity ON diagnostic_reports(severity, received_at DESC, id DESC);
 CREATE INDEX diagnostic_reports_account ON diagnostic_reports(account_id, received_at DESC);
+-- One row per join episode: an upload repeated after a lost answer adds nothing.
+CREATE UNIQUE INDEX diagnostic_reports_episode ON diagnostic_reports(account_id, started_at);

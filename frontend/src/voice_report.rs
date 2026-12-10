@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use thiscord_shared::diagnostics::{
-    ActivityMark, DEFAULT_OBSERVE_SECS, Directive, End, Environment, Event, Lateness,
+    ActivityMark, DEFAULT_OBSERVE_SECS, Directive, EVENT_NAMES, End, Environment, Event, Lateness,
     MAX_EPISODE_SECS, MAX_EVENT_BYTES, MAX_EVENTS, MAX_MARKS, MAX_OBSERVE_SECS, MAX_REPORT_BYTES,
     MAX_WINDOWS, MachineWindow, NetworkWindow, PRE_ROLL_SECS, REPORT_VERSION, Report, Samples,
 };
@@ -56,17 +56,10 @@ pub fn relative_ms(t0: Instant, at: Instant) -> i64 {
     }
 }
 
-/// Whether an event belongs in a report timeline.
+/// Whether an event belongs in a report timeline: only the listed names, so
+/// an event added to the diagnostic log later is not reported unreviewed.
 pub fn kept(name: &str) -> bool {
-    let valid = !name.is_empty()
-        && name.len() <= 48
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    valid
-        && ((name.starts_with("voice_") && name != "voice_stream_quality")
-            || matches!(
-                name,
-                "worker_scheduling_gap" | "audio_start" | "audio_stopped"
-            ))
+    EVENT_NAMES.contains(&name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,7 +203,7 @@ impl Recorder {
         self.observe = Duration::from_secs(u64::from(observe_secs(&Directive {
             enabled: true,
             observe_secs: secs,
-            stun: None,
+            ..Default::default()
         })));
     }
 
@@ -815,7 +808,7 @@ mod tests {
         let directive = |secs| Directive {
             enabled: true,
             observe_secs: secs,
-            stun: None,
+            ..Default::default()
         };
         assert_eq!(observe_secs(&directive(0)), DEFAULT_OBSERVE_SECS);
         assert_eq!(observe_secs(&directive(30)), 30);
@@ -840,6 +833,10 @@ mod tests {
             ("worker_scheduling_gap", true),
             ("voice_peer_state", true),
             ("voice_bad_Name", false),
+            // Voice messages and the soundboard are not the voice connection.
+            ("voice_message_upload", false),
+            ("voice_soundboard_play", false),
+            ("voice_something_new", false),
         ] {
             let before = recorder.open.as_ref().unwrap().events.len();
             clock.feed(&mut recorder, 10, name, json!({}));

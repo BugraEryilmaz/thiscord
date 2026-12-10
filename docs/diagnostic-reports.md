@@ -13,12 +13,15 @@ is the network, the PC or the app" without asking that friend to run tools.
 
 Technical values only (`shared/src/diagnostics.rs`, `Report`):
 
-- **Timeline**: the desktop's `voice_*` diagnostic events for the episode, the
+- **Timeline**: the desktop's voice connection events for the episode, the
   same records as the local diagnostic log ([audio.md](audio.md#native-voice-connection-diagnostics)),
-  with times relative to the first join attempt. `voice_quality` is reduced to
-  round trip, loss and the uplink network block. Two events exist for reports:
-  `voice_candidate` (`kind`: `host`, `srflx`, `prflx` or `relay`, nothing else)
-  and `voice_ice_state`.
+  with times relative to the first join attempt. Only the names in
+  `EVENT_NAMES` are recorded, and the server stores only those: an event added
+  to the log later is not reported until it is listed there, and voice
+  messages, the soundboard and per-stream quality are not part of a report.
+  `voice_quality` is reduced to round trip, loss and the uplink network block.
+  Two events exist for reports: `voice_candidate` (`kind`: `host`, `srflx`,
+  `prflx` or `relay`, nothing else) and `voice_ice_state`.
 - **Network probe**, one summary per 10 seconds, starting up to two minutes
   before the join:
   - `gateway`: echo to the gateway of the adapter that routes to the voice
@@ -35,9 +38,12 @@ Technical values only (`shared/src/diagnostics.rs`, `Report`):
   250 ms or more is a finding.
 - **Activity marks**: the matched display label of a detected game or launcher
   (for example `League of Legends`), only when the user allows activity
-  detection, and never for a game the user hid. One launcher, `Riot Client`, is
-  named in reports only and is never shown to friends. A League match adds
-  `· in match`. Process names stay on the device.
+  detection, and never for a game the user hid. For a game the user added
+  themselves this is the name they gave it, the one their friends already see.
+  One launcher, `Riot Client`, is named in reports only and is never shown to
+  friends. A League match adds `· in match`. Process names stay on the device.
+  Switching detection off or editing the game lists forgets the labels marked
+  before.
 - **Environment**: adapter kind of the route to the voice server (`ethernet`,
   `wifi`, `cellular`, `tunnel` or `other`; Windows only), logical CPU count,
   whether activity detection is on.
@@ -56,15 +62,25 @@ on the device and are not written to the report.
    memory and discarded if the account turns out not to be watched, or after 15
    seconds without an answer. The directive carries the `host:port` of
    `THISCORD_STUN_URL`; without it the STUN and server probes stay off.
-3. An **episode** opens at the first join attempt and closes when the call has
+3. The directive names the watched account, and everything the app records,
+   remembers and has not yet sent belongs to that account. Signing out, an
+   answer that names another account and an answer of "not watched" delete all
+   of it, in memory and on disk, and unsent reports are also deleted when the
+   remembered answer has expired. A report is uploaded only with a session token
+   whose own directive answer named that account, so a failed directive request
+   delays uploads until a later join's request succeeds.
+4. An **episode** opens at the first join attempt and closes when the call has
    stayed connected for the observation window (180 seconds), when the attempts
    end (the user left or the client gave up), or after 15 minutes of retrying.
-   A reconnect after that opens a new episode.
-4. The report is written to `diagnostics/reports` in the app's local data
+   A new join within 45 seconds of the last attempt, by hand or by the app's
+   retry, continues the same episode, so someone who keeps rejoining is judged
+   as one episode with several attempts. A reconnect after that opens a new one.
+5. The report is written to `diagnostics/reports` in the app's local data
    directory (at most five files) and sent with `POST /api/v1/diagnostics/reports`.
    A report the server refuses for good is deleted; one that could not be sent
-   is retried at the next join.
-5. Removing an account from the watch list stops its reporting at its next join
+   is retried at the next join. Sending an episode again, as after a lost
+   answer, succeeds without a second stored report.
+6. Removing an account from the watch list stops its reporting at its next join
    and keeps the reports already stored on the server. Reports still waiting on
    the device are deleted there.
 
@@ -87,15 +103,19 @@ Leaving, being moved by a moderator, a server restart and being replaced by
 another connection are not faults. The hourly relay-credential ICE restart is
 not counted.
 
-Probe and machine findings name the nearest bad hop:
+Probe and machine findings name the nearest bad hop. An echo column counts
+only when its hop answered at least once: it is empty where the system offers
+no echo and all lost where a router or server ignores them. A hop clears the
+ones behind it only when it was measured fine on 20 or more samples.
 
 | Finding | Rule | Points to |
 | --- | --- | --- |
 | Local network | gateway echo loss ≥ 2 % (of ≥ 20) or worst ≥ 150 ms | Wi-Fi or LAN |
 | Internet path | gateway fine; server echo loss ≥ 2 % or worst ≥ 300 ms | the line or route |
-| UDP delayed | echoes fine; kept-socket STUN loss ≥ 2 % or worst ≥ 300 ms; timers on time | UDP shaping or filtering |
+| UDP delayed | server echo fine; kept-socket STUN loss ≥ 2 % or worst ≥ 300 ms; timers on time | UDP shaping or filtering |
+| Unstable path | the server echo or kept-socket STUN was bad as above, but the hop before it was not measured fine | somewhere between the device and the server |
 | App starved | a 20 ms sleep woke 250 ms or more late | the PC was too busy to run the app on time |
-| New connections delayed | kept socket fine; ≥ 20 % of new sockets (of ≥ 5) lost their first packet | firewall, security software or router connection tracking |
+| New connections delayed | kept socket fine on ≥ 20 samples; ≥ 20 % of new sockets (of ≥ 5) lost their first packet | firewall, security software or router connection tracking |
 | High CPU / memory | CPU ≥ 90 % in three windows; memory load ≥ 95 % | the machine |
 
 Thresholds live in `thiscord_shared::diagnostics::thresholds`. Stored reports
@@ -131,8 +151,9 @@ All JSON, bearer-authenticated, `Cache-Control: no-store`.
 | `GET /api/v1/admin/voice-connections` | owner/admin | `VoiceConnection[]`, newest first |
 
 Uploads from accounts that are not watched get `403`; a larger body or a report
-that fails validation gets `400`. An account may upload 20 reports an hour. The server keeps the newest 100 reports per account and deletes
-reports older than 30 days. Admin routes use the same current-session and
+that fails validation gets `400`. An account may upload 20 reports an hour. The
+server keeps the newest 100 reports per account and deletes reports older than
+30 days at every upload and before every admin read. Admin routes use the same current-session and
 instance-role checks as the other `/admin` routes ([admin.md](admin.md)); guild
 roles do not qualify. Deleting an account deletes its watch entry and reports.
 
@@ -145,7 +166,7 @@ roles do not qualify. Deleting an account deletes its watch entry and reports.
   watch list. While the user's own diagnostic log is on, each window is also
   written there as `network_probe` and `machine_probe`.
 - Echo probes need Windows. On macOS and Linux the two echo columns are empty
-  and the STUN and lateness probes still run.
+  and the STUN and lateness probes still run. The STUN probes use IPv4 only.
 - Watching is a decision of the instance owner or admin. The reports show when a
   person joined voice, how their connection behaved, and which known game or
   launcher was detected if they allow detection. They are visible to instance

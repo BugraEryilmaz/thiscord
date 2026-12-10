@@ -40,7 +40,49 @@ pub struct Directive {
     /// `host:port` of the instance's STUN service for the probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stun: Option<String>,
+    /// The watched account. The client keeps what it records and has not yet
+    /// sent bound to it, and deletes that when another account answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<AccountId>,
 }
+
+/// Every event name a report timeline may hold: the voice connection's records
+/// in `docs/audio.md`'s diagnostic log. The client records only these and the
+/// server stores only these.
+pub const EVENT_NAMES: [&str; 32] = [
+    "voice_join_outcome",
+    "voice_attempt_started",
+    "voice_attempt_finished",
+    "voice_retry_wait",
+    "voice_signaling_connected",
+    "voice_signaling_closed",
+    "voice_signaling_close_received",
+    "voice_signaling_recovery_started",
+    "voice_signaling_recovered",
+    "voice_offer_received",
+    "voice_answer_created",
+    "voice_candidate",
+    "voice_answer_sent",
+    "voice_ice_state",
+    "voice_peer_state",
+    "voice_media_connected",
+    "voice_connect_failed",
+    "voice_connection_lost",
+    "voice_ice_restart_requested",
+    "voice_ice_restart_answered",
+    "voice_ice_restart_failed",
+    "voice_network_changed",
+    "voice_server_error",
+    "voice_server_restarting",
+    "voice_socket_error",
+    "voice_transport_closing",
+    "voice_quality",
+    "voice_transmit",
+    "voice_microphone_paced",
+    "worker_scheduling_gap",
+    "audio_start",
+    "audio_stopped",
+];
 
 /// One join episode: every attempt from the first join until the call stayed
 /// connected for the observation window, or the attempts ended.
@@ -348,6 +390,8 @@ pub enum Code {
     LocalNetwork,
     InternetPath,
     UdpDelayed,
+    /// Probes were lost or slow, but no system echo answered to say where.
+    PathUnstable,
     NewFlowsDelayed,
     AppStarved,
     HighCpu,
@@ -749,22 +793,41 @@ pub fn assess(report: &Report, summary: &Summary) -> Assessment {
         .chain(summary.runtime_late_ms)
         .reduce(f64::max)
         .filter(|ms| *ms >= LATE_MS);
-    let gateway = summary.gateway.and_then(|p| unstable(&p, GATEWAY_MS));
-    let server = summary.server.and_then(|p| unstable(&p, SERVER_MS));
+    // An echo column is evidence only when the hop answered at all: it is
+    // empty where the system offers no echo, and all lost where the hop
+    // ignores them. A hop clears the ones behind it only on enough samples.
+    let answered = |p: &Probe| p.lost < p.sent;
+    let healthy = |p: Option<Probe>, worst_ms| {
+        p.is_some_and(|p| p.sent >= PROBE_SAMPLES && unstable(&p, worst_ms).is_none())
+    };
+    let gateway = summary.gateway.filter(answered);
+    let server = summary.server.filter(answered);
     let stun = summary.stun.and_then(|p| unstable(&p, SERVER_MS));
-    if let Some(detail) = gateway {
+    if let Some(detail) = gateway.and_then(|p| unstable(&p, GATEWAY_MS)) {
         add(LocalNetwork, Degraded, detail);
-    } else if let Some(detail) = server {
-        add(InternetPath, Degraded, detail);
+    } else if let Some(detail) = server.and_then(|p| unstable(&p, SERVER_MS)) {
+        let code = if healthy(gateway, GATEWAY_MS) {
+            InternetPath
+        } else {
+            PathUnstable
+        };
+        add(code, Degraded, detail);
     } else if let (Some(detail), None) = (stun.clone(), late) {
         // Echoes are timed by the system and were fine; only app-timed UDP was not.
-        add(UdpDelayed, Degraded, detail);
+        let code = if healthy(server, SERVER_MS) {
+            UdpDelayed
+        } else {
+            PathUnstable
+        };
+        add(code, Degraded, detail);
     }
     if let Some(ms) = late {
         add(AppStarved, Degraded, format!("{ms:.0} ms"));
     }
     if let Some(fresh) = summary.fresh.filter(|p| {
-        p.sent >= FRESH_SAMPLES && p.loss_percent() >= FRESH_LOSS_PERCENT && stun.is_none()
+        p.sent >= FRESH_SAMPLES
+            && p.loss_percent() >= FRESH_LOSS_PERCENT
+            && healthy(summary.stun, SERVER_MS)
     }) {
         add(
             NewFlowsDelayed,

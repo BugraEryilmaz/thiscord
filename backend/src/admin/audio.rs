@@ -108,6 +108,8 @@ pub(crate) fn instance_admin<T>(
     let session = store::authenticate(&mut c, token)?;
     let result = c.transaction::<_, Failure, _>(|c| {
         store::read_session(c, token, &session)?;
+        // Held to the commit: a role change waits for `work`, never the reverse.
+        store::execute(c, "SELECT singleton FROM instance FOR SHARE", &[])?;
         let role = crate::permissions::store::instance(c, session.account_id)?.role;
         if !matches!(role, InstanceRole::Owner | InstanceRole::Admin) {
             return Err(Failure::Forbidden);

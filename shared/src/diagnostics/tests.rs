@@ -291,6 +291,43 @@ fn probes_name_the_nearest_bad_hop() {
         ),
         [Code::AppStarved]
     );
+    // Without an echo that answered, the bad hop cannot be named: the columns
+    // are empty off Windows, and all lost where a hop ignores echoes.
+    assert_eq!(
+        judge(vec![window(None, None, samples(30, 4, 30.0), None)], None),
+        [Code::PathUnstable]
+    );
+    assert_eq!(
+        judge(
+            vec![window(
+                samples(30, 30, 0.0),
+                samples(30, 30, 0.0),
+                samples(30, 4, 30.0),
+                None
+            )],
+            None
+        ),
+        [Code::PathUnstable]
+    );
+    assert_eq!(
+        judge(
+            vec![window(
+                samples(30, 30, 0.0),
+                samples(30, 4, 30.0),
+                fine(),
+                None
+            )],
+            None
+        ),
+        [Code::PathUnstable]
+    );
+    assert!(
+        judge(
+            vec![window(samples(30, 30, 0.0), fine(), fine(), None)],
+            None
+        )
+        .is_empty()
+    );
     // An established flow is fine but new ones lose their first packet.
     assert_eq!(
         judge(
@@ -387,9 +424,20 @@ fn wire_formats_are_stable_and_tolerant() {
             enabled: true,
             observe_secs: 180,
             stun: Some("turn.example.test:3478".into()),
+            account_id: None,
         })
         .unwrap(),
         json!({"enabled":true,"observe_secs":180,"stun":"turn.example.test:3478"})
+    );
+    let account: AccountId = "7b0e6a52-3c1d-4f8a-9e2b-5d6c7f8a9b0c".parse().unwrap();
+    let bound = Directive {
+        enabled: true,
+        account_id: Some(account),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&bound).unwrap(),
+        json!({"enabled":true,"observe_secs":0,"account_id":account})
     );
 
     // A newer server's finding code does not break an older admin page.

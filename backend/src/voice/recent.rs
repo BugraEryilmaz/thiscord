@@ -80,13 +80,21 @@ impl Recent {
             .map(|e| e.record.clone())
             .collect()
     }
-    fn for_account(&self, account: AccountId, since: Timestamp) -> Vec<VoiceConnection> {
+    fn for_account(
+        &self,
+        account: AccountId,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Vec<VoiceConnection> {
         self.entries
             .iter()
             .rev()
             .map(|e| &e.record)
-            // Started at or after `since` implies ended (if at all) after it.
-            .filter(|r| r.account_id == account && r.ended_at.is_none_or(|at| at >= since))
+            .filter(|r| {
+                r.account_id == account
+                    && r.started_at <= until
+                    && r.ended_at.is_none_or(|at| at >= since)
+            })
             .cloned()
             .collect()
     }
@@ -191,10 +199,14 @@ pub(super) fn sample(id: RequestId, network: &NetworkMetrics) {
 pub(crate) fn snapshot() -> Vec<VoiceConnection> {
     with(|recent| recent.snapshot())
 }
-/// This account's records that started at or after `since`, or were still
-/// open then. Newest first.
-pub(crate) fn for_account(account: AccountId, since: Timestamp) -> Vec<VoiceConnection> {
-    with(|recent| recent.for_account(account, since))
+/// This account's records that overlap `since..=until`: started by `until`
+/// and not ended before `since`. Newest first.
+pub(crate) fn for_account(
+    account: AccountId,
+    since: Timestamp,
+    until: Timestamp,
+) -> Vec<VoiceConnection> {
+    with(|recent| recent.for_account(account, since, until))
 }
 
 #[cfg(test)]
@@ -305,8 +317,10 @@ mod tests {
         // The reattached socket takes the record; the old one ends without it.
         let second = first.take();
         assert!(first.is_none());
+        let minute = chrono::Duration::seconds(60);
+        let now = chrono::Utc::now;
         let open = |account| {
-            for_account(account, chrono::Utc::now() - chrono::Duration::seconds(60))
+            for_account(account, now() - minute, now() + minute)
                 .into_iter()
                 .find(|r| r.request_id == join)
                 .unwrap()
@@ -322,12 +336,18 @@ mod tests {
             (record.end_reason.as_deref(), record.end_stage.as_deref()),
             (Some("client_close"), Some("active"))
         );
-        // Ended before `since`: not part of a later episode.
-        assert!(
-            !for_account(account, chrono::Utc::now() + chrono::Duration::seconds(1))
-                .iter()
-                .any(|r| r.request_id == join)
-        );
+        // Ended before `since`, or started after `until`: another episode's.
+        let later = now() + chrono::Duration::seconds(1);
+        for (since, until) in [
+            (later, later + minute),
+            (now() - minute * 3, now() - minute),
+        ] {
+            assert!(
+                !for_account(account, since, until)
+                    .iter()
+                    .any(|r| r.request_id == join)
+            );
+        }
         assert!(snapshot().iter().any(|r| r.request_id == join));
     }
 }

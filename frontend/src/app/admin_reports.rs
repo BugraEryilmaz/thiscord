@@ -615,6 +615,7 @@ fn code_label(code: Code) -> &'static str {
         Code::LocalNetwork => crate::i18n::t("Home network problem"),
         Code::InternetPath => crate::i18n::t("Internet line problem"),
         Code::UdpDelayed => crate::i18n::t("UDP delayed"),
+        Code::PathUnstable => crate::i18n::t("Unstable path to the server"),
         Code::NewFlowsDelayed => crate::i18n::t("New connections delayed"),
         Code::AppStarved => crate::i18n::t("App ran late"),
         Code::HighCpu => crate::i18n::t("High CPU use"),
@@ -682,6 +683,9 @@ fn code_hint(code: Code) -> &'static str {
         ),
         Code::UdpDelayed => crate::i18n::t(
             "System pings were fine but the app's own UDP probes were delayed or lost. Something is holding back UDP, such as a VPN, firewall or security software.",
+        ),
+        Code::PathUnstable => crate::i18n::t(
+            "Probes to the server were delayed or lost, but no system ping answered to tell where: this device has none, or the router or server ignores them. Compare with the call quality and the computer probe.",
         ),
         Code::NewFlowsDelayed => crate::i18n::t(
             "The established connection was fine but the first packets of new connections were lost. Typical of a firewall, security software or the router's connection tracking.",

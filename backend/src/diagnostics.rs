@@ -143,6 +143,7 @@ async fn directive(
                     enabled: true,
                     observe_secs: DEFAULT_OBSERVE_SECS,
                     stun: stun_target(std::env::var("THISCORD_STUN_URL").ok().as_deref()),
+                    account_id: Some(session.account_id),
                 }
             } else {
                 Directive::default()
@@ -189,8 +190,23 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
         if !watched(c, session.account_id, true)? {
             return Err(Failure::Forbidden);
         }
-        let report = report.ok_or(Failure::Invalid("Invalid diagnostic report"))?;
+        let mut report = report.ok_or(Failure::Invalid("Invalid diagnostic report"))?;
         report.validate().map_err(Failure::Invalid)?;
+        // Only the documented voice connection records are stored.
+        report
+            .events
+            .retain(|event| EVENT_NAMES.contains(&event.name.as_str()));
+        let started_at = report.started_at.to_rfc3339();
+        // An upload repeated after a lost answer is the same episode: it
+        // succeeds again without a second row or a use of the hourly budget.
+        let known: Vec<bool> = query(
+            c,
+            "SELECT to_jsonb(TRUE) AS data FROM diagnostic_reports WHERE account_id=$1::uuid AND started_at=$2::timestamptz",
+            &[&account, &started_at],
+        )?;
+        if !known.is_empty() {
+            return Ok(());
+        }
         let recent: Vec<u32> = query(
             c,
             "SELECT to_jsonb(count(*)) AS data FROM diagnostic_reports WHERE account_id=$1::uuid AND received_at>now()-interval '1 hour'",
@@ -202,9 +218,12 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
         let overview = summarize(&report);
         let assessment = assess(&report, &overview);
         let severity = assessment.severity.code();
+        // The server's records that overlap the episode, a minute either side.
+        let minute = chrono::Duration::seconds(60);
         let server = crate::voice::recent::for_account(
             session.account_id,
-            report.started_at - chrono::Duration::seconds(60),
+            report.started_at - minute,
+            report.started_at + chrono::Duration::milliseconds(report.duration_ms.into()) + minute,
         );
         let body = json(&report)?;
         // PostgreSQL `jsonb` cannot hold a NUL character in a string.
@@ -213,11 +232,11 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
         }
         execute(
             c,
-            "INSERT INTO diagnostic_reports(id,account_id,started_at,severity,client_version,platform,summary,report,server) VALUES($1::uuid,$2::uuid,$3::timestamptz,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb)",
+            "INSERT INTO diagnostic_reports(id,account_id,started_at,severity,client_version,platform,summary,report,server) VALUES($1::uuid,$2::uuid,$3::timestamptz,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb) ON CONFLICT(account_id,started_at) DO NOTHING",
             &[
                 &uuid::Uuid::new_v4().to_string(),
                 &account,
-                &report.started_at.to_rfc3339(),
+                &started_at,
                 severity,
                 &report.client_version,
                 &report.platform,
@@ -231,13 +250,19 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
             "DELETE FROM diagnostic_reports WHERE id IN (SELECT id FROM diagnostic_reports WHERE account_id=$1::uuid ORDER BY received_at DESC,id DESC OFFSET $2::integer)",
             &[&account, &KEPT_REPORTS.to_string()],
         )?;
-        execute(
-            c,
-            "DELETE FROM diagnostic_reports WHERE received_at<now()-interval '30 days'",
-            &[],
-        )?;
-        Ok(())
+        expire(c)
     })
+}
+
+/// Reports are kept for 30 days: older ones go at every upload and before
+/// every admin read, so none outlives that while uploads are quiet.
+fn expire(c: &mut PgConnection) -> Result<(), Failure> {
+    execute(
+        c,
+        "DELETE FROM diagnostic_reports WHERE received_at<now()-interval '30 days'",
+        &[],
+    )?;
+    Ok(())
 }
 
 fn json(value: &impl Serialize) -> Result<String, Failure> {
@@ -262,8 +287,10 @@ where
             .map_err(|_| Failure::Limited)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (authorized, body) =
-                instance_admin(&pool, &token, |c, session, _| work(c, session.account_id))?;
+            let (authorized, body) = instance_admin(&pool, &token, |c, session, _| {
+                expire(c)?;
+                work(c, session.account_id)
+            })?;
             let _delivery = authorized.deliver().ok_or(Failure::Forbidden)?;
             Ok::<_, Failure>(body.into_response())
         })
@@ -331,7 +358,12 @@ async fn watch_update(
             .filter(|name| normalize_username(name).is_ok_and(|valid| &valid == *name))
             .collect();
         // Concurrent replacements apply one after another, never interleaved.
-        execute(c, "LOCK TABLE diagnostic_watches IN EXCLUSIVE MODE", &[])?;
+        // Not a table lock: an account being deleted removes its own watch.
+        execute(
+            c,
+            "SELECT pg_advisory_xact_lock(hashtextextended('diagnostic_watches',0))",
+            &[],
+        )?;
         #[derive(Deserialize)]
         struct Found {
             id: AccountId,

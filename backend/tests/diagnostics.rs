@@ -188,11 +188,16 @@ fn report(answer: Option<i64>, finish: Option<(i64, &str)>) -> Report {
             json!({"reason":reason,"stage":"media"}),
         ));
     }
+    // Every report is its own episode: an account's `started_at` is unique.
+    static EPISODES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let episode = EPISODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Report {
         version: REPORT_VERSION,
         client_version: "0.1.70".into(),
         platform: "windows".into(),
-        started_at: chrono::Utc::now() - chrono::Duration::minutes(4),
+        started_at: chrono::Utc::now()
+            - chrono::Duration::minutes(4)
+            - chrono::Duration::milliseconds(episode),
         duration_ms: 200_000,
         end: End::Observed,
         events: events
@@ -319,6 +324,8 @@ async fn watch_list_directive_and_admin_access() {
     let enabled = directive(&app, &watched).await;
     assert!(enabled.enabled);
     assert_eq!(enabled.observe_secs, DEFAULT_OBSERVE_SECS);
+    // The client binds what it records to the account the server names.
+    assert_eq!(enabled.account_id, Some(watched_id));
     assert!(directive(&app, &member).await.enabled);
 
     // An instance admin may manage the list once promoted.
@@ -381,9 +388,25 @@ async fn reports_are_stored_classified_paged_and_removed_with_the_account() {
     upload(&app, "", &clean(), StatusCode::UNAUTHORIZED).await;
     upload(&app, &watched, &clean(), StatusCode::FORBIDDEN).await;
     watch(&app, &owner, &["report_watched"], StatusCode::OK).await;
-    for report in [clean(), degraded(), critical()] {
-        upload(&app, &watched, &report, StatusCode::NO_CONTENT).await;
+    let sent = [clean(), degraded(), critical()];
+    for report in &sent {
+        // Names outside the documented list are not stored.
+        let mut padded = report.clone();
+        for name in ["voice_message_upload", "voice_something_new"] {
+            padded.events.push(Event {
+                at_ms: 5,
+                name: name.into(),
+                details: json!({"x":1}),
+            });
+        }
+        upload(&app, &watched, &padded, StatusCode::NO_CONTENT).await;
     }
+    // An episode sent again, as after a lost answer, succeeds and adds nothing.
+    upload(&app, &watched, &sent[1], StatusCode::NO_CONTENT).await;
+    assert_eq!(
+        count(&db, "SELECT count(*) AS n FROM diagnostic_reports", &[]),
+        3
+    );
     // Refused uploads store nothing.
     let mut wrong = clean();
     wrong.version = 2;
@@ -475,8 +498,7 @@ async fn reports_are_stored_classified_paged_and_removed_with_the_account() {
     )
     .unwrap();
     assert_eq!(detail.summary, all.items[1]);
-    let sent = degraded();
-    assert_eq!(detail.report.events, sent.events);
+    assert_eq!(detail.report.events, sent[1].events);
     assert_eq!(detail.overview, summarize(&detail.report));
     assert_eq!(
         detail.summary.assessment.findings[0].code,
@@ -549,7 +571,7 @@ async fn uploads_are_rate_limited_and_pruned() {
     let insert = |account: AccountId, rows: u32, age: &str| {
         sql(
             &db,
-            "INSERT INTO diagnostic_reports(id,account_id,received_at,started_at,severity,client_version,platform,summary,report) SELECT gen_random_uuid(),$1::uuid,now()-$3::interval-make_interval(secs=>n),now(),'clean','0.1.70','windows',$4::jsonb,$5::jsonb FROM generate_series(1,$2::integer) n",
+            "INSERT INTO diagnostic_reports(id,account_id,received_at,started_at,severity,client_version,platform,summary,report) SELECT gen_random_uuid(),$1::uuid,now()-$3::interval-make_interval(secs=>n),now()-$3::interval-make_interval(secs=>n),'clean','0.1.70','windows',$4::jsonb,$5::jsonb FROM generate_series(1,$2::integer) n",
             &[&account.to_string(), &rows.to_string(), age, &stored, &body],
         )
     };
@@ -563,6 +585,10 @@ async fn uploads_are_rate_limited_and_pruned() {
     insert(watched_id, 120, "2 hours");
     insert(other_id, 5, "2 hours");
     insert(other_id, 3, "31 days");
+    // Reports older than 30 days go before an admin read, uploads or not.
+    assert_eq!(page(&app, &owner, "").await.counts.clean, 125);
+    assert_eq!(reports(other_id), 5);
+    insert(other_id, 2, "32 days");
     upload(&app, &watched, &critical(), StatusCode::NO_CONTENT).await;
     // The newest 100 of the uploader remain, the new one included; reports
     // older than 30 days go for every account.

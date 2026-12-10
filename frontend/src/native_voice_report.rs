@@ -4,9 +4,16 @@
 //! thread turns join episodes into reports, and reports are spooled and
 //! uploaded in the background.
 //!
+//! Everything recorded, remembered and waiting to be sent belongs to one
+//! account, the one the server named in its last directive answer. Signing
+//! out, an answer naming another account and "not watched" all delete it, in
+//! memory and on disk, and a report is uploaded only with a session token
+//! whose own directive answer named that account.
+//!
 //! The session token stays in memory only and is never logged. Nothing here
-//! blocks `voice_join` or an audio thread: work happens on the recorder thread
-//! and on the Tauri async runtime.
+//! blocks `voice_join` or an audio thread: work happens on the recorder
+//! thread, on the file thread and on the Tauri async runtime, and the state
+//! lock `voice_join` takes is never held across file or network work.
 use std::{
     fs,
     io::Read,
@@ -23,8 +30,11 @@ use thiscord_frontend::{
     audio::diagnostics,
     voice_report::{self, Client, Marks, Recorder},
 };
-use thiscord_shared::diagnostics::{
-    DEFAULT_OBSERVE_SECS, DIRECTIVE_PATH, Directive, MAX_REPORT_BYTES, REPORTS_PATH, Report,
+use thiscord_shared::{
+    AccountId,
+    diagnostics::{
+        DEFAULT_OBSERVE_SECS, DIRECTIVE_PATH, Directive, MAX_REPORT_BYTES, REPORTS_PATH, Report,
+    },
 };
 
 /// A remembered enabled directive is trusted this long without a new answer.
@@ -55,7 +65,12 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    /// The session token of the latest join whose directive answer named
+    /// `account`; the only token reports are uploaded with.
     token: Option<String>,
+    /// The watched account everything recorded, remembered and spooled
+    /// belongs to. `None` while armed provisionally.
+    account: Option<AccountId>,
     armed: bool,
     provisional_since: Option<Instant>,
     probe: Option<crate::native_probe::Probe>,
@@ -67,6 +82,17 @@ struct Reporter {
     config: PathBuf,
     state: Mutex<State>,
     shared: Arc<Shared>,
+    /// File work, done by [`files`] in the order it was decided.
+    jobs: mpsc::Sender<Job>,
+}
+
+enum Job {
+    /// Remember the directive, then spool a report that waited for it.
+    Keep(Directive, Option<Report>),
+    /// A finished report of the given arming.
+    Spool(Report, u64),
+    /// Delete the remembered directive and every unsent report.
+    Wipe,
 }
 
 static REPORTER: OnceLock<Reporter> = OnceLock::new();
@@ -102,22 +128,63 @@ pub fn start(app: &tauri::AppHandle) {
 }
 
 fn start_at(config: PathBuf) {
+    let (jobs, queued) = mpsc::channel();
     let reporter = Reporter {
         config,
         state: Mutex::default(),
         shared: Arc::default(),
+        jobs,
     };
     if REPORTER.set(reporter).is_err() {
         return;
     }
     let reporter = REPORTER.get().expect("set above");
-    if let Some(directive) = load(&reporter.config) {
-        let mut state = lock(&reporter.state);
-        reporter.confirm(&mut state, directive);
+    let _ = std::thread::Builder::new()
+        .name("thiscord-voice-report-files".into())
+        .spawn(move || files(&queued, reporter));
+    match load(&reporter.config) {
+        Some(directive) => {
+            reporter.confirm(&mut lock(&reporter.state), &directive);
+        }
+        // Unsent reports without the directive that names their account.
+        None => {
+            let _ = reporter.jobs.send(Job::Wipe);
+        }
     }
 }
 
-/// Bounded read; missing, damaged, disabled or stale files fail closed.
+/// The one thread that writes and deletes the remembered directive and the
+/// spool, a job at a time in the order the jobs were decided under the state
+/// lock. No file work runs under that lock or on an async worker.
+fn files(queued: &mpsc::Receiver<Job>, reporter: &Reporter) {
+    for job in queued {
+        match job {
+            Job::Keep(directive, waiting) => {
+                persist(&reporter.config, &directive);
+                if let Some(report) = waiting {
+                    spool(&report);
+                }
+            }
+            // Disarmed since it finished: it belongs to nobody any more.
+            Job::Spool(report, generation) => {
+                if reporter.shared.generation.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                spool(&report);
+            }
+            Job::Wipe => {
+                let _ = fs::remove_file(&reporter.config);
+                for (_, path) in spooled() {
+                    let _ = fs::remove_file(path);
+                }
+                continue;
+            }
+        }
+        flush();
+    }
+}
+
+/// Bounded read; missing, damaged, disabled, unbound or stale files fail closed.
 fn load(path: &Path) -> Option<Directive> {
     let mut data = Vec::new();
     fs::File::open(path)
@@ -127,6 +194,7 @@ fn load(path: &Path) -> Option<Directive> {
     let now = unix_now();
     let fresh = persisted.filter(|p| {
         p.directive.enabled
+            && p.directive.account_id.is_some()
             && p.fetched_unix <= now + 24 * 60 * 60
             && now.saturating_sub(p.fetched_unix) <= STALE.as_secs()
     });
@@ -160,35 +228,33 @@ impl Reporter {
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let shared = self.shared.clone();
+        let jobs = self.jobs.clone();
         let spawned = std::thread::Builder::new()
             .name("thiscord-voice-report".into())
-            .spawn(move || record(receiver, &shared, generation));
+            .spawn(move || record(receiver, &shared, generation, &jobs));
         if spawned.is_ok() {
             diagnostics::tap(Some(sender));
             state.armed = true;
         }
     }
 
-    /// The account is watched: keep recording, probe, send what is waiting.
-    fn confirm(&self, state: &mut State, directive: Directive) {
+    /// The directive's account is watched: keep recording and probe. Returns
+    /// a report that finished while the answer was still unknown.
+    fn confirm(&self, state: &mut State, directive: &Directive) -> Option<Report> {
+        state.account = directive.account_id;
         self.shared
             .observe
-            .store(voice_report::observe_secs(&directive), Ordering::Release);
+            .store(voice_report::observe_secs(directive), Ordering::Release);
         self.arm(state);
         state.provisional_since = None;
         if state.probe.is_none() || state.probe_target != directive.stun {
             state.probe = None;
             state.probe = Some(crate::native_probe::start(directive.stun.clone()));
-            state.probe_target = directive.stun;
+            state.probe_target = directive.stun.clone();
         }
-        let waiting = {
-            let mut pending = lock(&self.shared.pending);
-            pending.0 = true;
-            pending.1.take()
-        };
-        if let Some(report) = waiting {
-            spool(&report);
-        }
+        let mut pending = lock(&self.shared.pending);
+        pending.0 = true;
+        pending.1.take()
     }
 
     /// Stops recording and probing and drops everything held in memory.
@@ -201,16 +267,53 @@ impl Reporter {
         state.probe = None;
         state.probe_target = None;
         crate::native_probe::clear();
+        lock(&MARKS).clear();
     }
 
-    /// The account is not watched (any more): also forget what is on disk.
+    /// Nobody here is watched (any more): also forget the account, its token
+    /// and what is on disk.
     fn forget(&self, state: &mut State) {
         self.disarm(state);
-        let _ = fs::remove_file(&self.config);
-        for (_, path) in spooled() {
-            let _ = fs::remove_file(path);
+        state.account = None;
+        state.token = None;
+        let _ = self.jobs.send(Job::Wipe);
+    }
+
+    /// Applies the server's answer for the join that used `token`. Returns
+    /// when provisional recording started if nothing was learned.
+    fn answered(&self, state: &mut State, answer: Answer, token: String) -> Option<Instant> {
+        match answer {
+            Answer::Watched(directive) => {
+                // Another account than the one all of this was recorded for:
+                // none of it is kept, sent or continued.
+                if state.account.is_some() && state.account != directive.account_id {
+                    self.forget(state);
+                }
+                let waiting = self.confirm(state, &directive);
+                state.token = Some(token);
+                let _ = self.jobs.send(Job::Keep(directive, waiting));
+                None
+            }
+            Answer::NotWatched => {
+                self.forget(state);
+                None
+            }
+            Answer::Unknown => state.provisional_since,
         }
     }
+}
+
+/// Called when the stored session is cleared. What was recorded for the
+/// account that signed out is dropped, on disk too, so none of it can be
+/// continued or sent under the next account.
+pub fn signed_out() {
+    let Some(reporter) = REPORTER.get() else {
+        return;
+    };
+    let mut state = lock(&reporter.state);
+    // An answer still on its way belongs to the session that just ended.
+    state.fetches += 1;
+    reporter.forget(&mut state);
 }
 
 /// Called at the start of every voice join with the session token. Arms
@@ -225,7 +328,6 @@ pub fn session(token: &str) {
     }
     let fetch = {
         let mut state = lock(&reporter.state);
-        state.token = Some(token.to_owned());
         if !state.armed {
             reporter
                 .shared
@@ -243,31 +345,23 @@ pub fn session(token: &str) {
     let token = token.to_owned();
     tauri::async_runtime::spawn(async move {
         let answer = directive(&token).await;
-        drop(token);
         let Some(reporter) = REPORTER.get() else {
             return;
         };
+        let unknown = matches!(answer, Answer::Unknown);
         let since = {
             let mut state = lock(&reporter.state);
-            // A later join's answer wins.
+            // A later join's answer wins, and so does a sign-out.
             if state.fetches != fetch {
                 return;
             }
-            match answer {
-                Answer::Watched(directive) => {
-                    persist(&reporter.config, &directive);
-                    reporter.confirm(&mut state, directive);
-                    None
-                }
-                Answer::NotWatched => {
-                    reporter.forget(&mut state);
-                    return;
-                }
-                Answer::Unknown => state.provisional_since,
-            }
+            reporter.answered(&mut state, answer, token)
         };
         let Some(since) = since else {
-            flush();
+            // Confirmed by an earlier answer: what waits may still be sent.
+            if unknown {
+                flush();
+            }
             return;
         };
         // Nothing was learned: provisional recording ends after a short grace.
@@ -318,14 +412,20 @@ async fn directive(token: &str) -> Answer {
         return Answer::Unknown;
     }
     match serde_json::from_slice::<Directive>(&body) {
-        Ok(directive) if directive.enabled => Answer::Watched(directive),
-        Ok(_) => Answer::NotWatched,
-        Err(_) => Answer::Unknown,
+        Ok(directive) if !directive.enabled => Answer::NotWatched,
+        // Without the account there is nothing to bind the recording to.
+        Ok(directive) if directive.account_id.is_some() => Answer::Watched(directive),
+        _ => Answer::Unknown,
     }
 }
 
 /// The recorder thread: tapped events in, finished episodes out.
-fn record(receiver: mpsc::Receiver<diagnostics::Tapped>, shared: &Shared, generation: u64) {
+fn record(
+    receiver: mpsc::Receiver<diagnostics::Tapped>,
+    shared: &Shared,
+    generation: u64,
+    jobs: &mpsc::Sender<Job>,
+) {
     let mut recorder = Recorder::new(shared.observe.load(Ordering::Acquire));
     loop {
         recorder.set_observe(shared.observe.load(Ordering::Acquire));
@@ -360,16 +460,17 @@ fn record(receiver: mpsc::Receiver<diagnostics::Tapped>, shared: &Shared, genera
                 activity,
                 environment,
             );
-            let confirmed = {
-                let mut pending = lock(&shared.pending);
-                if !pending.0 {
-                    pending.1 = Some(report.clone());
-                }
-                pending.0
-            };
-            if confirmed {
-                spool(&report);
-                flush();
+            let mut pending = lock(&shared.pending);
+            // Disarming bumps the generation before it empties `pending`, so
+            // a report of an older arming can never wait here for the next.
+            if shared.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if pending.0 {
+                drop(pending);
+                let _ = jobs.send(Job::Spool(report, generation));
+            } else {
+                pending.1 = Some(report);
             }
         }
     }
@@ -443,13 +544,19 @@ enum Sent {
     Retry,
 }
 
-/// Uploads spooled reports in the background, oldest first. Without a token,
-/// or when the server cannot take them now, they stay for the next join.
+/// File work of an async task, on a blocking thread.
+async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tauri::async_runtime::spawn_blocking(work).await.ok()
+}
+
+/// Uploads spooled reports in the background, oldest first. Without a token
+/// that the server answered for the watched account, or when the server
+/// cannot take them now, they stay for the next join.
 fn flush() {
-    let Some(token) = REPORTER
-        .get()
-        .and_then(|reporter| lock(&reporter.state).token.clone())
-    else {
+    let Some(reporter) = REPORTER.get() else {
+        return;
+    };
+    let Some(token) = lock(&reporter.state).token.clone() else {
         return;
     };
     if FLUSHING.swap(true, Ordering::AcqRel) {
@@ -463,18 +570,32 @@ fn flush() {
         if let Ok(client) = client {
             // Reports spooled while uploading are picked up by the next pass.
             'passes: for _ in 0..4 {
-                let files = spooled();
+                let files = off(spooled).await.unwrap_or_default();
                 if files.is_empty() {
                     break;
                 }
                 for (_, path) in files {
-                    let Some(body) = read_report(&path) else {
-                        let _ = fs::remove_file(&path);
+                    let read = path.clone();
+                    let body = off(move || {
+                        let body = read_report(&read);
+                        if body.is_none() {
+                            let _ = fs::remove_file(&read);
+                        }
+                        body
+                    })
+                    .await
+                    .flatten();
+                    let Some(body) = body else {
                         continue;
                     };
+                    // Signed out or answered for another account meanwhile:
+                    // what is spooled from now on is not this token's.
+                    if lock(&reporter.state).token.as_deref() != Some(token.as_str()) {
+                        break 'passes;
+                    }
                     match upload(&client, &token, body).await {
                         Sent::Done | Sent::Refused => {
-                            let _ = fs::remove_file(&path);
+                            off(move || fs::remove_file(path)).await;
                         }
                         Sent::Retry => break 'passes,
                     }
@@ -522,6 +643,12 @@ pub fn activity(label: Option<String>) {
     lock(&MARKS).set(Instant::now(), label);
 }
 
+/// Detection was switched off or its lists changed: labels marked under the
+/// earlier settings are forgotten.
+pub fn activity_reset() {
+    lock(&MARKS).clear();
+}
+
 /// Whether the user lets the app detect running games at all.
 pub fn activity_detection(enabled: bool) {
     DETECTION.store(if enabled { 2 } else { 1 }, Ordering::Release);
@@ -530,6 +657,84 @@ pub fn activity_detection(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(n: u8) -> AccountId {
+        format!("00000000-0000-4000-8000-0000000000{n:02}")
+            .parse()
+            .unwrap()
+    }
+
+    /// What is recorded and spooled belongs to one account. An answer for
+    /// another account, "not watched" and a sign-out wipe before anything
+    /// else, and only a matching answer's token may upload.
+    #[test]
+    fn recordings_stay_bound_to_one_account() {
+        let (jobs, queued) = mpsc::channel();
+        let reporter = Reporter {
+            config: PathBuf::new(),
+            state: Mutex::default(),
+            shared: Arc::default(),
+            jobs,
+        };
+        let watched = |n| {
+            Answer::Watched(Directive {
+                enabled: true,
+                account_id: Some(account(n)),
+                ..Default::default()
+            })
+        };
+        let generation = || reporter.shared.generation.load(Ordering::Acquire);
+        let kept = |n| match queued.try_recv() {
+            Ok(Job::Keep(directive, None)) => directive.account_id == Some(account(n)),
+            _ => false,
+        };
+        let mut state = lock(&reporter.state);
+
+        // The first join is recorded before the server answered.
+        reporter.arm(&mut state);
+        state.provisional_since = Some(Instant::now());
+        let provisional = generation();
+        assert_eq!(
+            reporter.answered(&mut state, Answer::Unknown, "x".into()),
+            state.provisional_since
+        );
+        assert!(state.token.is_none() && queued.try_recv().is_err());
+        // The answer adopts that recording and binds the token to the account.
+        assert!(
+            reporter
+                .answered(&mut state, watched(1), "a".into())
+                .is_none()
+        );
+        assert_eq!(
+            (state.account, state.token.as_deref()),
+            (Some(account(1)), Some("a"))
+        );
+        assert!(kept(1) && generation() == provisional && state.armed);
+        // A failed fetch on a later join changes nothing.
+        reporter.answered(&mut state, Answer::Unknown, "a2".into());
+        assert_eq!(state.token.as_deref(), Some("a"));
+        assert!(queued.try_recv().is_err());
+
+        // Another account answers on this device: the first one's recorder is
+        // stale and its files go before anything of the second is kept.
+        reporter.answered(&mut state, watched(2), "b".into());
+        assert!(matches!(queued.try_recv(), Ok(Job::Wipe)));
+        assert!(kept(2) && generation() != provisional && state.armed);
+        assert_eq!(
+            (state.account, state.token.as_deref()),
+            (Some(account(2)), Some("b"))
+        );
+
+        // No longer watched: nothing stays.
+        reporter.answered(&mut state, Answer::NotWatched, "b".into());
+        assert!(matches!(queued.try_recv(), Ok(Job::Wipe)));
+        assert!(queued.try_recv().is_err());
+        assert_eq!(
+            (state.account, state.token.take(), state.armed),
+            (None, None, false)
+        );
+        assert!(!lock(&reporter.shared.pending).0);
+    }
 
     #[test]
     fn remembered_directives_fail_closed() {
@@ -542,9 +747,19 @@ mod tests {
             enabled: true,
             observe_secs: 120,
             stun: Some("stun.example.test:3478".into()),
+            account_id: Some(account(1)),
         };
         persist(&path, &directive);
         assert_eq!(load(&path), Some(directive.clone()));
+        // A directive that names no account binds nothing.
+        persist(
+            &path,
+            &Directive {
+                account_id: None,
+                ..directive.clone()
+            },
+        );
+        assert_eq!(load(&path), None);
         let old = Persisted {
             directive: directive.clone(),
             fetched_unix: unix_now() - STALE.as_secs() - 1,

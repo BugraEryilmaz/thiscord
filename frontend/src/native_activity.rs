@@ -112,10 +112,12 @@ fn run(app: tauri::AppHandle) {
         // Disabling during a scan wins; enabling or editing games sets `woken`,
         // so a result from the old lists is skipped and replaced by the rescan.
         let detected = detected.filter(|_| inner.status.enabled);
-        // Voice diagnostic reports get the matched label only, under the same switch.
-        let still_enabled = inner.status.enabled;
-        crate::native_voice_report::activity_detection(still_enabled);
-        crate::native_voice_report::activity(label.filter(|_| still_enabled));
+        // Voice diagnostic reports get the matched label only, under the same
+        // switch and lists: a scan made before they changed is not used.
+        crate::native_voice_report::activity_detection(inner.status.enabled);
+        if !inner.woken {
+            crate::native_voice_report::activity(label);
+        }
         let changed = (!inner.woken && inner.status.activity != detected).then(|| {
             inner.status.activity = detected;
             inner.status.clone()
@@ -129,6 +131,11 @@ fn run(app: tauri::AppHandle) {
             .wake
             .wait_timeout_while(inner, SCAN, |inner| !inner.woken)
             .unwrap_or_else(|e| e.into_inner());
+        if inner.woken {
+            // Detection was switched or its lists edited: labels marked under
+            // the earlier settings are not reported either.
+            crate::native_voice_report::activity_reset();
+        }
         inner.woken = false;
     }
 }
