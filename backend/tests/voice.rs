@@ -27,6 +27,8 @@ mod huddles;
 mod layers;
 #[path = "voice/moderation.rs"]
 mod moderation;
+#[path = "voice/recent.rs"]
+mod recent;
 #[path = "voice/recovery.rs"]
 mod recovery;
 #[path = "voice/red.rs"]

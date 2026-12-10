@@ -175,6 +175,9 @@ impl Connection {
             match event {
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
                     tracing::info!(request_id = %self.context.request_id, state = ?state, "voice peer state changed");
+                    if state == RTCPeerConnectionState::Connected {
+                        crate::voice::recent::connected(self.context.request_id);
+                    }
                     if matches!(
                         state,
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed

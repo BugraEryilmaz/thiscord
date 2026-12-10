@@ -79,6 +79,7 @@ fn routes(
         .merge(crate::chat::router(origins.clone(), limits.sockets))
         .merge(crate::bots::router(origins.clone()))
         .merge(crate::search::router())
+        .merge(crate::diagnostics::router())
         .merge(crate::friends::router(origins.clone(), limits.sockets))
         .merge(crate::safety::router())
         .merge(crate::notifications::router(
@@ -188,7 +189,7 @@ async fn ready(
     }
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     code: ErrorCode,
     message: &str,
