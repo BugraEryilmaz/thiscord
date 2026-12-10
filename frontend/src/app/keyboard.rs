@@ -944,7 +944,7 @@ pub(super) fn ShortcutReference(
     };
     view! {
         <div class="shortcut-reference">
-            {nav::SHORTCUTS.iter().enumerate().filter(move |(_, (group, _))| !(fixed_only && *group == "Voice")).map(|(index, &(group, rows))| view! {
+            {nav::SHORTCUTS.iter().enumerate().filter(move |(_, (group, _))| !(fixed_only && *group == "Voice") && (*group != "Zoom" || crate::account_client::desktop())).map(|(index, &(group, rows))| view! {
                 <section aria-labelledby=format!("shortcut-group-{index}")>
                     <h3 id=format!("shortcut-group-{index}") class="shortcut-group">{move || crate::i18n::t(group)}</h3>
                     <dl class="shortcut-list">

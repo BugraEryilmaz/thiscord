@@ -54,6 +54,7 @@ pub(super) fn Panel() -> impl IntoView {
                 }).collect_view()}
             </div>
         </section>
+        <Show when=crate::account_client::desktop><super::window::ZoomSettings/></Show>
         <section class="settings-card">
             <h3>{move || t("Accent color")}</h3>
             <p class="settings-hint">{move || t("Used for buttons, highlights, selections and focus outlines.")}</p>

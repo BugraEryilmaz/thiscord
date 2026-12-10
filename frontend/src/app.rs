@@ -598,6 +598,130 @@ fn StatusNotice(ui: Ui) -> impl IntoView {
         </Show>
     }
 }
+/// Startup session restore (desktop saved session, web cookie).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    Done,
+    Loading,
+    /// Desktop: the saved session could not be checked; retrying.
+    Unreachable,
+}
+/// Requests from the unreachable screen to the desktop restore loop.
+#[derive(Clone, Copy)]
+struct RestoreRetry {
+    now: StoredValue<bool>,
+    /// The user chose to sign in with another account.
+    abandon: StoredValue<bool>,
+    token: StoredValue<Option<String>>,
+}
+/// Rotates the saved desktop session. Only a definitive rejection leads to
+/// the login form; unreachable servers are retried with backoff.
+async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRetry, token: String) {
+    use futures_util::future::{Either, select};
+    use thiscord_frontend::session_restore::{Refused, refused, retry_delay_ms};
+    retry.token.set_value(Some(token.clone()));
+    // Without a change notification the screen would rebuild (losing focus).
+    let unreachable = move || {
+        if restoring.get_untracked() != Restore::Unreachable {
+            restoring.set(Restore::Unreachable);
+        }
+    };
+    let mut attempt = 0;
+    loop {
+        retry.now.set_value(false);
+        let request = Box::pin(client::send_once::<_, AccountResponse>(
+            thiscord_shared::account::ACCOUNT_PATH,
+            &AccountRequest::Rotate,
+            Some(&token),
+        ));
+        // A silently dropped connection can take minutes to fail. Offer Retry
+        // and another account meanwhile, but keep awaiting this request: a
+        // resend after the server already rotated would replay the old token
+        // and revoke the session.
+        let result = match select(
+            request,
+            Box::pin(gloo_timers::future::TimeoutFuture::new(10_000)),
+        )
+        .await
+        {
+            Either::Left((result, _)) => result,
+            Either::Right((_, request)) => {
+                if !restoring.is_disposed() {
+                    unreachable();
+                }
+                request.await
+            }
+        };
+        if restoring.is_disposed() {
+            return;
+        }
+        if retry.abandon.get_value() {
+            // The user chose another account meanwhile: end a session that
+            // was just issued instead of signing it in.
+            if let Ok(AccountResponse::Session { session }) = result {
+                let _ = client::request(&AccountRequest::Logout, Some(&session.token)).await;
+            }
+            return;
+        }
+        let refusal = match result {
+            Ok(response) => {
+                // Remove the account choice before `apply` awaits the keyring.
+                restoring.set(Restore::Loading);
+                apply(ui, response).await;
+                return;
+            }
+            Err(refusal) => refusal,
+        };
+        if refused(refusal.code) == Refused::SignIn {
+            if refusal.code == Some(thiscord_shared::ErrorCode::Unauthorized) {
+                // Revoked or expired: the next launch need not try it again.
+                let _ = client::persist(None).await;
+            }
+            ui.status.set(thiscord_frontend::localized_format!(
+                crate::i18n::language(),
+                "Could not restore session: {error}. Sign in to continue",
+                error = crate::i18n::message(refusal.message)
+            ));
+            return;
+        }
+        attempt += 1;
+        // Stays on this screen across retries instead of flashing the splash.
+        unreachable();
+        let deadline = js_sys::Date::now() + f64::from(retry_delay_ms(attempt));
+        while js_sys::Date::now() < deadline && !retry.now.get_value() {
+            gloo_timers::future::TimeoutFuture::new(250).await;
+            if restoring.is_disposed() || retry.abandon.get_value() {
+                return;
+            }
+        }
+    }
+}
+#[component]
+fn Unreachable(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRetry) -> impl IntoView {
+    view! {
+        <main class="flex min-h-dvh flex-col items-center justify-center gap-4 px-4 text-center text-white/60">
+            <crate::brand::BrandMark class="h-12 w-12 text-brand"/>
+            <p role="status" class="text-white">{move || crate::i18n::t("Can’t reach Thiscord. Retrying…")}</p>
+            <p class="text-sm">{move || crate::i18n::t("You’re still signed in. Check your connection; Thiscord keeps trying.")}</p>
+            <div class="flex flex-wrap justify-center gap-2">
+                <button class="rounded bg-brand px-4 py-2 text-white" on:click=move |_| retry.now.set_value(true)>{move || crate::i18n::t("Retry")}</button>
+                <button class="rounded bg-white/10 px-4 py-2 text-white" on:click=move |_| {
+                    retry.abandon.set_value(true);
+                    restoring.set(Restore::Done);
+                    ui.busy.set(false);
+                    // Forget the saved session; end it on the server if reachable.
+                    let token = retry.token.get_value();
+                    leptos::task::spawn_local(async move {
+                        let _ = client::persist(None).await;
+                        if let Some(token) = token {
+                            let _ = client::request(&AccountRequest::Logout, Some(&token)).await;
+                        }
+                    });
+                }>{move || crate::i18n::t("Sign in with another account")}</button>
+            </div>
+        </main>
+    }
+}
 #[component]
 pub fn App() -> impl IntoView {
     let ui = Ui {
@@ -663,29 +787,35 @@ pub fn App() -> impl IntoView {
             </Show>
         }.into_any();
     }
+    // Saved sessions are restored behind a splash; the login form appears only
+    // once sign-in is known to be needed.
+    let restoring = RwSignal::new(if client::desktop() || client::web_app() {
+        Restore::Loading
+    } else {
+        Restore::Done
+    });
+    if client::desktop() {
+        window::install_zoom();
+    }
+    let retry = RestoreRetry {
+        now: StoredValue::new(false),
+        abandon: StoredValue::new(false),
+        token: StoredValue::new(None),
+    };
     if client::desktop() {
         ui.busy.set(true);
         leptos::task::spawn_local(async move {
             match client::native::<Option<String>>("load_session", serde_json::json!({})).await {
-                Ok(Some(token)) => {
-                    match client::request(&AccountRequest::Rotate, Some(&token)).await {
-                        Ok(response) => apply(ui, response).await,
-                        Err(error) => ui.status.set(thiscord_frontend::localized_format!(
-                            crate::i18n::language(),
-                            "Could not restore session: {error}. Sign in to continue",
-                            error = crate::i18n::message(error)
-                        )),
-                    }
-                }
+                Ok(Some(token)) => restore_desktop(ui, restoring, retry, token).await,
                 Ok(None) => {}
                 Err(error) => ui.status.set(error),
             }
-            ui.busy.set(false);
+            if !restoring.is_disposed() && !retry.abandon.get_value() {
+                restoring.set(Restore::Done);
+                ui.busy.set(false);
+            }
         });
     }
-    // The web client restores its HttpOnly cookie session; avoid flashing the
-    // login form while that check runs.
-    let restoring = RwSignal::new(client::web_app());
     if client::web_app() {
         track_visual_viewport();
         invites::receive_fragment(ui);
@@ -708,7 +838,7 @@ pub fn App() -> impl IntoView {
                     error = crate::i18n::message(error)
                 )),
             }
-            restoring.set(false);
+            restoring.set(Restore::Done);
         });
     }
     // Selecting a channel or conversation opens it on phones.
@@ -735,12 +865,16 @@ pub fn App() -> impl IntoView {
         <updates::Host ui=ui/><activity::Host ui=ui/>
         <notifications::Host ui=ui/>
         <Show when=move ||ui.account.get().is_some() fallback=move ||view!{
-            <Show when=move ||restoring.get() fallback=move ||view!{<login::Login ui=ui/>}>
-                <main class="flex min-h-dvh flex-col items-center justify-center gap-4 text-white/60" aria-busy="true">
-                    <crate::brand::BrandMark class="h-12 w-12 animate-pulse text-brand"/>
-                    <p role="status">{move || crate::i18n::t("Loading Thiscord…")}</p>
-                </main>
-            </Show>
+            {move || match restoring.get() {
+                Restore::Done => view!{<login::Login ui=ui/>}.into_any(),
+                Restore::Loading => view!{
+                    <main class="flex min-h-dvh flex-col items-center justify-center gap-4 text-white/60" aria-busy="true">
+                        <crate::brand::BrandMark class="h-12 w-12 animate-pulse text-brand"/>
+                        <p role="status">{move || crate::i18n::t("Loading Thiscord…")}</p>
+                    </main>
+                }.into_any(),
+                Restore::Unreachable => view!{<Unreachable ui restoring retry/>}.into_any(),
+            }}
         }>
         <Show when=move || verified.get() fallback=move || view! {<verify::Gate ui=ui/>}>
         <a class="skip-link" href="#app-content" on:click=move |e| {

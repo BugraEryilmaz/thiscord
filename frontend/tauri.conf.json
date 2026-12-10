@@ -26,6 +26,7 @@
         "label": "main",
         "dragDropEnabled": false,
         "create": false,
+        "visible": false,
         "backgroundThrottling": "disabled",
         "title": "Thiscord",
         "width": 1100,

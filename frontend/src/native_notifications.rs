@@ -1,5 +1,9 @@
 //! Presentation only: no credentials or network access in the banner WebView.
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use tauri::{Emitter, Manager};
 use thiscord_shared::notifications::*;
 
@@ -242,11 +246,8 @@ pub async fn notification_show(
         .map_err(|_| "Desktop banners unavailable")?;
     }
     let id = alert.id.clone();
-    let seconds = if alert.kind == Kind::IncomingCall {
-        30
-    } else {
-        12
-    };
+    // Calls normally leave earlier, when the main window syncs ringing calls.
+    let lifetime = thiscord_frontend::notification_queue::banner_lifetime_ms(alert.kind);
     {
         let state = app.state::<NotificationState>();
         let mut state = state.0.lock().map_err(|_| "Notifications unavailable")?;
@@ -256,7 +257,7 @@ pub async fn notification_show(
     }
     publish(&app)?;
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(lifetime.into())).await;
         let _ = notification_remove(app, generation, id);
     });
     Ok(())
@@ -309,6 +310,8 @@ pub async fn notification_sound(
     kind: Kind,
     volume: u8,
 ) -> Result<(), String> {
+    // A stop handled while this command awaits the engine still applies.
+    let epoch = RING_EPOCH.load(Ordering::Acquire);
     let engine = app
         .state::<crate::native_audio::AudioState>()
         .engine
@@ -321,19 +324,31 @@ pub async fn notification_sound(
     if status.running {
         return Ok(());
     }
-    static SOUNDS: OnceLock<mpsc::SyncSender<(Kind, u8)>> = OnceLock::new();
+    static SOUNDS: OnceLock<mpsc::SyncSender<(Kind, u8, u64)>> = OnceLock::new();
     let sender = SOUNDS.get_or_init(|| {
         let (sender, receiver) = mpsc::sync_channel(4);
         std::thread::spawn(move || {
-            while let Ok((kind, volume)) = receiver.recv() {
-                let _ = play(kind, volume);
+            while let Ok((kind, volume, epoch)) = receiver.recv() {
+                if !ring_stopped(kind, epoch) {
+                    let _ = play(kind, volume, epoch);
+                }
             }
         });
         sender
     });
     // Coalesce bursts by dropping sounds when the bounded playback queue is full.
-    let _ = sender.try_send((kind, volume.min(100)));
+    let _ = sender.try_send((kind, volume.min(100), epoch));
     Ok(())
+}
+/// Advanced when a call stops ringing: queued or playing ring cues outside
+/// voice end at once. In voice the mixer finishes the current cue (≤1.1 s).
+static RING_EPOCH: AtomicU64 = AtomicU64::new(0);
+fn ring_stopped(kind: Kind, epoch: u64) -> bool {
+    kind == Kind::IncomingCall && RING_EPOCH.load(Ordering::Acquire) != epoch
+}
+#[tauri::command]
+pub fn notification_sound_stop() {
+    RING_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 fn playback_drain_delay(
     timestamp: cpal::OutputStreamTimestamp,
@@ -344,7 +359,7 @@ fn playback_drain_delay(
         + std::time::Duration::from_secs_f64(frames as f64 / f64::from(rate))
         + std::time::Duration::from_millis(20)
 }
-fn play(kind: Kind, volume: u8) -> Result<(), ()> {
+fn play(kind: Kind, volume: u8, epoch: u64) -> Result<(), ()> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let device = cpal::default_host().default_output_device().ok_or(())?;
     let supported = device.default_output_config().map_err(|_| ())?;
@@ -432,6 +447,10 @@ fn play(kind: Kind, volume: u8) -> Result<(), ()> {
         }
         if std::time::Instant::now() >= deadline {
             return Err(());
+        }
+        // Dropping the stream on return cuts off a ring that was stopped.
+        if ring_stopped(kind, epoch) {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

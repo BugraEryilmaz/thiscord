@@ -341,6 +341,14 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
             commands: &[],
         }],
     ),
+    (
+        "Zoom",
+        &[Shortcut {
+            keys: "Ctrl+= / Ctrl+- / Ctrl+0",
+            action: "Zoom in, zoom out or reset to 100%",
+            commands: &[],
+        }],
+    ),
 ];
 
 /// Displays the primary modifier as macOS users expect.

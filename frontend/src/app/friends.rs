@@ -228,6 +228,11 @@ pub(super) async fn remove(ui: Ui, account_id: thiscord_shared::AccountId) -> Re
     }
 }
 pub(super) fn action(ui: Ui, command: Request) {
+    // Answering or declining from anywhere stops this device's ring at once,
+    // before the server confirms the call left the ringing state.
+    if let Request::AcceptCall { call_id } | Request::EndCall { call_id } = command {
+        super::notifications::silence(ui, call_id);
+    }
     leptos::task::spawn_local(async move {
         match request(ui, &command).await {
             Ok(Response::Call { call }) => {

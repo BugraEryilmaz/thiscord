@@ -38,6 +38,7 @@ Defaults:
 | ↑ in an empty message box | Edit your last message (existing) |
 | Shift+F10 or the Menu key | Context menu for the focused server, channel, member, message author or conversation |
 | Ctrl+Shift+Space | Push-to-talk (default; change it in Settings → Shortcuts) |
+| Ctrl/⌘ + `=` (or `+`) / `-` / `0` | Desktop app: zoom in, zoom out, reset to 100% (browsers keep their own zoom) |
 
 Notes and conflict rules:
 
@@ -129,6 +130,15 @@ The confirmation dialog focuses Cancel first.
   a polite region; status toasts use `role=status`, errors `role=alert`.
 
 ## Visual
+
+- Desktop app zoom ranges from 50% to 200% in browser-like steps
+  (`frontend/src/zoom.rs`), with the shortcuts above or **Settings → Appearance →
+  Zoom**. It is saved on this computer (`zoom.json` in the app config folder) and
+  applied to the main window's WebView before the window is shown, so there is
+  no flash at 100%. The voice overlay and notification banners are not zoomed.
+  Shortcuts match the typed character (`=` is Shift+0 on Turkish Q) and the
+  numeric keypad; a recorded app shortcut with the same keys wins. The web
+  client does not intercept these keys.
 
 - Every interactive element gets a 2px `focus-visible` outline in
   `--focus-ring` (the accent mixed toward the theme's strongest text color, so
