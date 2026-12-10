@@ -56,9 +56,10 @@ Notes and conflict rules:
 - Alt+↑/↓ skips voice channels: selecting one joins voice.
 - Typing a character while focus is not in a text field, dialog, menu or other
   widget that uses keys moves focus to the message box and starts the message
-  there (no Ctrl/Alt/⌘; AltGr characters count). Screen-reader users in browse
-  mode keep their navigation keys, but in focus mode on the message list letters
-  go to the message box. Opening a channel or conversation with a mouse click
+  there (no Ctrl/Alt/⌘; AltGr characters count on Windows and Linux, macOS
+  Option characters do not). Screen-reader users in browse mode keep their
+  navigation keys, but in focus mode on the message list letters go to the
+  message box. Opening a channel or conversation with a mouse click
   focuses its message box; keyboard, touch and pen navigation leave focus where
   it is.
 - The quick switcher lists the open server's channels plus channel lists of
