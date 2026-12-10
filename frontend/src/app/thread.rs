@@ -22,6 +22,8 @@ use thiscord_shared::{
 
 /// Unresolved sends per conversation; the draft stays when the limit is hit.
 pub(super) const PENDING_LIMIT: usize = 20;
+/// How long a transient error stays in the header.
+const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Where messages go: a server text channel or a private conversation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,7 +112,11 @@ pub(in crate::app) struct Thread {
     pub(in crate::app) attachment_generation: RwSignal<u64>,
     /// Advances when write access may have changed; in-flight results are dropped.
     pub(in crate::app) access_generation: RwSignal<u64>,
+    /// Connection state ("Connecting…", "Connected", reconnect notices).
     pub(in crate::app) status: RwSignal<String>,
+    /// A transient error, shown instead of `status` until it expires.
+    notice: RwSignal<String>,
+    notice_serial: StoredValue<u64>,
     pub(in crate::app) pending: RwSignal<Vec<Pending>>,
     /// The scrolling message list (previews load as they near it).
     pub(in crate::app) list: NodeRef<leptos::html::Div>,
@@ -137,6 +143,8 @@ impl Thread {
             attachment_generation: RwSignal::new(0),
             access_generation: RwSignal::new(0),
             status: RwSignal::new(status.into()),
+            notice: RwSignal::new(String::new()),
+            notice_serial: StoredValue::new(0),
             pending: RwSignal::new(vec![]),
             list: NodeRef::new(),
             writable,
@@ -148,6 +156,31 @@ impl Thread {
     }
     pub(in crate::app) fn alive(self) -> bool {
         self.open.try_get_untracked() == Some(true)
+    }
+    /// Shows a transient error in the header; it clears after a few seconds
+    /// or on the next success.
+    pub(in crate::app) fn fail(self, error: impl Into<String>) {
+        let serial = self.notice_serial.get_value().wrapping_add(1);
+        self.notice_serial.set_value(serial);
+        self.notice.set(error.into());
+        set_timeout(
+            move || {
+                if self.notice_serial.try_get_value() == Some(serial) {
+                    self.notice.set(String::new());
+                }
+            },
+            NOTICE_DURATION,
+        );
+    }
+    /// A success: no visual status, only a screen-reader announcement. It also
+    /// clears a showing error.
+    pub(in crate::app) fn done(self, message: &str) {
+        self.notice_serial
+            .set_value(self.notice_serial.get_value().wrapping_add(1));
+        if !self.notice.with_untracked(String::is_empty) {
+            self.notice.set(String::new());
+        }
+        crate::app::keyboard::announce(self.ui, crate::i18n::t(message).to_owned());
     }
 }
 
@@ -369,9 +402,7 @@ impl Room {
             .pending
             .with_untracked(|p| p.len() >= PENDING_LIMIT && !p.iter().any(|p| p.id == pending.id))
         {
-            thread
-                .status
-                .set("Resolve or discard a pending message before sending more".into());
+            thread.fail("Resolve or discard a pending message before sending more");
             return;
         }
         thread.pending.update(|items| {
@@ -390,15 +421,13 @@ impl Room {
             }
             match response {
                 Ok(saved) => {
-                    if matches!(self, Self::Channel(_)) {
-                        thread.status.set("Message sent".into());
-                    }
+                    thread.done("Message sent");
                     if let Some(saved) = saved {
                         self.apply(saved, true);
                     }
                 }
                 Err(error) => {
-                    thread.status.set(error);
+                    thread.fail(error);
                     thread.pending.update(|items| {
                         if let Some(p) = items.iter_mut().find(|p| p.id == pending.id) {
                             p.failed = true;
@@ -492,11 +521,20 @@ impl Composer {
     }
 }
 
-/// Header status for the open conversation (connection state, errors).
+/// Header status for the open conversation: a transient error, otherwise the
+/// connection state while it is not "Connected". Successes are announced only.
 #[component]
 pub(in crate::app) fn StatusPill(thread: Thread) -> impl IntoView {
+    let text = move || {
+        let notice = thread.notice.get();
+        if notice.is_empty() {
+            thread.status.get()
+        } else {
+            notice
+        }
+    };
     view! {
-        <p class="pane-status" class:sr-only=move ||thread.status.with(|s|s.is_empty() || s=="Connected") role="status">{move||crate::i18n::message(thread.status.get())}</p>
+        <p class="pane-status" class:sr-only=move ||text().is_empty() || text()=="Connected" role="status">{move||crate::i18n::message(text())}</p>
     }
 }
 
@@ -554,9 +592,7 @@ pub(in crate::app) fn ComposerBox(
         }
         if let Some(id) = editing.get_untracked() {
             let Some(revision) = room.edit_revision(id, composer.edit_revision.get_value()) else {
-                thread
-                    .status
-                    .set("That message left the history window; load it again to edit".into());
+                thread.fail("That message left the history window; load it again to edit");
                 return;
             };
             saving.set(true);
@@ -580,21 +616,17 @@ pub(in crate::app) fn ComposerBox(
                             composer.end_edit();
                         }
                     }
-                    Err(error) => thread.status.set(error),
+                    Err(error) => thread.fail(error),
                 }
             });
             return;
         }
         if thread.pending.with_untracked(|p| p.len() >= PENDING_LIMIT) {
-            thread
-                .status
-                .set("Resolve or discard a pending message before sending more".into());
+            thread.fail("Resolve or discard a pending message before sending more");
             return;
         }
         let Some(id) = new_client_id() else {
-            thread
-                .status
-                .set("Secure random IDs are unavailable; use HTTPS or localhost".into());
+            thread.fail("Secure random IDs are unavailable; use HTTPS or localhost");
             return;
         };
         let (attachments, spoilers) = queue.take();
@@ -613,15 +645,11 @@ pub(in crate::app) fn ComposerBox(
     // Voice messages are sent on their own; the draft and queued files stay.
     let send_voice = Callback::new(move |recorded: crate::app::voice_message::Recorded| {
         if thread.pending.with_untracked(|p| p.len() >= PENDING_LIMIT) {
-            thread
-                .status
-                .set("Resolve or discard a pending message before sending more".into());
+            thread.fail("Resolve or discard a pending message before sending more");
             return;
         }
         let Some(id) = new_client_id() else {
-            thread
-                .status
-                .set("Secure random IDs are unavailable; use HTTPS or localhost".into());
+            thread.fail("Secure random IDs are unavailable; use HTTPS or localhost");
             return;
         };
         let attachment = recorded.attachment.id;

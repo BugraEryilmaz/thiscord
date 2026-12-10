@@ -417,7 +417,7 @@ impl Chat {
                     self.messages.update_untracked(|m| m.older = history.older);
                     self.merge_batch(history.messages, Merge::Older);
                 }
-                Err(error) => self.status.set(error),
+                Err(error) => self.fail(error),
                 _ => {}
             }
         });

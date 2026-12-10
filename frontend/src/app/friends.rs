@@ -1155,9 +1155,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                         }
                     });
                 } else {
-                    thread
-                        .status
-                        .set("That message is no longer available".into());
+                    thread.fail("That message is no longer available");
                 }
             }
         }
@@ -1166,12 +1164,9 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         let Some(before) =
             thiscord_frontend::direct_history::before_including(hit.created_at, hit.id)
         else {
-            thread
-                .status
-                .set("That message is no longer available".into());
+            thread.fail("That message is no longer available");
             return;
         };
-        thread.status.set(String::new());
         bottom.set(false);
         past.set(true);
         highlight.set(Some(hit.id));
@@ -1236,7 +1231,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             <Show when=move ||older.get().is_some()><button class="mb-4 text-sm text-brand disabled:opacity-50" disabled=move ||loading.get() on:click=move |_| {
                 let before=older.get_untracked();if loading.get_untracked(){return;}pending_jump.set(None);highlight.set(None);loading.set(true);past.set(true);ui.friends.before.set(before.clone());
 
-                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {mut history})=>{messages.with_untracked(|current|thiscord_frontend::direct_history::preserve_revisions(&mut history.messages,current));past.set(true);older.set(history.older);messages.set(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>thread.status.set(e),_=>{}}});
+                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {mut history})=>{messages.with_untracked(|current|thiscord_frontend::direct_history::preserve_revisions(&mut history.messages,current));past.set(true);older.set(history.older);messages.set(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>thread.fail(e),_=>{}}});
             }>{move ||if loading.get(){crate::i18n::t("Loading…")}else{crate::i18n::t("Older messages")}}</button></Show>
             <Show when=move ||past.get()><button class="mb-4 ml-4 text-sm text-brand" on:click=move |_|direct.latest()>{move || crate::i18n::t("Jump to latest")}</button></Show>
             <p class="text-sm text-white/60" role="status">{move ||if loading.get(){crate::i18n::t("Loading…")}else{""}}</p>

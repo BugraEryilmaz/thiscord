@@ -123,7 +123,9 @@ The confirmation dialog focuses Cancel first.
   moves focus to Stop, and Escape discards. "(edited)" is a button that opens
   the edit-history dialog.
 - A single polite live region announces navigation targets, "marked as read",
-  connection changes (Connected/Reconnecting), voice connect/disconnect, and new
+  connection changes (Connected/Reconnecting), voice connect/disconnect, chat
+  successes such as "Message sent" or "Download started" (which show no visual
+  status), and new
   messages from others **in the open channel only**: author plus at most 140
   characters, batched to one announcement per second ("N new messages. Latest
   from …"). Bodies from other channels are never announced. Typing indicators use

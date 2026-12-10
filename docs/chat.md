@@ -35,7 +35,10 @@ Server channels and private (1:1 and group) conversations share one frontend
 implementation of the composer, pending sends, attachment queue and message rows,
 over their separate wire APIs. Replies, reactions, pins and mentions exist only in
 channels; private conversations do not offer them.
-The composer shows sending/failed states. Retry reuses the original client UUID,
+The composer shows sending/failed states. The conversation header shows the
+connection state while it is not connected, and transient errors (a failed send,
+reaction or download) for about five seconds or until the next success;
+successes are announced to screen readers only. Retry reuses the original client UUID,
 so a response lost after commit cannot create a duplicate. Unsent drafts are kept
 in memory per channel and private conversation while you switch between them; they
 are cleared on sign-out and never persisted to disk. Pending sends stay with the

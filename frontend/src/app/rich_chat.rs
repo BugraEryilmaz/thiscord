@@ -20,7 +20,7 @@ impl Chat {
             match result {
                 Ok(ChatResponse::Message { message }) => self.merge(*message),
                 Err(e) => {
-                    self.status.set(e.clone());
+                    self.fail(e.clone());
                     return Err(e);
                 }
                 _ => {}
@@ -84,7 +84,7 @@ impl Chat {
                     // The rows' ResizeObserver centers the target once it renders.
                     self.reveal.set(Some(id));
                 }
-                Err(error) => self.status.set(error),
+                Err(error) => self.fail(error),
                 _ => {}
             }
         });
@@ -130,7 +130,7 @@ impl Chat {
                     if self.rich.try_update(|rich| rich.cancel_pins(ticket)) == Some(true)
                         && let Err(error) = result
                     {
-                        self.status.set(error);
+                        self.fail(error);
                     }
                 }
             }
@@ -290,7 +290,7 @@ fn react(chat: Chat, message: RwSignal<ChatMessage>, busy: RwSignal<bool>, emoji
         busy.try_set(false);
         match result {
             Ok(ChatResponse::Message { message }) => chat.merge(*message),
-            Err(e) => chat.status.set(e),
+            Err(e) => chat.fail(e),
             _ => {}
         }
     });

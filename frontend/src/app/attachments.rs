@@ -77,14 +77,11 @@ fn finish_download(url: &str, success: Option<bool>) {
         if current(d.thread, d.generation)
             && let Some(success) = success
         {
-            d.thread.status.set(
-                if success {
-                    crate::i18n::t("Saved to Downloads")
-                } else {
-                    "Download failed; try again"
-                }
-                .into(),
-            );
+            if success {
+                d.thread.done("Saved to Downloads");
+            } else {
+                d.thread.fail("Download failed; try again");
+            }
         }
     }
 }
@@ -417,13 +414,12 @@ impl Queue {
             if let Err(error) =
                 validate_file(file.size() as u64, self.items.with_untracked(Vec::len))
             {
-                self.thread.status.set(error.into());
+                self.thread.fail(error);
                 break;
             }
             if file.name().len() > MAX_ATTACHMENT_FILENAME_BYTES {
                 self.thread
-                    .status
-                    .set("Filename is too long (maximum 255 UTF-8 bytes)".into());
+                    .fail("Filename is too long (maximum 255 UTF-8 bytes)");
                 continue;
             }
             let key = self.next.get_untracked();
@@ -713,7 +709,7 @@ pub(super) fn Card(
             });
             link.click();
             link.remove();
-            thread.status.set("Download started".into());
+            thread.done("Download started");
             // Generic files belong only to the in-flight download. Clicking again
             // after completion fetches a fresh, authenticated Blob.
             if kind == PreviewKind::File {
