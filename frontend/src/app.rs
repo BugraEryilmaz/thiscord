@@ -5,6 +5,7 @@ mod activity;
 mod admin;
 mod appearance;
 mod audio;
+mod back;
 mod browser_media;
 mod camera;
 mod camera_select;
@@ -844,6 +845,7 @@ pub fn App() -> impl IntoView {
         });
     }
     recall::track(ui);
+    back::track(ui);
     // Selecting a channel or conversation opens it on phones, unless the app
     // chose it (a server opening at its remembered channel).
     let opened = Memo::new(move |_| {

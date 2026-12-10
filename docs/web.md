@@ -236,7 +236,12 @@ friends under **Messages**, and **New group** sits beside **Add friend**; a grou
 member panel opens as a drawer from the header. Selecting a channel or
 direct message switches to content; the back button in the chat header (or above
 a voice channel) returns to the list without closing the channel. `ui.mobile_content`
-holds that choice; content is shown only while something is open. Settings become
+holds that choice; content is shown only while something is open. The browser's
+back button or gesture does the same: opening content pushes one history entry
+and an open member drawer another (never one per channel switch), so Back closes
+the drawer, then returns to the list instead of leaving Thiscord. Closing them on
+screen removes those entries again. Wide layouts, the admin page and the desktop
+app add no entries (`frontend/src/app/back.rs`). Settings become
 full-screen with a scrolling section bar. From 768 px the desktop layout applies
 (the existing 800 px rule narrows the sidebar).
 
