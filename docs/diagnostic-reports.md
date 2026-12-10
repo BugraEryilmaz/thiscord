@@ -19,6 +19,11 @@ Technical values only (`shared/src/diagnostics.rs`, `Report`):
   `EVENT_NAMES` are recorded, and the server stores only those: an event added
   to the log later is not reported until it is listed there, and voice
   messages, the soundboard and per-stream quality are not part of a report.
+  Of an event's details only technical values are kept: numbers, booleans and
+  short codes of at most 40 letters, digits, `_` and `-`, such as a failure
+  reason or a request id. Any other string is removed, on the device and again
+  on the server (`technical`), so an address, host name, URL, token or free
+  text cannot be part of a stored timeline.
   `voice_quality` is reduced to round trip, loss and the uplink network block.
   Two events exist for reports: `voice_candidate` (`kind`: `host`, `srflx`,
   `prflx` or `relay`, nothing else) and `voice_ice_state`.
@@ -76,7 +81,8 @@ on the device and are not written to the report.
    retry, continues the same episode, so someone who keeps rejoining is judged
    as one episode with several attempts. A reconnect after that opens a new one.
 5. The report is written to `diagnostics/reports` in the app's local data
-   directory (at most five files) and sent with `POST /api/v1/diagnostics/reports`.
+   directory (at most five files, each named after the account it belongs to
+   and sent only under that account) and sent with `POST /api/v1/diagnostics/reports`.
    A report the server refuses for good is deleted; one that could not be sent
    is retried at the next join. Sending an episode again, as after a lost
    answer, succeeds without a second stored report.

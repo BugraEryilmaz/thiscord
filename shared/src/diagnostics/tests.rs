@@ -231,6 +231,43 @@ fn call_quality_and_recovery_findings() {
 }
 
 #[test]
+fn event_details_keep_technical_values_only() {
+    let request = "7b0e6a52-3c1d-4f8a-9e2b-5d6c7f8a9b0c";
+    let kept = json!({
+        "reason": "offer_timeout",
+        "elapsed_ms": 320,
+        "failed": true,
+        "connected_ms": null,
+        "error_request_id": request,
+        "error": {"kind": "io", "io_kind": "ConnectionReset", "os_code": 10054},
+        "network": {"uplink": {"jitter_ms": 3.5}},
+    });
+    assert_eq!(technical(kept.clone()), kept);
+    // An address, a host, a URL, a 43-character token and a sentence are not codes.
+    let mut mixed = kept.clone();
+    for (key, value) in [
+        ("address", json!("192.168.1.20")),
+        ("v6", json!("fe80::1")),
+        ("host", json!("turn.example.test")),
+        ("url", json!("https://example.test/a")),
+        ("token", json!("a".repeat(43))),
+        ("text", json!("hello there")),
+        ("empty", json!("")),
+        ("bad key", json!(1)),
+        ("deep", json!({"a": {"b": {"c": 1}}})),
+        ("list", json!(["host", "10.0.0.1", 2])),
+    ] {
+        mixed[key] = value;
+    }
+    let mut expected = kept;
+    expected["deep"] = json!({"a": {}});
+    expected["list"] = json!(["host", 2]);
+    assert_eq!(technical(mixed), expected);
+    assert_eq!(technical(json!("free text")), Value::Null);
+    assert_eq!(technical(json!(7)), json!(7));
+}
+
+#[test]
 fn probes_name_the_nearest_bad_hop() {
     let window = |gateway, server, stun, fresh| NetworkWindow {
         at_ms: 0,

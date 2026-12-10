@@ -12,6 +12,7 @@ use thiscord_shared::diagnostics::{
     ActivityMark, DEFAULT_OBSERVE_SECS, Directive, EVENT_NAMES, End, Environment, Event, Lateness,
     MAX_EPISODE_SECS, MAX_EVENT_BYTES, MAX_EVENTS, MAX_MARKS, MAX_OBSERVE_SECS, MAX_REPORT_BYTES,
     MAX_WINDOWS, MachineWindow, NetworkWindow, PRE_ROLL_SECS, REPORT_VERSION, Report, Samples,
+    technical,
 };
 
 /// Serialized events of one episode; the rest of the upload limit is left to
@@ -83,7 +84,8 @@ fn priority(name: &str) -> Priority {
 }
 
 /// The details a report keeps: no connection id, `voice_quality` reduced to
-/// call quality, and nothing above [`MAX_EVENT_BYTES`].
+/// call quality, technical values only (see [`technical`]), and nothing above
+/// [`MAX_EVENT_BYTES`].
 pub fn compact(name: &str, details: Value) -> Value {
     let details = match details {
         Value::Object(mut map) => {
@@ -102,6 +104,7 @@ pub fn compact(name: &str, details: Value) -> Value {
         Value::Null => Value::Object(Map::new()),
         other => other,
     };
+    let details = technical(details);
     if serialized_len(&details) > MAX_EVENT_BYTES {
         serde_json::json!({"omitted":true})
     } else {
@@ -852,13 +855,24 @@ mod tests {
             "voice_quality",
             json!({"sfu_hop_rtt_ms":24.0,"network":{"uplink_jitter_ms":3.0},"streams":[],"metrics":{"x":1},"connection_id":1}),
         );
+        // Only numbers, booleans and short codes stay.
+        clock.feed(
+            &mut recorder,
+            25,
+            "voice_socket_error",
+            json!({"operation":"send","note":"10.0.0.7 said no","error":{"kind":"io","os_code":10054,"peer":"host.example.test"}}),
+        );
         clock.feed(
             &mut recorder,
             30,
             "voice_socket_error",
-            json!({"error":"x".repeat(MAX_EVENT_BYTES)}),
+            json!({"values":vec![123_456_789_u64; 300]}),
         );
         let episode = recorder.finish(clock.at(40), End::Ended).unwrap();
+        assert_eq!(
+            episode.events[episode.events.len() - 2].details,
+            json!({"operation":"send","error":{"kind":"io","os_code":10054}})
+        );
         let first = &episode.events[0];
         assert_eq!(first.details, json!({"request_id":"r"}));
         let quality = episode
@@ -923,7 +937,7 @@ mod tests {
         // The byte budget holds with large details.
         let mut recorder = Recorder::new(180);
         clock.feed(&mut recorder, 0, "voice_attempt_started", json!({}));
-        let large = json!({"error":"y".repeat(MAX_EVENT_BYTES - 40)});
+        let large = json!({"values":vec![123_456_789_u64; 200]});
         for i in 0..400 {
             clock.feed(&mut recorder, i, "voice_socket_error", large.clone());
         }

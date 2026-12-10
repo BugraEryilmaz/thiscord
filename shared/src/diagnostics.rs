@@ -49,7 +49,7 @@ pub struct Directive {
 /// Every event name a report timeline may hold: the voice connection's records
 /// in `docs/audio.md`'s diagnostic log. The client records only these and the
 /// server stores only these.
-pub const EVENT_NAMES: [&str; 32] = [
+pub const EVENT_NAMES: [&str; 30] = [
     "voice_join_outcome",
     "voice_attempt_started",
     "voice_attempt_finished",
@@ -80,9 +80,43 @@ pub const EVENT_NAMES: [&str; 32] = [
     "voice_transmit",
     "voice_microphone_paced",
     "worker_scheduling_gap",
-    "audio_start",
-    "audio_stopped",
 ];
+
+/// Reduces event details to technical values: numbers, booleans and short
+/// codes such as `offer_timeout`, `ConnectionReset` or a request id. A code is
+/// at most 40 letters, digits, `_` and `-`, which no address, host name, URL,
+/// session token or sentence is. Every other string goes, with its key, and so
+/// does anything nested deeper than three levels. The client applies this to
+/// what it records and the server again to what it stores.
+pub fn technical(details: Value) -> Value {
+    fn code(text: &str) -> bool {
+        !text.is_empty()
+            && text.len() <= 40
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+    fn reduce(value: Value, depth: u8) -> Option<Value> {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Some(value),
+            Value::String(text) => code(&text).then_some(Value::String(text)),
+            Value::Array(items) if depth > 0 => Some(Value::Array(
+                items
+                    .into_iter()
+                    .filter_map(|item| reduce(item, depth - 1))
+                    .collect(),
+            )),
+            Value::Object(map) if depth > 0 => Some(Value::Object(
+                map.into_iter()
+                    .filter(|(key, _)| code(key))
+                    .filter_map(|(key, value)| Some((key, reduce(value, depth - 1)?)))
+                    .collect(),
+            )),
+            _ => None,
+        }
+    }
+    reduce(details, 3).unwrap_or(Value::Null)
+}
 
 /// One join episode: every attempt from the first join until the call stayed
 /// connected for the observation window, or the attempts ended.

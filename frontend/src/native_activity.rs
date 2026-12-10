@@ -131,11 +131,6 @@ fn run(app: tauri::AppHandle) {
             .wake
             .wait_timeout_while(inner, SCAN, |inner| !inner.woken)
             .unwrap_or_else(|e| e.into_inner());
-        if inner.woken {
-            // Detection was switched or its lists edited: labels marked under
-            // the earlier settings are not reported either.
-            crate::native_voice_report::activity_reset();
-        }
         inner.woken = false;
     }
 }
@@ -254,6 +249,8 @@ pub async fn activity_set_enabled(
                 inner.status.activity = None;
             }
             inner.woken = true;
+            // Labels marked under the earlier setting are not reported either.
+            crate::native_voice_report::activity_reset();
             inner.status.clone()
         };
         state.wake.notify_all();
@@ -289,6 +286,8 @@ pub async fn activity_set_games(
             inner.status.games = games;
             inner.status.hidden = hidden;
             inner.woken = true;
+            // Labels marked under the earlier lists are not reported either.
+            crate::native_voice_report::activity_reset();
             inner.status.clone()
         };
         state.wake.notify_all();

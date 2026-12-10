@@ -161,20 +161,28 @@ fn files(queued: &mpsc::Receiver<Job>, reporter: &Reporter) {
         match job {
             Job::Keep(directive, waiting) => {
                 persist(&reporter.config, &directive);
-                if let Some(report) = waiting {
-                    spool(&report);
+                if let (Some(report), Some(account)) = (waiting, directive.account_id) {
+                    spool(&report, account);
                 }
             }
-            // Disarmed since it finished: it belongs to nobody any more.
             Job::Spool(report, generation) => {
-                if reporter.shared.generation.load(Ordering::Acquire) != generation {
+                // Read together: the account only changes with the generation,
+                // both under the state lock. Disarmed since the report
+                // finished: it belongs to nobody any more.
+                let account = {
+                    let state = lock(&reporter.state);
+                    (reporter.shared.generation.load(Ordering::Acquire) == generation)
+                        .then_some(state.account)
+                        .flatten()
+                };
+                let Some(account) = account else {
                     continue;
-                }
-                spool(&report);
+                };
+                spool(&report, account);
             }
             Job::Wipe => {
                 let _ = fs::remove_file(&reporter.config);
-                for (_, path) in spooled() {
+                for (_, _, path) in spooled() {
                     let _ = fs::remove_file(path);
                 }
                 continue;
@@ -480,50 +488,59 @@ fn spool_directory() -> Option<PathBuf> {
     diagnostics::directory().ok().map(|d| d.join("reports"))
 }
 
-/// Spooled reports, oldest first.
-fn spooled() -> Vec<(u64, PathBuf)> {
-    let Some(directory) = spool_directory() else {
+/// Spooled reports, oldest first, each with the account its name binds it to.
+fn spooled() -> Vec<(u64, AccountId, PathBuf)> {
+    spool_directory()
+        .map(|directory| spooled_in(&directory))
+        .unwrap_or_default()
+}
+
+fn spooled_in(directory: &Path) -> Vec<(u64, AccountId, PathBuf)> {
+    let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(&directory) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(u64, PathBuf)> = entries
+    let mut files: Vec<(u64, AccountId, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
-            let stem = name.to_str()?.strip_suffix(".json")?;
-            let number = stem
+            let (stamp, account) = name.to_str()?.strip_suffix(".json")?.split_once('.')?;
+            let number = stamp
                 .bytes()
                 .all(|b| b.is_ascii_digit())
-                .then(|| stem.parse().ok())??;
+                .then(|| stamp.parse().ok())??;
+            let account = account.parse().ok()?;
             let metadata = fs::symlink_metadata(entry.path()).ok()?;
-            metadata.is_file().then(|| (number, entry.path()))
+            metadata.is_file().then(|| (number, account, entry.path()))
         })
         .collect();
     files.sort();
     files
 }
 
-/// Writes a report to `diagnostics/reports/<unix_ms>.json`, keeping the newest five.
-fn spool(report: &Report) {
-    let Some(directory) = spool_directory() else {
-        return;
-    };
+/// Writes a report to `diagnostics/reports/<unix_ms>.<account>.json`, keeping
+/// the newest five. The name is what binds a waiting report to its account:
+/// it is uploaded only under that account's confirmed token.
+fn spool(report: &Report, account: AccountId) {
+    if let Some(directory) = spool_directory() {
+        spool_in(&directory, report, account);
+    }
+}
+
+fn spool_in(directory: &Path, report: &Report, account: AccountId) {
     let Ok(data) = serde_json::to_vec(report) else {
         return;
     };
-    if fs::create_dir_all(&directory).is_err() {
+    if fs::create_dir_all(directory).is_err() {
         return;
     }
     let mut stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    while directory.join(format!("{stamp}.json")).exists() {
+    while directory.join(format!("{stamp}.{account}.json")).exists() {
         stamp += 1;
     }
-    let path = directory.join(format!("{stamp}.json"));
+    let path = directory.join(format!("{stamp}.{account}.json"));
     let temporary = directory.join(format!("{stamp}.tmp"));
     if fs::write(&temporary, data)
         .and_then(|()| fs::rename(&temporary, &path))
@@ -531,8 +548,8 @@ fn spool(report: &Report) {
     {
         let _ = fs::remove_file(&temporary);
     }
-    let files = spooled();
-    for (_, old) in files.iter().take(files.len().saturating_sub(SPOOLED)) {
+    let files = spooled_in(directory);
+    for (_, _, old) in files.iter().take(files.len().saturating_sub(SPOOLED)) {
         let _ = fs::remove_file(old);
     }
 }
@@ -556,8 +573,12 @@ fn flush() {
     let Some(reporter) = REPORTER.get() else {
         return;
     };
-    let Some(token) = lock(&reporter.state).token.clone() else {
-        return;
+    let (token, account) = {
+        let state = lock(&reporter.state);
+        match (state.token.clone(), state.account) {
+            (Some(token), Some(account)) => (token, account),
+            _ => return,
+        }
     };
     if FLUSHING.swap(true, Ordering::AcqRel) {
         return;
@@ -570,11 +591,13 @@ fn flush() {
         if let Ok(client) = client {
             // Reports spooled while uploading are picked up by the next pass.
             'passes: for _ in 0..4 {
-                let files = off(spooled).await.unwrap_or_default();
+                // Only this account's: another's waits for its wipe, unsent.
+                let mut files = off(spooled).await.unwrap_or_default();
+                files.retain(|(_, owner, _)| *owner == account);
                 if files.is_empty() {
                     break;
                 }
-                for (_, path) in files {
+                for (_, _, path) in files {
                     let read = path.clone();
                     let body = off(move || {
                         let body = read_report(&read);
@@ -589,7 +612,7 @@ fn flush() {
                         continue;
                     };
                     // Signed out or answered for another account meanwhile:
-                    // what is spooled from now on is not this token's.
+                    // this token is no longer the one to send with.
                     if lock(&reporter.state).token.as_deref() != Some(token.as_str()) {
                         break 'passes;
                     }
@@ -777,6 +800,38 @@ mod tests {
         assert_eq!(load(&path), None);
         fs::write(&path, vec![b' '; 8 * 1024]).unwrap();
         assert_eq!(load(&path), None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A waiting report is bound to its account by its file name; a file
+    /// that names none is not a waiting report.
+    #[test]
+    fn spooled_reports_name_their_account() {
+        let directory =
+            std::env::temp_dir().join(format!("thiscord-voice-spool-{}", rand::random::<u64>()));
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "version": 1, "client_version": "0.1.70", "platform": "windows",
+            "started_at": "2026-12-09T20:15:00Z", "duration_ms": 1000, "end": "ended"
+        }))
+        .unwrap();
+        spool_in(&directory, &report, account(1));
+        spool_in(&directory, &report, account(2));
+        fs::write(directory.join("1765311300000.json"), b"{}").unwrap();
+        fs::write(directory.join("1765311300000.nobody.json"), b"{}").unwrap();
+        let files = spooled_in(&directory);
+        let owners: Vec<_> = files.iter().map(|(_, owner, _)| *owner).collect();
+        assert_eq!(owners.len(), 2);
+        assert!(owners.contains(&account(1)) && owners.contains(&account(2)));
+        for (_, owner, path) in &files {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.ends_with(&format!(".{owner}.json")));
+            assert!(read_report(path).is_some());
+        }
+        // The newest five stay.
+        for _ in 0..6 {
+            spool_in(&directory, &report, account(1));
+        }
+        assert_eq!(spooled_in(&directory).len(), SPOOLED);
         fs::remove_dir_all(directory).unwrap();
     }
 

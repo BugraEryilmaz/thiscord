@@ -390,8 +390,10 @@ async fn reports_are_stored_classified_paged_and_removed_with_the_account() {
     watch(&app, &owner, &["report_watched"], StatusCode::OK).await;
     let sent = [clean(), degraded(), critical()];
     for report in &sent {
-        // Names outside the documented list are not stored.
+        // Names outside the documented list are not stored, and of the
+        // details only numbers, booleans and short codes.
         let mut padded = report.clone();
+        padded.events[0].details = json!({"note":"192.168.1.20 said no","host":"a.example.test"});
         for name in ["voice_message_upload", "voice_something_new"] {
             padded.events.push(Event {
                 at_ms: 5,

@@ -192,10 +192,14 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
         }
         let mut report = report.ok_or(Failure::Invalid("Invalid diagnostic report"))?;
         report.validate().map_err(Failure::Invalid)?;
-        // Only the documented voice connection records are stored.
+        // Only the documented voice connection records are stored, and of
+        // their details only technical values, whatever a client sent.
         report
             .events
             .retain(|event| EVENT_NAMES.contains(&event.name.as_str()));
+        for event in &mut report.events {
+            event.details = technical(std::mem::take(&mut event.details));
+        }
         let started_at = report.started_at.to_rfc3339();
         // An upload repeated after a lost answer is the same episode: it
         // succeeds again without a second row or a use of the hourly budget.
@@ -255,7 +259,9 @@ fn store_report(pool: &DbPool, token: &str, report: Option<Report>) -> Result<()
 }
 
 /// Reports are kept for 30 days: older ones go at every upload and before
-/// every admin read, so none outlives that while uploads are quiet.
+/// every admin read, so none outlives that while uploads are quiet. Never in
+/// the watch-list replacement: an upload holds its watch row while it prunes,
+/// so deleting reports first and watch rows second could deadlock with it.
 fn expire(c: &mut PgConnection) -> Result<(), Failure> {
     execute(
         c,
@@ -287,10 +293,8 @@ where
             .map_err(|_| Failure::Limited)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (authorized, body) = instance_admin(&pool, &token, |c, session, _| {
-                expire(c)?;
-                work(c, session.account_id)
-            })?;
+            let (authorized, body) =
+                instance_admin(&pool, &token, |c, session, _| work(c, session.account_id))?;
             let _delivery = authorized.deliver().ok_or(Failure::Forbidden)?;
             Ok::<_, Failure>(body.into_response())
         })
@@ -315,6 +319,7 @@ async fn watch_list(
     headers: HeaderMap,
 ) -> Response {
     admin(pool, id, &headers, |c, _| {
+        expire(c)?;
         Ok(Json(WatchList {
             entries: entries(c)?,
             unknown: Vec::new(),
@@ -423,6 +428,7 @@ async fn report_page(
     admin(pool, id, &headers, move |c, _| {
         let invalid = || Failure::Invalid("Invalid report page");
         let page = page.ok_or_else(invalid)?;
+        expire(c)?;
         let severity = match page.severity.as_deref() {
             None | Some("") => None,
             Some(code) => Some(Severity::from_code(code).ok_or_else(invalid)?),
@@ -487,6 +493,7 @@ async fn report_detail(
         )
     };
     admin(pool, id, &headers, move |c, _| {
+        expire(c)?;
         let Some(report_id) = report_id else {
             return Ok(Err(missing()));
         };
