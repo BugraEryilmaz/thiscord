@@ -138,11 +138,11 @@ pub fn ZoomSettings() -> impl IntoView {
             <h3>{move || crate::i18n::t("Zoom")}</h3>
             <p class="settings-hint">{move || crate::i18n::t("Makes everything in Thiscord larger or smaller on this computer. Shortcuts: Ctrl and + or =, Ctrl and -, Ctrl and 0 to reset (⌘ on macOS).")}</p>
             <div class="flex flex-wrap items-center gap-2">
-                <button type="button" class="rounded bg-white/10 px-3 py-2 disabled:opacity-40" aria-label=move || crate::i18n::t("Zoom out") disabled=move || level.get() <= LEVELS[0] on:click=move |_| change(apply(level.get_untracked(), Step::Out))>"−"</button>
+                <button type="button" class="rounded bg-white/10 px-3 py-2 disabled:opacity-40" aria-label=move || crate::i18n::t("Zoom out") disabled={move || level.get() <= LEVELS[0]} on:click=move |_| change(apply(level.get_untracked(), Step::Out))>"−"</button>
                 <select class="rounded bg-surface p-2" aria-label=move || crate::i18n::t("Zoom") prop:value=move || level.get().to_string() on:change=move |e| if let Ok(next) = event_target_value(&e).parse() { change(next) }>
                     {LEVELS.map(|l| view! {<option value=l.to_string()>{format!("{l}%")}</option>})}
                 </select>
-                <button type="button" class="rounded bg-white/10 px-3 py-2 disabled:opacity-40" aria-label=move || crate::i18n::t("Zoom in") disabled=move || level.get() >= LEVELS[LEVELS.len() - 1] on:click=move |_| change(apply(level.get_untracked(), Step::In))>"+"</button>
+                <button type="button" class="rounded bg-white/10 px-3 py-2 disabled:opacity-40" aria-label=move || crate::i18n::t("Zoom in") disabled={move || level.get() >= LEVELS[LEVELS.len() - 1]} on:click=move |_| change(apply(level.get_untracked(), Step::In))>"+"</button>
                 <button type="button" class="rounded bg-white/10 px-3 py-2 disabled:opacity-40" disabled=move || level.get() == DEFAULT on:click=move |_| change(DEFAULT)>{move || crate::i18n::t("Reset")}</button>
             </div>
             <p role="status" class="text-red-300">{move || crate::i18n::message(error.get())}</p>
