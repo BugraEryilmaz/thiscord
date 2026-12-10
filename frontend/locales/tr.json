@@ -2169,7 +2169,7 @@
   "Internet line problem": "İnternet hattı sorunu",
   "UDP delayed": "UDP gecikiyor",
   "Unstable path to the server": "Sunucuya giden yol kararsız",
-  "Probes to the server were delayed or lost, but the hop before it has no healthy measurement to tell where: this device has no system ping, or the router or server does not answer it. Compare with the call quality and the computer probe.": "Sunucuya gönderilen yoklamalar gecikti veya kayboldu, ancak sorunun yerini gösterecek sağlıklı bir ölçüm önceki adımda yok: bu cihazda sistem pingi yok ya da yönlendirici veya sunucu yanıt vermiyor. Görüşme kalitesi ve bilgisayar yoklamasıyla karşılaştırın.",
+  "Probes to the server were delayed or lost, and the hop before it was not measured well enough to tell where: too few system pings were answered, or this device has none. Compare with the call quality and the computer probe.": "Sunucuya gönderilen yoklamalar gecikti veya kayboldu ve önceki adım sorunun yerini gösterecek kadar iyi ölçülemedi: yanıtlanan sistem pingi çok az ya da bu cihazda hiç yok. Görüşme kalitesi ve bilgisayar yoklamasıyla karşılaştırın.",
   "New connections delayed": "Yeni bağlantılar gecikiyor",
   "App ran late": "Uygulama geç çalıştı",
   "High CPU use": "Yüksek işlemci kullanımı",

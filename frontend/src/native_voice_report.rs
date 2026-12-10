@@ -182,8 +182,8 @@ fn files(queued: &mpsc::Receiver<Job>, reporter: &Reporter) {
             }
             Job::Wipe => {
                 let _ = fs::remove_file(&reporter.config);
-                for (_, _, path) in spooled() {
-                    let _ = fs::remove_file(path);
+                if let Some(directory) = spool_directory() {
+                    wipe_in(&directory);
                 }
                 continue;
             }
@@ -517,6 +517,16 @@ fn spooled_in(directory: &Path) -> Vec<(u64, AccountId, PathBuf)> {
     files
 }
 
+/// Empties the spool: waiting reports and whatever else is there, such as the
+/// temporary file of an interrupted write.
+fn wipe_in(directory: &Path) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes a report to `diagnostics/reports/<unix_ms>.<account>.json`, keeping
 /// the newest five. The name is what binds a waiting report to its account:
 /// it is uploaded only under that account's confirmed token.
@@ -832,6 +842,10 @@ mod tests {
             spool_in(&directory, &report, account(1));
         }
         assert_eq!(spooled_in(&directory).len(), SPOOLED);
+        // A wipe leaves nothing, bound to an account or not.
+        fs::write(directory.join("1765311300001.tmp"), b"{}").unwrap();
+        wipe_in(&directory);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir_all(directory).unwrap();
     }
 

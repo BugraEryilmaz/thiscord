@@ -19,11 +19,13 @@ Technical values only (`shared/src/diagnostics.rs`, `Report`):
   `EVENT_NAMES` are recorded, and the server stores only those: an event added
   to the log later is not reported until it is listed there, and voice
   messages, the soundboard and per-stream quality are not part of a report.
-  Of an event's details only technical values are kept: numbers, booleans and
-  short codes of at most 40 letters, digits, `_` and `-`, such as a failure
-  reason or a request id. Any other string is removed, on the device and again
-  on the server (`technical`), so an address, host name, URL, token or free
-  text cannot be part of a stored timeline.
+  Of an event's details only technical values are kept: numbers, booleans and,
+  in the fields listed in `CODE_FIELDS` (failure reasons, stages, states,
+  request ids), short codes of at most 40 letters, digits, `_` and `-`. Any
+  other string is removed, on the device and again on the server
+  (`technical`), so an address, a host or device name, a URL, a token or free
+  text is not part of a stored timeline, and a text field an event gains later
+  is not reported until it is listed.
   `voice_quality` is reduced to round trip, loss and the uplink network block.
   Two events exist for reports: `voice_candidate` (`kind`: `host`, `srflx`,
   `prflx` or `relay`, nothing else) and `voice_ice_state`.

@@ -685,7 +685,7 @@ fn code_hint(code: Code) -> &'static str {
             "System pings were fine but the app's own UDP probes were delayed or lost. Something is holding back UDP, such as a VPN, firewall or security software.",
         ),
         Code::PathUnstable => crate::i18n::t(
-            "Probes to the server were delayed or lost, but the hop before it has no healthy measurement to tell where: this device has no system ping, or the router or server does not answer it. Compare with the call quality and the computer probe.",
+            "Probes to the server were delayed or lost, and the hop before it was not measured well enough to tell where: too few system pings were answered, or this device has none. Compare with the call quality and the computer probe.",
         ),
         Code::NewFlowsDelayed => crate::i18n::t(
             "The established connection was fine but the first packets of new connections were lost. Typical of a firewall, security software or the router's connection tracking.",

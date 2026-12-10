@@ -82,12 +82,29 @@ pub const EVENT_NAMES: [&str; 30] = [
     "worker_scheduling_gap",
 ];
 
-/// Reduces event details to technical values: numbers, booleans and short
-/// codes such as `offer_timeout`, `ConnectionReset` or a request id. A code is
-/// at most 40 letters, digits, `_` and `-`, which no address, host name, URL,
-/// session token or sentence is. Every other string goes, with its key, and so
-/// does anything nested deeper than three levels. The client applies this to
-/// what it records and the server again to what it stores.
+/// The only detail fields of an event that may hold text, and then only a
+/// code: failure reasons, stages, states and request ids. A text field an
+/// event gains later is not reported until it is listed here.
+pub const CODE_FIELDS: [&str; 11] = [
+    "reason",
+    "stage",
+    "kind",
+    "state",
+    "code",
+    "outcome",
+    "operation",
+    "io_kind",
+    "level",
+    "request_id",
+    "error_request_id",
+];
+
+/// Reduces event details to technical values: numbers, booleans and, in the
+/// [`CODE_FIELDS`], short codes such as `offer_timeout`, `ConnectionReset` or
+/// a request id. A code is at most 40 letters, digits, `_` and `-`, which no
+/// address, URL, session token or sentence is. Every other string goes, with
+/// its key, and so does anything nested deeper than three levels. The client
+/// applies this to what it records and the server again to what it stores.
 pub fn technical(details: Value) -> Value {
     fn code(text: &str) -> bool {
         !text.is_empty()
@@ -96,26 +113,29 @@ pub fn technical(details: Value) -> Value {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     }
-    fn reduce(value: Value, depth: u8) -> Option<Value> {
+    fn reduce(value: Value, depth: u8, text: bool) -> Option<Value> {
         match value {
             Value::Null | Value::Bool(_) | Value::Number(_) => Some(value),
-            Value::String(text) => code(&text).then_some(Value::String(text)),
+            Value::String(value) => (text && code(&value)).then_some(Value::String(value)),
             Value::Array(items) if depth > 0 => Some(Value::Array(
                 items
                     .into_iter()
-                    .filter_map(|item| reduce(item, depth - 1))
+                    .filter_map(|item| reduce(item, depth - 1, false))
                     .collect(),
             )),
             Value::Object(map) if depth > 0 => Some(Value::Object(
                 map.into_iter()
                     .filter(|(key, _)| code(key))
-                    .filter_map(|(key, value)| Some((key, reduce(value, depth - 1)?)))
+                    .filter_map(|(key, value)| {
+                        let text = CODE_FIELDS.contains(&key.as_str());
+                        Some((key, reduce(value, depth - 1, text)?))
+                    })
                     .collect(),
             )),
             _ => None,
         }
     }
-    reduce(details, 3).unwrap_or(Value::Null)
+    reduce(details, 3, false).unwrap_or(Value::Null)
 }
 
 /// One join episode: every attempt from the first join until the call stayed

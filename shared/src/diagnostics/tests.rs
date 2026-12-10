@@ -240,30 +240,44 @@ fn event_details_keep_technical_values_only() {
         "connected_ms": null,
         "error_request_id": request,
         "error": {"kind": "io", "io_kind": "ConnectionReset", "os_code": 10054},
-        "network": {"uplink": {"jitter_ms": 3.5}},
+        "network": {"level": "degraded", "uplink": {"jitter_ms": 3.5}},
     });
     assert_eq!(technical(kept.clone()), kept);
-    // An address, a host, a URL, a 43-character token and a sentence are not codes.
+    // Text stays only in the listed fields: a device or host name elsewhere goes.
     let mut mixed = kept.clone();
     for (key, value) in [
-        ("address", json!("192.168.1.20")),
-        ("v6", json!("fe80::1")),
-        ("host", json!("turn.example.test")),
-        ("url", json!("https://example.test/a")),
-        ("token", json!("a".repeat(43))),
-        ("text", json!("hello there")),
+        ("host", json!("DESKTOP-ABC123")),
+        ("device", json!("Headset")),
         ("empty", json!("")),
         ("bad key", json!(1)),
         ("deep", json!({"a": {"b": {"c": 1}}})),
-        ("list", json!(["host", "10.0.0.1", 2])),
+        ("list", json!(["host", "reason", 2])),
     ] {
         mixed[key] = value;
     }
-    let mut expected = kept;
+    let mut expected = kept.clone();
     expected["deep"] = json!({"a": {}});
-    expected["list"] = json!(["host", 2]);
+    expected["list"] = json!([2]);
     assert_eq!(technical(mixed), expected);
-    assert_eq!(technical(json!("free text")), Value::Null);
+    // In a listed field only a code stays: no address, host, URL, token or sentence.
+    for value in [
+        json!("192.168.1.20"),
+        json!("fe80::1"),
+        json!("turn.example.test"),
+        json!("https://example.test/a"),
+        json!("a".repeat(43)),
+        json!("hello there"),
+        json!({"reason": "nested"}),
+    ] {
+        let mut other = kept.clone();
+        other["reason"] = value.clone();
+        let reduced = technical(other);
+        assert!(
+            reduced.get("reason").is_none_or(Value::is_object),
+            "{value}"
+        );
+    }
+    assert_eq!(technical(json!("offer_timeout")), Value::Null);
     assert_eq!(technical(json!(7)), json!(7));
 }
 
