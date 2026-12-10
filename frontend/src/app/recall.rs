@@ -3,13 +3,13 @@
 //! windows of the same account are not overwritten with a stale copy.
 use super::Ui;
 use leptos::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use thiscord_frontend::{
     navigation::Selection,
-    recall::{Memory, Place, restore, storage_key},
+    recall::{Memory, Place, SessionOrder, restore, storage_key},
 };
 use thiscord_shared::{
-    ChannelId,
+    ChannelId, GuildId,
     ids::ConversationId,
     permissions::{Channel, Guild},
 };
@@ -29,6 +29,8 @@ thread_local! {
     /// A channel selected for the user rather than by them (see [`preselect`]).
     static QUIET: Cell<Option<ChannelId>> = const { Cell::new(None) };
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Done) };
+    /// The server rail's order, fixed for the app session.
+    static SERVER_ORDER: RefCell<SessionOrder<GuildId>> = RefCell::default();
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -78,6 +80,31 @@ pub(super) fn quiet(opened: Option<ChannelId>) -> bool {
 /// the lists it needs have loaded (`docs/navigation.md`).
 pub(super) fn begin_session(ui: Ui) {
     PHASE.set(Phase::Servers(ui.navigation.get_untracked().current()));
+    SERVER_ORDER.take();
+}
+
+/// Sorts the joined servers into this session's rail order: most opened on
+/// this device first, fixed from the session's first list so the rail does
+/// not move while in use. Also forgets servers that were left.
+pub(super) fn arrange_servers(ui: Ui, guilds: &mut [Guild]) {
+    let joined: std::collections::BTreeSet<_> = guilds.iter().map(|g| g.id).collect();
+    let mut by_name: Vec<_> = guilds
+        .iter()
+        .map(|g| (thiscord_frontend::groups::sort_key(&g.name), g.id))
+        .collect();
+    by_name.sort();
+    let mut usage = Default::default();
+    update(ui, |memory| {
+        let changed = memory.retain_servers(&joined)
+            | memory.servers.retain(|g| joined.contains(g))
+            | memory.servers.see(by_name.iter().map(|(_, id)| *id));
+        usage = memory.servers.clone();
+        changed
+    });
+    let by_name: Vec<_> = by_name.into_iter().map(|(_, id)| id).collect();
+    SERVER_ORDER.with_borrow_mut(|order| {
+        order.arrange(guilds, |g| g.id, |_| usage.order(&by_name));
+    });
 }
 
 /// Something else (an invite) took over the launch: do not reopen the last place.
@@ -143,8 +170,20 @@ fn conversations_loaded(ui: Ui) {
     }
 }
 
-/// Reopens a waiting conversation and saves the current place.
+/// Reopens a waiting conversation, saves the current place and counts
+/// server opens.
 pub(super) fn track(ui: Ui) {
+    let server = Memo::new(move |_| ui.server.with(|h| h.as_ref().map(|h| h.guild.id)));
+    Effect::new(move |_| {
+        if let Some(guild) = server.get() {
+            untrack(|| {
+                update(ui, |memory| {
+                    memory.servers.record(guild);
+                    true
+                })
+            });
+        }
+    });
     Effect::new(move |_| {
         if ui.friends.connected.get() {
             untrack(|| conversations_loaded(ui));

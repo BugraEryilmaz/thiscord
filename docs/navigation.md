@@ -35,3 +35,17 @@ A pending invite link and anything that navigates before the lists load (your
 own clicks, a notification, a message link, a settings page) win over the
 restore. Phones reopen a server at its channel list, like a rail tap; a
 conversation opens as it does from the list.
+
+## Server rail order
+
+The rail lists the servers you open most on this device first. Each time a
+server opens (rail, keyboard, links, notifications, the launch restore, or
+again after Home) its count goes up by one. When a count
+reaches 200, every count halves, so old habits fade; at most 512 servers are
+counted and servers you left are forgotten. Equal counts keep the order this
+device first saw the servers (several new at once: by name).
+
+The order is computed once per app session, from the first server list after
+sign-in or launch, and then stays fixed so the rail does not move while you use
+it. Servers created or joined during the session go to the end until the next
+launch. Ctrl+Alt+↑/↓ and the keyboard roving order follow the rail.

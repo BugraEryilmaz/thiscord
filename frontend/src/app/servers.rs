@@ -101,9 +101,8 @@ pub(super) async fn refresh(ui: Ui) {
         return;
     }
     match result {
-        Ok(PermissionResponse::Guilds { guilds }) => {
-            let joined = guilds.iter().map(|g| g.id).collect();
-            super::recall::update(ui, |memory| memory.retain_servers(&joined));
+        Ok(PermissionResponse::Guilds { mut guilds }) => {
+            super::recall::arrange_servers(ui, &mut guilds);
             ui.guilds.set(guilds.clone());
             super::recall::servers_loaded(ui, &guilds);
             // Selection owns its ViewGuild response while loading. A list is not

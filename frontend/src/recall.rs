@@ -1,5 +1,6 @@
 //! Per-account, per-device navigation memory (`docs/navigation.md`): the last
-//! text channel read in each server and the last place open. Presentation only: the backend still
+//! text channel read in each server, the last place open and how often each
+//! server is opened (its rail order). Presentation only: the backend still
 //! authorizes every view, so remembered IDs are hints, never access grants.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,10 @@ use thiscord_shared::{
 
 /// Servers remembered at most; servers you left are dropped first.
 pub const SERVER_LIMIT: usize = 256;
+/// Items with usage counts at most (servers or conversations).
+pub const USAGE_LIMIT: usize = 512;
+/// When one count reaches this, every count halves, so old habits fade.
+pub const USAGE_CAP: u32 = 200;
 
 /// Saved in `localStorage` under [`storage_key`]. Unknown or broken values
 /// load as an empty memory.
@@ -22,6 +27,154 @@ pub struct Memory {
     /// Where the account was last, reopened at launch.
     #[serde(deserialize_with = "lenient")]
     pub last: Option<Place>,
+    /// How often each server was opened: the server rail's order.
+    #[serde(deserialize_with = "lenient_default")]
+    pub servers: Usage<GuildId>,
+}
+
+fn lenient_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    lenient(deserializer).map(Option::unwrap_or_default)
+}
+
+/// One item's use on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Entry {
+    /// Uses, halved for every item whenever one reaches [`USAGE_CAP`].
+    pub uses: u32,
+    /// When this device first saw the item; breaks ties between equal uses.
+    pub seen: u64,
+}
+
+/// Bounded usage counts for ordering items by how much they are used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, bound = "K: Ord + Serialize + serde::de::DeserializeOwned")]
+pub struct Usage<K> {
+    pub entries: BTreeMap<K, Entry>,
+    /// The next `seen` value.
+    pub next: u64,
+}
+impl<K> Default for Usage<K> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            next: 0,
+        }
+    }
+}
+impl<K: Ord + Copy> Usage<K> {
+    /// Notes items this device has not seen yet, in the given order (pass
+    /// them sorted by name: that order breaks ties). Returns whether it changed.
+    pub fn see(&mut self, items: impl IntoIterator<Item = K>) -> bool {
+        let mut changed = false;
+        for item in items {
+            if !self.entries.contains_key(&item) {
+                self.entries.insert(
+                    item,
+                    Entry {
+                        uses: 0,
+                        seen: self.next,
+                    },
+                );
+                self.next += 1;
+                changed = true;
+            }
+        }
+        self.bound();
+        changed
+    }
+
+    /// Counts one use of `item`.
+    pub fn record(&mut self, item: K) {
+        let seen = self.next;
+        let entry = self.entries.entry(item).or_insert(Entry { uses: 0, seen });
+        if entry.seen == seen {
+            self.next += 1;
+        }
+        entry.uses = entry.uses.saturating_add(1);
+        if entry.uses >= USAGE_CAP {
+            for entry in self.entries.values_mut() {
+                entry.uses /= 2;
+            }
+        }
+        self.bound();
+    }
+
+    /// Forgets items no longer listed (servers left, friends removed).
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|item, _| keep(item));
+        before != self.entries.len()
+    }
+
+    /// Bounded: drops the least used, most recently seen items first.
+    fn bound(&mut self) {
+        while self.entries.len() > USAGE_LIMIT {
+            let Some(item) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.uses, std::cmp::Reverse(e.seen)))
+                .map(|(item, _)| *item)
+            else {
+                return;
+            };
+            self.entries.remove(&item);
+        }
+    }
+
+    /// `items` most used first; equal use keeps the order first seen, then
+    /// the given order. Items never seen go last.
+    pub fn order(&self, items: &[K]) -> Vec<K> {
+        let mut ordered = items.to_vec();
+        ordered.sort_by_key(|item| {
+            let entry = self.entries.get(item);
+            (
+                std::cmp::Reverse(entry.map_or(0, |e| e.uses)),
+                entry.map_or(u64::MAX, |e| e.seen),
+            )
+        });
+        ordered
+    }
+}
+
+/// An order fixed for one app session, so lists do not move while in use:
+/// the first arrangement decides it; items new to the session go last, in
+/// the order they arrive, until the next launch.
+#[derive(Clone, Debug)]
+pub struct SessionOrder<K> {
+    rank: Option<Vec<K>>,
+}
+impl<K> Default for SessionOrder<K> {
+    fn default() -> Self {
+        Self { rank: None }
+    }
+}
+impl<K: Copy + PartialEq> SessionOrder<K> {
+    /// Sorts `items` into the session order; `initial` computes it the first time.
+    pub fn arrange<T>(
+        &mut self,
+        items: &mut [T],
+        key: impl Fn(&T) -> K,
+        initial: impl FnOnce(&[K]) -> Vec<K>,
+    ) {
+        let ids: Vec<K> = items.iter().map(&key).collect();
+        let rank = self.rank.get_or_insert_with(|| initial(&ids));
+        // A server left and rejoined in the same session goes to the end.
+        rank.retain(|id| ids.contains(id));
+        for id in ids {
+            if !rank.contains(&id) {
+                rank.push(id);
+            }
+        }
+        items.sort_by_key(|item| rank.iter().position(|id| *id == key(item)));
+    }
+
+    #[cfg(test)]
+    fn is_frozen(&self) -> bool {
+        self.rank.is_some()
+    }
 }
 
 /// A value a newer or older client wrote differently loads as `None`
@@ -198,6 +351,86 @@ mod tests {
         )));
         assert_eq!(other.last, None);
         assert_eq!(other.channels.get(&id(1)), Some(&id(3)));
+    }
+
+    #[test]
+    fn usage_orders_by_use_then_first_seen_then_given_order() {
+        let mut usage = Usage::<GuildId>::default();
+        // Seen in name order: 3, 1, 2.
+        assert!(usage.see([id(3), id(1), id(2)]));
+        assert!(!usage.see([id(1)]));
+        assert_eq!(usage.order(&[id(1), id(2), id(3)]), [id(3), id(1), id(2)]);
+        usage.record(id(2));
+        usage.record(id(2));
+        usage.record(id(1));
+        assert_eq!(usage.order(&[id(1), id(2), id(3)]), [id(2), id(1), id(3)]);
+        // Never seen: last, in the given order.
+        assert_eq!(
+            usage.order(&[id(9), id(8), id(3), id(2)]),
+            [id(2), id(3), id(9), id(8)]
+        );
+        // Leaving forgets the server.
+        assert!(usage.retain(|g| *g != id(2)));
+        assert_eq!(usage.order(&[id(1), id(2)]), [id(1), id(2)]);
+        assert!(!usage.entries.contains_key(&id(2)));
+    }
+
+    #[test]
+    fn usage_fades_old_habits_and_stays_bounded() {
+        let mut usage = Usage::<GuildId>::default();
+        for _ in 0..150 {
+            usage.record(id(1));
+        }
+        for _ in 0..60 {
+            usage.record(id(2));
+        }
+        assert_eq!(usage.order(&[id(1), id(2)]), [id(1), id(2)]);
+        // When a count reaches the cap every count halves, so a new favourite
+        // overtakes sooner than the old total would allow.
+        for _ in 0..140 {
+            usage.record(id(2));
+        }
+        assert_eq!(usage.entries[&id(1)].uses, 75);
+        assert_eq!(usage.entries[&id(2)].uses, USAGE_CAP / 2);
+        assert_eq!(usage.order(&[id(1), id(2)]), [id(2), id(1)]);
+        for n in 0..(USAGE_LIMIT as u32 + 20) {
+            usage.see([id(100 + n)]);
+        }
+        assert_eq!(usage.entries.len(), USAGE_LIMIT);
+        assert!(usage.entries.contains_key(&id(1)) && usage.entries.contains_key(&id(2)));
+    }
+
+    #[test]
+    fn session_order_freezes_until_next_launch_and_appends_new_items() {
+        let mut usage = Usage::<GuildId>::default();
+        usage.see([id(1), id(2), id(3)]);
+        usage.record(id(3));
+        let mut session = SessionOrder::default();
+        assert!(!session.is_frozen());
+        let mut rail = vec![id(1), id(2), id(3)];
+        session.arrange(&mut rail, |g| *g, |ids| usage.order(ids));
+        assert_eq!(rail, [id(3), id(1), id(2)]);
+        assert!(session.is_frozen());
+        // Using another server a lot does not move it during the session.
+        for _ in 0..5 {
+            usage.record(id(2));
+        }
+        // A server joined mid-session goes last; one left disappears.
+        let mut rail = vec![id(4), id(1), id(2), id(3)];
+        session.arrange(&mut rail, |g| *g, |_| unreachable!("frozen"));
+        assert_eq!(rail, [id(3), id(1), id(2), id(4)]);
+        let mut rail = vec![id(1), id(2), id(4)];
+        session.arrange(&mut rail, |g| *g, |_| unreachable!("frozen"));
+        assert_eq!(rail, [id(1), id(2), id(4)]);
+        // Rejoining it in the same session puts it at the end.
+        let mut rail = vec![id(3), id(1), id(2), id(4)];
+        session.arrange(&mut rail, |g| *g, |_| unreachable!("frozen"));
+        assert_eq!(rail, [id(1), id(2), id(4), id(3)]);
+        // The next launch uses the counts.
+        let mut next = SessionOrder::default();
+        let mut rail = vec![id(1), id(2), id(3)];
+        next.arrange(&mut rail, |g| *g, |ids| usage.order(ids));
+        assert_eq!(rail, [id(2), id(3), id(1)]);
     }
 
     #[test]
