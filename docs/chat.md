@@ -39,7 +39,7 @@ The composer shows sending/failed states. The conversation header shows the
 connection state while it is not connected, and transient errors (a failed send,
 reaction or download) for about five seconds or until the next success;
 successes are announced to screen readers only. Messages hold up to 4000 characters,
-counted as the server counts them (Unicode scalar values, so an emoji is one).
+counted as the server counts them (Unicode scalar values, not UTF-16 units).
 Nothing is cut off: within 200 characters of the limit the composer shows how many
 are left; over it, a red notice says how much too long the text is and Send (or
 Save, when editing) waits until it is shortened. Retry reuses the original client UUID,

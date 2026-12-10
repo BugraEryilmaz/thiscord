@@ -968,6 +968,9 @@ pub(in crate::app) fn ComposerBox(
                     Length::Fine => String::new(),
                 }}</p>
             </Show>
+            // Only crossing the limit is announced; the countdown would speak on
+            // every keystroke.
+            <p class="sr-only" role="status">{move || if too_long() { crate::i18n::t("The message is too long. Shorten it to send.") } else { "" }}</p>
         </footer>
     }
 }

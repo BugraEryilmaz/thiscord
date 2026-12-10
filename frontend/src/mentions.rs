@@ -1,5 +1,5 @@
 //! Mention highlighting and caret-aware completion. Browser selections use UTF-16.
-use thiscord_shared::chat::{MAX_MENTION_QUERY_CHARS, MAX_MESSAGE_CHARS};
+use thiscord_shared::chat::MAX_MENTION_QUERY_CHARS;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Span<'a> {
@@ -89,9 +89,6 @@ pub fn insert(text: &str, query: &Query, username: &str) -> Option<(String, u32)
     let prefix = format!("{before}@{username}");
     let space = if after.is_empty() { " " } else { "" };
     let result = format!("{prefix}{space}{after}");
-    if result.chars().count() > MAX_MESSAGE_CHARS {
-        return None;
-    }
     let caret =
         (prefix.encode_utf16().count() + space.len() + usize::from(after.starts_with(' '))) as u32;
     Some((result, caret))
@@ -106,9 +103,6 @@ pub fn splice(text: &str, start: u32, end: u32, insert: &str) -> Option<(String,
         _ => (text.len(), text.len()),
     };
     let result = format!("{}{insert}{}", &text[..a], &text[b..]);
-    if result.chars().count() > MAX_MESSAGE_CHARS {
-        return None;
-    }
     Some((
         result,
         (text[..a].encode_utf16().count() + insert.encode_utf16().count()) as u32,
@@ -118,6 +112,7 @@ pub fn splice(text: &str, start: u32, end: u32, insert: &str) -> Option<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thiscord_shared::chat::MAX_MESSAGE_CHARS;
     #[test]
     fn highlighting_preserves_text_and_separates_tag_punctuation() {
         let text = "🎮 @jukebox /status\nHi @User_12, thanks!\u{2003}@other.";
@@ -192,7 +187,9 @@ mod tests {
         // Offsets inside a surrogate pair or past the end append instead.
         assert_eq!(splice(text, 1, 1, "!"), Some(("🎮 hi!".into(), 6)));
         assert_eq!(splice(text, 99, 99, "!"), Some(("🎮 hi!".into(), 6)));
-        assert!(splice(&"a".repeat(MAX_MESSAGE_CHARS), 0, 0, "b").is_none());
+        // Going over the limit is shown by the composer, never silently refused.
+        let (long, _) = splice(&"a".repeat(MAX_MESSAGE_CHARS), 0, 0, "b").unwrap();
+        assert_eq!(long.chars().count(), MAX_MESSAGE_CHARS + 1);
     }
     #[test]
     fn insertion_preserves_surroundings_and_utf16_caret() {
@@ -209,9 +206,10 @@ mod tests {
         );
     }
     #[test]
-    fn insertion_respects_message_limit() {
+    fn insertion_may_pass_message_limit() {
         let text = format!("{} @a", "x".repeat(3997));
         let q = query(&text, 4000, 4000).unwrap();
-        assert!(insert(&text, &q, "long_name").is_none());
+        let (result, _) = insert(&text, &q, "long_name").unwrap();
+        assert!(result.chars().count() > MAX_MESSAGE_CHARS);
     }
 }
