@@ -659,8 +659,9 @@ revision records each server mute edge, including ownership-transfer releases;
 server deafen edges do not advance it. SFU refresh and native capture consume that
 revision even when both restriction and release commit before they observe a
 roster. Existing screen and camera sessions are retired; release allows only an
-explicit new start. Every server mute or deafen edge is still a microphone and
-receive-audio boundary. Native
+explicit new start. Every server mute edge (even when coalesced) and every observed
+server deafen edge is still a microphone and receive-audio boundary; a deafen and
+release that both commit unobserved restricted nothing, so need no boundary. Native
 microphone admission and playback also consume server restrictions independently
 of saved self controls. Media generations fence both ingress
 and queued egress across the commit. Sidebar and overlay use the combined flags.
