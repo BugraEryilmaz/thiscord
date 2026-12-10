@@ -156,15 +156,17 @@ impl State {
         })
     }
 
-    /// Accepted friends and groups for the conversation list, ordered by title.
-    /// `true` marks a group.
+    /// Accepted friends and groups for the conversation list: unread first
+    /// (unless `muted`), then by how much they are used on this device, fixed
+    /// for the session, then by title (docs/navigation.md). `true` marks a group.
     pub fn conversations(
         self,
         me: Option<thiscord_shared::AccountId>,
+        muted: impl Fn(ConversationId) -> bool,
     ) -> Vec<(ConversationId, bool)> {
         self.snapshot.with(|s| {
             let language = crate::i18n::language();
-            let mut rows: Vec<(String, ConversationId, bool)> = s
+            let mut rows: Vec<(String, ConversationId, bool, u32)> = s
                 .friends
                 .iter()
                 .filter(|f| f.relationship == Relationship::Friend)
@@ -173,6 +175,7 @@ impl State {
                         thiscord_frontend::groups::sort_key(&f.person.display_name),
                         f.conversation_id,
                         false,
+                        f.unread_count,
                     )
                 })
                 .chain(s.groups.iter().map(|g| {
@@ -181,13 +184,35 @@ impl State {
                         thiscord_frontend::groups::sort_key(&title),
                         g.conversation_id,
                         true,
+                        g.unread_count,
                     )
                 }))
                 .collect();
             rows.sort();
-            rows.into_iter().map(|(_, id, group)| (id, group)).collect()
+            let by_title: Vec<_> = rows.iter().map(|row| row.1).collect();
+            let ordered = super::recall::conversation_order(me, &by_title);
+            let row = |id: &ConversationId| rows.iter().find(|row| row.1 == *id);
+            thiscord_frontend::recall::unread_first(&ordered, |id| {
+                row(id).is_some_and(|row| row.3 > 0) && !muted(*id)
+            })
+            .into_iter()
+            .filter_map(|id| row(&id).map(|row| (id, row.2)))
+            .collect()
         })
     }
+}
+
+/// The conversation list in display order; muted conversations do not float.
+fn conversation_list(
+    ui: Ui,
+    me: Option<thiscord_shared::AccountId>,
+) -> Vec<(ConversationId, bool)> {
+    ui.friends.conversations(me, |conversation_id| {
+        super::notifications::muted(
+            ui,
+            thiscord_shared::notifications::Target::Conversation { conversation_id },
+        )
+    })
 }
 
 pub(super) fn count_text(count: u32) -> String {
@@ -210,6 +235,13 @@ pub(super) fn CountBubble(count: Signal<u32>, label: &'static str) -> impl IntoV
     }
 }
 pub(super) async fn request(ui: Ui, command: &Request) -> Result<Response, String> {
+    // Writing in a conversation makes it more popular (docs/navigation.md).
+    if let Request::Send {
+        conversation_id, ..
+    } = command
+    {
+        super::recall::used_conversation(ui, *conversation_id);
+    }
     let token = ui.token.get_untracked();
     let response = account_client::api_request(FRIENDS_PATH, command, token.as_deref()).await;
     if token != ui.token.get_untracked() {
@@ -569,10 +601,10 @@ async fn connected(ui: Ui, token: &str) -> Result<(), ()> {
 #[component]
 pub(super) fn Home(ui: Ui) -> impl IntoView {
     let filter = RwSignal::new("online");
-    // Friends and groups in one list, ordered by title.
+    // Friends and groups in one list: unread first, then by use (docs/navigation.md).
     let conversations = Memo::new(move |_| {
         let me = ui.account.with(|a| a.as_ref().map(|a| a.id));
-        ui.friends.conversations(me)
+        conversation_list(ui, me)
     });
     let roving = super::keyboard::Roving::new(
         move || conversations.with(|c| c.iter().map(|(id, _)| *id).collect()),
@@ -622,7 +654,7 @@ pub(super) fn Home(ui: Ui) -> impl IntoView {
 fn FriendList(ui: Ui, filter: RwSignal<&'static str>) -> impl IntoView {
     let friends = Memo::new(move |_| {
         let filter = filter.get();
-        ui.friends.snapshot.with(|s| {
+        let mut friends = ui.friends.snapshot.with(|s| {
             s.friends
                 .iter()
                 .filter(|f| match filter {
@@ -632,7 +664,14 @@ fn FriendList(ui: Ui, filter: RwSignal<&'static str>) -> impl IntoView {
                 })
                 .cloned()
                 .collect::<Vec<_>>()
-        })
+        });
+        // Messages is the phone DM list: the same order as the sidebar's.
+        if filter == "messages" {
+            let me = ui.account.with(|a| a.as_ref().map(|a| a.id));
+            let order = conversation_list(ui, me);
+            friends.sort_by_key(|f| order.iter().position(|(id, _)| *id == f.conversation_id));
+        }
+        friends
     });
     let calling = Memo::new(move |_| ui.friends.has_calls());
     let menu_open = RwSignal::new(None::<thiscord_shared::ids::ConversationId>);
@@ -695,8 +734,7 @@ fn FriendList(ui: Ui, filter: RwSignal<&'static str>) -> impl IntoView {
             return vec![];
         }
         let me = ui.account.with(|a| a.as_ref().map(|a| a.id));
-        ui.friends
-            .conversations(me)
+        conversation_list(ui, me)
             .into_iter()
             .filter(|(_, group)| *group)
             .map(|(id, _)| id)

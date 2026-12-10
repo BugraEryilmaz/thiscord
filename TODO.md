@@ -141,6 +141,13 @@ and single-process chat/media enforcement.
 
 - [x] Create/edit/delete guild HTTP commands, list memberships, join by ID/password and leave.
 - [x] Joined-server rail with circular initials avatars, names on hover, create/join dialogs.
+- [x] Servers open at the last text channel read there (per account, per device; docs/navigation.md).
+- [x] Launch reopens the last server, conversation or Home, falling back silently when access is gone.
+- [x] Server rail ordered by how often each server is opened on this device, fixed for the session.
+- [x] Rail unread pill and mention count per server (muted channels excluded), Mark server as read.
+- [x] Sidebar voice channels show n/8 occupancy and a Full state; full rooms explain instead of failing to join.
+- [x] DM list: unread first, then by use on this device (fixed for the session).
+- [x] Phone web layout: browser Back closes the member drawer, then returns from content to the list.
 - [x] Custom server icons: upload/replace/remove with ManageGuild, live rail/header/banner updates.
 - [x] Server join-password change/removal in Overview (ManageGuild, revision-checked).
 - [x] Invite links with optional expiry/use limits, revocation and join validation.

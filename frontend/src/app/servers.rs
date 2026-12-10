@@ -24,6 +24,7 @@ pub(super) fn home(ui: Ui) {
 pub(super) fn reset_session(ui: Ui) {
     ui.invites.clear_links();
     home(ui);
+    super::recall::begin_session(ui);
     ui.server_refresh
         .update(|generation| *generation = generation.wrapping_add(1));
 }
@@ -100,8 +101,10 @@ pub(super) async fn refresh(ui: Ui) {
         return;
     }
     match result {
-        Ok(PermissionResponse::Guilds { guilds }) => {
+        Ok(PermissionResponse::Guilds { mut guilds }) => {
+            super::recall::arrange_servers(ui, &mut guilds);
             ui.guilds.set(guilds.clone());
+            super::recall::servers_loaded(ui, &guilds);
             // Selection owns its ViewGuild response while loading. A list is not
             // an access grant and must not restore the previous guild's content.
             if current(ui, selection)
@@ -201,6 +204,43 @@ pub(super) fn select(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, S
     }
 }
 
+/// Opens the loaded server's remembered text channel, or its first one, unless
+/// a channel is already open (`docs/navigation.md`).
+pub(super) fn preselect(ui: Ui, id: GuildId) {
+    if ui.selected_channel.with_untracked(Option::is_some) {
+        return;
+    }
+    let Some(home) = ui.server.get_untracked().filter(|h| h.guild.id == id) else {
+        return;
+    };
+    let remembered = super::recall::read(ui).channels.get(&id).copied();
+    let channel = ui.sidebar_preferences.with_untracked(|p| {
+        thiscord_frontend::recall::opening_channel(
+            &home.channels,
+            &home.categories,
+            &p.pinned,
+            remembered,
+        )
+        .cloned()
+    });
+    if let Some(channel) = channel {
+        super::recall::preselect(ui, channel);
+    }
+}
+
+/// [`select`] for opening a server without a destination channel (rail,
+/// keyboard, create/join): it opens at the remembered channel.
+pub(super) fn open(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, String>> {
+    let selection = select(ui, id);
+    async move {
+        let opened = selection.await?;
+        if opened {
+            preselect(ui, id);
+        }
+        Ok(opened)
+    }
+}
+
 pub(super) fn navigate(ui: Ui, id: GuildId) {
     // Keep the open conversation/draft and don't restart a pending selection.
     // A failed selection has no loaded view and remains retryable.
@@ -210,7 +250,7 @@ pub(super) fn navigate(ui: Ui, id: GuildId) {
     if !ui.navigation.get_untracked().needs_navigation(id, loaded) {
         return;
     }
-    let selection = select(ui, id);
+    let selection = open(ui, id);
     leptos::task::spawn_local(async move {
         if let Err(error) = selection.await {
             ui.status.set(error);
@@ -260,11 +300,34 @@ fn GuildButton(ui: Ui, guild: Guild, roving: super::keyboard::Roving<GuildId>) -
     let id = guild.id;
     let (name, icon) = (guild.name.clone(), guild.icon_id);
     let current = move || ui.navigation.with(|n| n.current().guild == Some(id));
+    // Unread outside muted channels, and mentions (docs/navigation.md).
+    let indicator = Memo::new(move |_| super::server_unread::indicator(ui, id));
+    let label = {
+        let name = guild.name.clone();
+        move || {
+            let (unread, mentions) = indicator.get();
+            let mut parts = vec![name.clone()];
+            if unread {
+                parts.push(crate::i18n::t("Unread").to_owned());
+            }
+            if mentions == 1 {
+                parts.push(crate::i18n::t("1 mention").to_owned());
+            } else if mentions > 1 {
+                parts.push(thiscord_frontend::localized_format!(
+                    crate::i18n::language(),
+                    "{} mentions",
+                    super::friends::count_text(mentions)
+                ));
+            }
+            parts.join(", ")
+        }
+    };
     view! {
-        <li><button class="guild-button relative overflow-hidden" data-rove data-context-server=id.to_string() aria-haspopup="menu" class:selected=current
+        <li class:has-unread=move || indicator.get().0><button class="guild-button relative overflow-hidden" data-rove data-context-server=id.to_string() aria-haspopup="menu" class:selected=current
             aria-current=move || current().then_some("page") tabindex=roving.tabindex(id) on:focus=move |_| roving.focus(id)
-            aria-busy=move ||(current() && ui.navigation.get().pending).to_string() aria-label=guild.name.clone() data-tip=guild.name
-            on:click=move |_|navigate(ui,id)><crate::avatar::GuildIcon name=name icon_id=icon/></button></li>
+            aria-busy=move ||(current() && ui.navigation.get().pending).to_string() aria-label=label data-tip=guild.name
+            on:click=move |_|navigate(ui,id)><crate::avatar::GuildIcon name=name icon_id=icon/></button>
+            <span class="guild-mentions" aria-hidden="true"><super::friends::CountBubble count=Signal::derive(move ||indicator.get().1) label="mentions"/></span></li>
     }
 }
 
@@ -398,8 +461,35 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
     </ul>}
 }
 
+/// People connected to a voice channel of the open server, from its roster.
+pub(super) fn voice_occupancy(ui: Ui, channel: thiscord_shared::ChannelId) -> usize {
+    ui.voice_roster.with(|rosters| {
+        rosters
+            .iter()
+            .find(|r| r.channel_id == channel)
+            .map_or(0, |r| r.members.len())
+    })
+}
+
+/// Whether a voice channel of the open server is at the SFU's room capacity
+/// and you are not already in it, here or on another device (the server hands
+/// your own place over): joining would be refused.
+pub(super) fn voice_full(ui: Ui, channel: thiscord_shared::ChannelId) -> bool {
+    let me = super::groups::me(ui);
+    ui.voice.with(|v| v.channel_id != Some(channel))
+        && ui.voice_roster.with(|rosters| {
+            rosters
+                .iter()
+                .find(|r| r.channel_id == channel)
+                .is_some_and(|r| {
+                    r.members.len() >= thiscord_shared::voice::ROOM_CAPACITY
+                        && !r.members.iter().any(|m| Some(m.account_id) == me)
+                })
+        })
+}
+
 /// Screen-reader name for a sidebar channel: its name, kind, unread count,
-/// mentions and voice connection (the visual badges are not announced).
+/// mentions, occupancy and voice connection (the visual badges are not announced).
 fn channel_label(
     ui: Ui,
     guild: GuildId,
@@ -444,6 +534,21 @@ fn channel_label(
             parts.push(crate::i18n::t("mentions you").to_owned());
         }
     }
+    let people = if voice {
+        voice_occupancy(ui, channel)
+    } else {
+        0
+    };
+    if people >= thiscord_shared::voice::ROOM_CAPACITY {
+        parts.push(crate::i18n::t("Full").to_owned());
+    } else if people > 0 {
+        parts.push(thiscord_frontend::localized_format!(
+            crate::i18n::language(),
+            "{} of {} people",
+            people,
+            thiscord_shared::voice::ROOM_CAPACITY
+        ));
+    }
     if voice && ui.voice.with(|v| v.channel_id == Some(channel)) {
         parts.push(crate::i18n::t("Connected").to_owned());
     }
@@ -469,6 +574,7 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
     leptos::task::spawn_local(async move {
         refresh(ui).await;
     });
+    super::server_unread::host(ui);
     let open = move |create| {
         creating.set(create);
         name.set(String::new());
@@ -491,6 +597,8 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
             error.set(String::new());
             if super::dialog::open(&dialog) {
                 ui.invites.pending.set(None);
+                // The invite wins over reopening the last place.
+                super::recall::skip_restore();
                 super::invites::clear_fragment();
             }
         }
@@ -556,7 +664,7 @@ pub(super) fn ServerRail(ui: Ui) -> impl IntoView {
                     if current(ui, selection)
                         && ui.token.get_untracked() == token
                         && let Some(id) = id
-                        && let Err(message) = select(ui, id).await
+                        && let Err(message) = self::open(ui, id).await
                     {
                         ui.status.set(message);
                     }
@@ -771,6 +879,19 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
             selected.set(None);
         }
     });
+    // The server opens at this channel next time (docs/navigation.md).
+    Effect::new(move |_| {
+        let channel = selected.with(|c| {
+            c.as_ref()
+                .filter(|c| c.kind == ChannelKind::Text)
+                .map(|c| c.id)
+        });
+        if let Some(guild) = guild_id.get()
+            && let Some(channel) = channel
+        {
+            super::recall::update(ui, |memory| memory.remember_channel(guild, channel));
+        }
+    });
     view! {
         <Show when=move ||ui.server.get().is_some() fallback=move ||view!{
             <Show when=move ||ui.navigation.get().current().guild.is_some() fallback=move ||view!{<super::friends::Home ui=ui/>}>
@@ -813,6 +934,7 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
                                 <span class="min-w-0 flex-1 truncate">{name.clone()}</span>
                                 <Show when=move ||ui.sidebar_preferences.get().pinned.contains(&id)><span aria-label=move || crate::i18n::t("Pinned") class="channel-indicator"><Icon kind=Glyph::Pin/></span></Show>
                                 <Show when=move ||super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id })><span aria-label=move || crate::i18n::t("Notifications muted") class="channel-indicator"><Icon kind=Glyph::BellOff/></span></Show>
+                                {move ||(is_voice && voice_occupancy(ui,id)>0).then(||{let people=voice_occupancy(ui,id);let full=people>=thiscord_shared::voice::ROOM_CAPACITY;view!{<span class="voice-occupancy" class:voice-full=full aria-hidden="true" data-tip=move ||if full{crate::i18n::t("This voice channel is full")}else{crate::i18n::t("People in this voice channel")}>{if full{crate::i18n::t("Full").to_owned()}else{format!("{people}/{}",thiscord_shared::voice::ROOM_CAPACITY)}}</span>}})}
                                 {move||if super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id }){None}else{unread.with(|unread|unread.iter().find(|u|u.channel_id==id&&u.count>0).map(|u|(if u.count>=thiscord_shared::chat::UNREAD_COUNT_LIMIT{"999+".into()}else{u.count.to_string()},u.mentions>0)))}.map(|(count,mention)|view!{<span class="channel-badge" class:channel-badge-mention=mention>{count}{mention.then_some(" @")}</span>})}
                             </button>{is_voice.then(||view!{<VoiceRoster ui=ui guild=guild_id channel=id/>})}</li>}
                         }).collect_view()}}</ul>

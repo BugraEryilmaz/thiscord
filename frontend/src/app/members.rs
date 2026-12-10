@@ -160,6 +160,13 @@ impl State {
             }
         }
     }
+    /// Reactive: whether the narrow-layout drawer is showing.
+    pub(super) fn drawer_open(self) -> bool {
+        self.narrow.get() && self.drawer.get()
+    }
+    pub(super) fn close_drawer(self) {
+        self.drawer.set(false);
+    }
     fn open(self) -> bool {
         if self.narrow.get() {
             self.drawer.get()

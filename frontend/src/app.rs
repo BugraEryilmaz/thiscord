@@ -5,6 +5,7 @@ mod activity;
 mod admin;
 mod appearance;
 mod audio;
+mod back;
 mod browser_media;
 mod camera;
 mod camera_select;
@@ -32,11 +33,13 @@ mod notifications;
 mod permissions;
 mod profile;
 mod reauth;
+mod recall;
 mod safety;
 mod screen;
 mod screen_player;
 mod scripting_bots;
 mod search;
+mod server_unread;
 mod servers;
 mod settings;
 mod shortcuts;
@@ -841,7 +844,10 @@ pub fn App() -> impl IntoView {
             restoring.set(Restore::Done);
         });
     }
-    // Selecting a channel or conversation opens it on phones.
+    recall::track(ui);
+    back::track(ui);
+    // Selecting a channel or conversation opens it on phones, unless the app
+    // chose it (a server opening at its remembered channel).
     let opened = Memo::new(move |_| {
         (
             ui.selected_channel.with(|c| c.as_ref().map(|c| c.id)),
@@ -850,7 +856,8 @@ pub fn App() -> impl IntoView {
     });
     Effect::new(move |previous: Option<()>| {
         let (channel, conversation) = opened.get();
-        if previous.is_some() && (channel.is_some() || conversation.is_some()) {
+        let quiet = recall::quiet(channel);
+        if previous.is_some() && !quiet && (channel.is_some() || conversation.is_some()) {
             ui.mobile_content.set(true);
         }
     });

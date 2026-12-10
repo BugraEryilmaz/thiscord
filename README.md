@@ -90,13 +90,20 @@ colours and tags, profile cards and member actions (see
 [member list](docs/chat.md#member-list-and-profile-cards)). Members can set a
 per-server nickname, and role colours tint names in chat, voice and mentions
 ([role colors and nicknames](docs/permissions.md#role-colors-sections-and-nicknames)).
+Thiscord reopens the last server or conversation at launch, servers open at
+the text channel you last read there, and the server rail lists the servers you
+open most first (fixed for the session), remembered per account on each device;
+the DM list puts unread conversations first, then the ones you use most.
+Rail icons show unread servers and mention counts, and a server's context menu
+can mark it read (see [navigation memory](docs/navigation.md)).
 The UI works from the keyboard: **Ctrl/⌘+K** opens a quick switcher for servers,
 channels and friends, **Alt+↑/↓** (with Shift: unread only) moves between channels,
 **Ctrl+Alt+↑/↓** between servers, **Esc** marks the open channel read and **Ctrl/⌘+/**
 lists every shortcut. Lists use arrow keys, dialogs keep and restore focus, and screen
 readers get landmarks and polite announcements (see [accessibility](docs/accessibility.md)).
 Sidebar controls show immediate hover/focus hints
-outside the scroll area. Visible voice channels show participants before joining;
+outside the scroll area. Visible voice channels show participants (n/8, or Full
+at capacity) before joining;
 clicking a voice channel joins directly while keeping the current text chat open.
 Clicking that channel again opens its voice room without reconnecting.
 Hover **Voice connected** for brief latency, health and drop diagnostics; click
