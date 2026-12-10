@@ -4,11 +4,21 @@
 use std::collections::VecDeque;
 use thiscord_shared::{
     ids::CallId,
-    notifications::{Alert, Request},
+    notifications::{Alert, Kind, Request, Target},
 };
 
 pub fn can_present(alert: &Alert, ringing: &[CallId]) -> bool {
     alert.call_id.is_none_or(|id| ringing.contains(&id))
+}
+
+/// A message alert for the chat already on screen in a focused, visible app
+/// window plays no sound and shows no banner, mentions included. `open` is the
+/// server channel or conversation currently shown, if any. Calls still ring.
+pub fn already_seen(alert: &Alert, open: Option<Target>, focused: bool) -> bool {
+    focused
+        && matches!(alert.kind, Kind::DirectMessage | Kind::GuildMessage)
+        && alert.call_id.is_none()
+        && open == Some(alert.target)
 }
 
 #[derive(Clone, Default)]
@@ -36,7 +46,63 @@ impl PreferenceQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thiscord_shared::notifications::{Delivery, Kind, Snooze, Target};
+    use thiscord_shared::notifications::{Delivery, Snooze};
+    fn alert(kind: Kind, target: Target) -> Alert {
+        Alert {
+            id: "a".into(),
+            target,
+            kind,
+            title: "Source".into(),
+            delivery: Delivery::default_for(kind),
+            actor: None,
+            call_id: None,
+            version: None,
+            guild_icon_id: None,
+        }
+    }
+    #[test]
+    fn open_chat_in_a_focused_window_is_silent_but_calls_and_other_chats_alert() {
+        let conversation = Target::Conversation {
+            conversation_id: "22222222-2222-4222-8222-222222222222".parse().unwrap(),
+        };
+        let other = Target::Conversation {
+            conversation_id: "33333333-3333-4333-8333-333333333333".parse().unwrap(),
+        };
+        let channel = Target::Channel {
+            guild_id: "44444444-4444-4444-8444-444444444444".parse().unwrap(),
+            channel_id: "55555555-5555-4555-8555-555555555555".parse().unwrap(),
+        };
+        let sibling = Target::Channel {
+            guild_id: "44444444-4444-4444-8444-444444444444".parse().unwrap(),
+            channel_id: "66666666-6666-4666-8666-666666666666".parse().unwrap(),
+        };
+        let dm = alert(Kind::DirectMessage, conversation);
+        assert!(already_seen(&dm, Some(conversation), true));
+        // Unfocused or hidden window, another chat open, or nothing open.
+        assert!(!already_seen(&dm, Some(conversation), false));
+        assert!(!already_seen(&dm, Some(other), true));
+        assert!(!already_seen(&dm, Some(channel), true));
+        assert!(!already_seen(&dm, None, true));
+        // Server messages, mentions included (same kind and target).
+        let message = alert(Kind::GuildMessage, channel);
+        assert!(already_seen(&message, Some(channel), true));
+        assert!(!already_seen(&message, Some(sibling), true));
+        assert!(!already_seen(&message, Some(channel), false));
+        // Calls always ring; voice and update alerts are not chat messages.
+        let mut call = alert(Kind::IncomingCall, conversation);
+        call.call_id = Some("11111111-1111-4111-8111-111111111111".parse().unwrap());
+        assert!(!already_seen(&call, Some(conversation), true));
+        assert!(!already_seen(
+            &alert(Kind::VoiceJoin, channel),
+            Some(channel),
+            true
+        ));
+        assert!(!already_seen(
+            &alert(Kind::Update, Target::Updates),
+            Some(Target::Updates),
+            true
+        ));
+    }
     #[test]
     fn delayed_native_failure_does_not_restore_an_ended_call_in_app() {
         let call = "11111111-1111-4111-8111-111111111111".parse().unwrap();

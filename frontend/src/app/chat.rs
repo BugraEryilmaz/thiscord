@@ -113,6 +113,10 @@ impl Composer {
     }
 }
 impl Chat {
+    /// The server channel this panel shows.
+    pub(super) fn location(self) -> (GuildId, ChannelId) {
+        (self.guild, self.channel)
+    }
     fn alive(self) -> bool {
         self.ui.chat_epoch.try_get_untracked() == Some(self.epoch)
     }

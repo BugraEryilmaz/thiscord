@@ -37,7 +37,11 @@ Escape returns to the parent menu. It opens to the left near the window edge.
 Banners include the same snooze choices. A source override applies to every event
 from that source; **Use event defaults** restores separate message/call/voice defaults. Snoozing does
 not change the underlying settings or remove message history. Own messages and
-own voice transitions do not alert. Voice membership replacements/resumptions do
+own voice transitions do not alert. A direct, group or server message (mentions
+included) for the conversation or channel you have open plays no sound and shows
+no banner while the app window is focused and visible (desktop window focus; in
+a browser, the tab is visible and focused); calls still ring. This is decided on
+the client (`notification_queue::already_seen`); other devices still alert. Voice membership replacements/resumptions do
 not produce join/leave pairs. Voice notifications go to other participants in the
 room, not everyone looking at its sidebar roster. Deafen suppresses notification
 audio locally.

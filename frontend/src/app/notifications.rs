@@ -222,10 +222,46 @@ struct BrowserAudio {
     active: Option<web_sys::AudioBufferSourceNode>,
 }
 thread_local! { static BROWSER_AUDIO: std::cell::RefCell<Option<BrowserAudio>> = const { std::cell::RefCell::new(None) }; }
+/// The server channel or conversation on screen, if any.
+fn open_target(ui: Ui) -> Option<Target> {
+    if ui.page.get_untracked() != "servers" {
+        return None;
+    }
+    match ui.navigation.with_untracked(|n| n.current().guild) {
+        Some(guild) => ui
+            .active_chat
+            .get_untracked()
+            .map(|chat| chat.location())
+            .filter(|(guild_id, _)| *guild_id == guild)
+            .map(|(guild_id, channel_id)| Target::Channel {
+                guild_id,
+                channel_id,
+            }),
+        None => ui
+            .friends
+            .selected
+            .get_untracked()
+            .map(|conversation_id| Target::Conversation { conversation_id }),
+    }
+}
+/// The app window is focused and visible (desktop window focus, browser tab).
+fn window_focused() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| !d.hidden() && d.has_focus().unwrap_or(false))
+}
 fn receive(ui: Ui, mut alert: Alert, replayed: bool) {
     // The server already withholds alerts during Do Not Disturb; this also covers
     // alerts that were in flight when it was turned on from another device.
     if untrack(|| do_not_disturb(ui)) {
+        return;
+    }
+    // You are already reading this chat: no chime or banner.
+    if thiscord_frontend::notification_queue::already_seen(
+        &alert,
+        open_target(ui),
+        window_focused(),
+    ) {
         return;
     }
     if let Target::Conversation { conversation_id } = alert.target
