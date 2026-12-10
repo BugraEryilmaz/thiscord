@@ -11,10 +11,10 @@ use crate::app::{
 };
 use leptos::prelude::*;
 use std::cell::Cell;
-use thiscord_frontend::attachments::{PendingSend as Pending, can_send};
+use thiscord_frontend::attachments::{Length, PendingSend as Pending, can_send, length};
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId, MessageId, Timestamp,
-    chat::{ChatMessage, ChatRequest, ChatResponse, MAX_MESSAGE_CHARS},
+    chat::{ChatMessage, ChatRequest, ChatResponse},
     friends::{DirectMessage, Request, Response},
     ids::ConversationId,
     permissions::Permission,
@@ -625,7 +625,12 @@ pub(in crate::app) fn ComposerBox(
             composer.end_edit();
         }
     });
+    let size = Memo::new(move |_| draft.with(|content| length(content)));
+    let too_long = move || matches!(size.get(), Length::Over(_));
     let ready = move || {
+        if too_long() {
+            return false;
+        }
         if let Some(id) = editing.get() {
             let count = room.edited(id).map_or(0, |(count, _)| count);
             draft.with(|content| can_send(content, count))
@@ -638,7 +643,8 @@ pub(in crate::app) fn ComposerBox(
             return;
         }
         let content = draft.get_untracked();
-        if !untrack(ready) || content.chars().count() > MAX_MESSAGE_CHARS {
+        // Over-long text is never cut; the composer explains why it waits.
+        if !untrack(ready) {
             return;
         }
         if let Some(id) = editing.get_untracked() {
@@ -883,7 +889,9 @@ pub(in crate::app) fn ComposerBox(
                             on:blur=move |_| if let Some(m) = mentions { m.dismiss(); }
                             on:compositionstart=move |_| if let Some(m) = mentions { m.composition(true); }
                             on:compositionend=move |_| if let Some(m) = mentions { m.composition(false); }
-                            rows="1" maxlength="4000" placeholder=placeholder prop:value=move||draft.get()
+                            rows="1" placeholder=placeholder
+                            aria-invalid=move || too_long().then_some("true")
+                            aria-describedby=move || (size.get() != Length::Fine).then_some("composer-length") prop:value=move||draft.get()
                             disabled=move || !thread.writable.get()
                             on:paste=move |ev: leptos::ev::ClipboardEvent| {
                                 // Screenshots and copied files become attachments; text pastes normally.
@@ -912,6 +920,15 @@ pub(in crate::app) fn ComposerBox(
                     <button class="composer-send" aria-label=move ||if editing.get().is_some(){crate::i18n::t("Save message")}else{crate::i18n::t("Send message")} data-tip=move ||if editing.get().is_some(){crate::i18n::t("Save")}else{crate::i18n::t("Send")} disabled=move||saving.get()||!ready()||disabled.get()><Icon kind=Glyph::Send/></button>
                 </div>
             </form>
+            <Show when=move || size.get() != Length::Fine>
+                <p id="composer-length" class="composer-length" class:composer-length-over=too_long>{move || match size.get() {
+                    Length::Over(1) => crate::i18n::t("The message is 1 character too long. Shorten it to send.").to_owned(),
+                    Length::Over(n) => thiscord_frontend::localized_format!(crate::i18n::language(), "The message is {} characters too long. Shorten it to send.", n),
+                    Length::Left(1) => crate::i18n::t("1 character left").to_owned(),
+                    Length::Left(n) => thiscord_frontend::localized_format!(crate::i18n::language(), "{} characters left", n),
+                    Length::Fine => String::new(),
+                }}</p>
+            </Show>
         </footer>
     }
 }

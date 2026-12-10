@@ -38,7 +38,11 @@ channels; private conversations do not offer them.
 The composer shows sending/failed states. The conversation header shows the
 connection state while it is not connected, and transient errors (a failed send,
 reaction or download) for about five seconds or until the next success;
-successes are announced to screen readers only. Retry reuses the original client UUID,
+successes are announced to screen readers only. Messages hold up to 4000 characters,
+counted as the server counts them (Unicode scalar values, so an emoji is one).
+Nothing is cut off: within 200 characters of the limit the composer shows how many
+are left; over it, a red notice says how much too long the text is and Send (or
+Save, when editing) waits until it is shortened. Retry reuses the original client UUID,
 so a response lost after commit cannot create a duplicate. Unsent drafts are kept
 in memory per channel and private conversation while you switch between them; they
 are cleared on sign-out and never persisted to disk. Pending sends stay with the

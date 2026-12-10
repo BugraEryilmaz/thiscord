@@ -173,6 +173,8 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 .composer-send:disabled { background: var(--tint-6); color: color-mix(in srgb, var(--color-muted) 80%, transparent); cursor: default; }
 .composer-send svg { width: 18px; height: 18px; }
 .composer-hint { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; }
+.composer-length { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; text-align: right; }
+.composer-length.composer-length-over { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-weight: 600; text-align: left; }
 @media (hover: none), (pointer: coarse) { .settings-close span, .mention-popover-hint { display: none; } }
 @media (max-width: 767px) { .pane-header .presence-pill { display: none; } }
 .composer-error { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-size: 14px; }
