@@ -19,6 +19,35 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static APP_RUN: u64 = (js_sys::Math::random() * 9_007_199_254_740_991.0) as u64 + 1;
+}
+/// This app run, so a remembered window ID is trusted on its own only until
+/// the app restarts (the system reuses IDs).
+pub(super) fn app_run() -> u64 {
+    APP_RUN.with(|run| *run)
+}
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+/// The picker's remembered source and options on this device.
+pub(super) fn saved_share() -> thiscord_frontend::screen_choice::SavedShare {
+    let text = storage().and_then(|s| {
+        s.get_item(thiscord_frontend::screen_choice::STORAGE_KEY)
+            .ok()
+            .flatten()
+    });
+    thiscord_frontend::screen_choice::SavedShare::decode(text.as_deref())
+}
+pub(super) fn save_share(saved: &thiscord_frontend::screen_choice::SavedShare) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(
+            thiscord_frontend::screen_choice::STORAGE_KEY,
+            &saved.encode(),
+        );
+    }
+}
+
 /// Resumes the share a restart paused: the same source, audio and quality.
 /// Falls back to an error message when that source is gone.
 pub(super) async fn resume_share() -> Result<(), String> {
@@ -116,6 +145,10 @@ pub(super) fn ScreenControls(ui: Ui) -> impl IntoView {
         .await;
     });
     let choose = move |_| {
+        // Preselect the last share's options and, once listed, its source.
+        let saved = saved_share();
+        quality.set(saved.quality);
+        audio.set(saved.audio);
         picking.set(true);
         busy.set(true);
         error.set(String::new());
@@ -128,7 +161,12 @@ pub(super) fn ScreenControls(ui: Ui) -> impl IntoView {
             }
             match result {
                 Ok(value) => {
-                    screens.set(value.iter().any(|s| matches!(s.id, SourceId::Monitor(_))));
+                    let pick = saved.pick(&value, app_run());
+                    screens.set(match pick {
+                        Some(index) => matches!(value[index].id, SourceId::Monitor(_)),
+                        None => value.iter().any(|s| matches!(s.id, SourceId::Monitor(_))),
+                    });
+                    selected.set(pick);
                     sources.set(value);
                 }
                 Err(message) => error.set(message),
@@ -180,7 +218,10 @@ pub(super) fn ScreenControls(ui: Ui) -> impl IntoView {
                         leptos::task::spawn_local(async move {
                             let request=json!({"source":source.id,"audio":audio,"quality":quality});
                             let result=native::<()>("screen_start",request.clone()).await;
-                            if result.is_ok(){LAST_SHARE.with(|last|*last.borrow_mut()=Some(request));}
+                            if result.is_ok(){
+                                LAST_SHARE.with(|last|*last.borrow_mut()=Some(request));
+                                let mut saved=saved_share();saved.remember(Some(&source),audio,quality,app_run());save_share(&saved);
+                            }
                             if busy.is_disposed(){return;}
                             match result{Ok(())=>{status.update(|s|s.sharing=true);picking.set(false);},Err(message)=>error.set(message)}
                             busy.set(false);
