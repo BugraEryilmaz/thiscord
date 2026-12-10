@@ -1,7 +1,9 @@
 //! Browser-independent attachment policy and retry payloads.
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId,
-    chat::{ChatRequest, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS},
+    chat::{ChatRequest, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CHARS},
+    friends,
+    ids::ConversationId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,10 +59,46 @@ impl PendingSend {
             spoilers: self.spoilers.clone(),
         }
     }
+    /// The same frozen send for a private conversation (which has no replies).
+    pub fn direct_request(&self, conversation_id: ConversationId) -> friends::Request {
+        friends::Request::Send {
+            conversation_id,
+            client_id: self.id,
+            content: self.content.clone(),
+            attachments: self.attachment_ids.clone(),
+            spoilers: self.spoilers.clone(),
+        }
+    }
 }
 
 pub fn can_send(content: &str, attachments: usize) -> bool {
     (!content.trim().is_empty() || attachments > 0) && attachments <= MAX_MESSAGE_ATTACHMENTS
+}
+
+/// The composer shows how many characters are left this close to the limit.
+pub const LENGTH_WARNING: usize = 200;
+
+/// Where a message stands against `MAX_MESSAGE_CHARS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Length {
+    Fine,
+    /// Within `LENGTH_WARNING` of the limit: this many characters are left.
+    Left(usize),
+    /// Too long by this many characters; it cannot be sent.
+    Over(usize),
+}
+
+/// Counts characters the way the server validates messages: Unicode scalar
+/// values (Rust `char`s), not the UTF-16 units a textarea `maxlength` counts.
+pub fn length(content: &str) -> Length {
+    let count = content.chars().count();
+    if count > MAX_MESSAGE_CHARS {
+        Length::Over(count - MAX_MESSAGE_CHARS)
+    } else if MAX_MESSAGE_CHARS - count <= LENGTH_WARNING {
+        Length::Left(MAX_MESSAGE_CHARS - count)
+    } else {
+        Length::Fine
+    }
 }
 
 /// Reserve before fetching; holds compressed Blob bytes until the last view closes.
@@ -141,6 +179,29 @@ mod tests {
         }
         assert!(preview_kind("image/png") == PreviewKind::Image);
         assert!(preview_kind("video/mp4") == PreviewKind::Video);
+    }
+    #[test]
+    fn length_counts_characters_like_the_server() {
+        assert_eq!(length(""), Length::Fine);
+        assert_eq!(length(&"a".repeat(3800 - 1)), Length::Fine);
+        assert_eq!(length(&"a".repeat(3800)), Length::Left(200));
+        assert_eq!(length(&"a".repeat(4000)), Length::Left(0));
+        assert_eq!(length(&"a".repeat(4001)), Length::Over(1));
+        // An emoji is one character for the server but two UTF-16 units, so a
+        // `maxlength="4000"` would have cut this message at 2000 emoji.
+        let emoji = "😀".repeat(4000);
+        assert_eq!(emoji.encode_utf16().count(), 8000);
+        assert_eq!(length(&emoji), Length::Left(0));
+        assert_eq!(length(&"😀".repeat(4002)), Length::Over(2));
+        // Combining marks and newlines count as their own characters.
+        assert_eq!(
+            length(&format!("{}e\u{301}\n", "a".repeat(3997))),
+            Length::Left(0)
+        );
+        assert_eq!(
+            length(&format!("{}e\u{301}\n", "a".repeat(3998))),
+            Length::Over(1)
+        );
     }
     #[test]
     fn attachment_only_and_file_limits() {

@@ -172,9 +172,15 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 .composer-send:hover:not(:disabled) { background: color-mix(in srgb, var(--color-brand) 86%, var(--color-white)); }
 .composer-send:disabled { background: var(--tint-6); color: color-mix(in srgb, var(--color-muted) 80%, transparent); cursor: default; }
 .composer-send svg { width: 18px; height: 18px; }
-.composer-send.composer-send-text { padding: 0 14px; }
 .composer-hint { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; }
-#private-message-hint { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.composer-length { color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 12px; text-align: right; }
+.composer-length.composer-length-over { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-weight: 600; text-align: left; }
+.pins-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 16px; color: color-mix(in srgb, var(--color-content) 85%, var(--color-muted)); font-size: 13px; font-weight: 600; cursor: pointer; }
+.pins-toggle:hover { background: var(--tint-4); }
+.pins-toggle svg { width: 16px; height: 16px; flex-shrink: 0; }
+.pins-toggle > svg { color: var(--brand-ink); }
+.pins-chevron { display: grid; transition: transform .15s ease; }
+.pins-toggle[aria-expanded="false"] .pins-chevron { transform: rotate(180deg); }
 @media (hover: none), (pointer: coarse) { .settings-close span, .mention-popover-hint { display: none; } }
 @media (max-width: 767px) { .pane-header .presence-pill { display: none; } }
 .composer-error { color: color-mix(in srgb, var(--color-danger) 55%, var(--color-white)); font-size: 14px; }
@@ -183,12 +189,6 @@ time, .tabular-nums { font-variant-numeric: tabular-nums; }
 .composer-banner svg { width: 16px; height: 16px; color: var(--brand-ink); }
 .composer-banner-action { flex-shrink: 0; color: var(--brand-ink); font-weight: 600; cursor: pointer; }
 .composer-banner-action:hover { text-decoration: underline; }
-.composer-queue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.composer-queue:not(:has(.composer-chip, .composer-error:not(:empty))) { display: none; }
-.composer-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 4px 4px 4px 10px; border: 1px solid var(--hairline); border-radius: 999px; background: var(--tint-4); font-size: 14px; }
-.composer-chip svg { width: 14px; height: 14px; }
-.composer-chip-remove { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--color-muted); cursor: pointer; }
-.composer-chip-remove:hover { background: var(--tint-8); color: var(--color-white); }
 
 /* Toasts share the popover surface; phones keep them above the account dock. */
 .app-toast { position: fixed; z-index: 50; right: 20px; bottom: 20px; display: flex; align-items: center; gap: 12px; max-width: min(380px, calc(100vw - 24px)); padding: 8px 8px 8px 14px; border: 1px solid var(--tint-8); border-radius: var(--radius-lg); background: var(--color-popover); color: var(--color-content); box-shadow: var(--shadow-2); font-size: 14px; animation: toast-in .18s ease-out; }
@@ -399,24 +399,23 @@ dialog header > button.icon-button:last-child svg { width: 18px; height: 18px; }
 .skip-link { position: fixed; left: 8px; top: calc(8px + env(safe-area-inset-top, 0px)); z-index: 200; padding: 8px 14px; border-radius: 8px; background: var(--color-brand); color: var(--color-on-brand); font-weight: 600; transform: translateY(-300%); }
 .skip-link:focus { transform: none; }
 /* Message tools stay out of the transcript until the row is being used. */
-.message-row, .direct-row { position: relative; padding-top: 14px; }
-.message-row.message-grouped, .direct-row.message-grouped { padding-top: 2px; }
-.message-row:focus-within, .direct-row:focus-within { z-index: 3; }
+.message-row { position: relative; padding-top: 14px; }
+.message-row.message-grouped { padding-top: 2px; }
+.message-row:focus-within { z-index: 3; }
 .message-body { display: flex; gap: 14px; border-radius: var(--radius-md); padding: 3px 12px; outline: none; }
-.message-row:focus-within > .message-body, .direct-row:focus-within > .message-body { background-image: linear-gradient(var(--tint-3), var(--tint-3)); }
-@media (hover: hover) { .message-row:hover > .message-body, .direct-row:hover > .message-body { background-image: linear-gradient(var(--tint-3), var(--tint-3)); } }
+.message-row:focus-within > .message-body { background-image: linear-gradient(var(--tint-3), var(--tint-3)); }
+@media (hover: hover) { .message-row:hover > .message-body { background-image: linear-gradient(var(--tint-3), var(--tint-3)); } }
 .message-body.message-editing { background-color: color-mix(in srgb, var(--color-brand) 8%, transparent); box-shadow: inset 2px 0 0 var(--brand-light); }
 /* Grouped follow-ups keep the avatar column; their time shows on hover. */
 .message-gutter { width: 40px; flex-shrink: 0; }
 .message-hover-time { display: block; padding-top: 4px; text-align: right; font-size: 12px; line-height: 1rem; color: color-mix(in srgb, var(--color-muted) 90%, transparent); white-space: nowrap; opacity: 0; }
-.message-row:focus-within .message-hover-time, .direct-row:focus-within .message-hover-time { opacity: 1; }
-@media (hover: hover) { .message-row:hover .message-hover-time, .direct-row:hover .message-hover-time { opacity: 1; } }
+.message-row:focus-within .message-hover-time { opacity: 1; }
+@media (hover: hover) { .message-row:hover .message-hover-time { opacity: 1; } }
 .unread-divider { display: flex; align-items: center; gap: 8px; margin: 0 12px 8px; color: color-mix(in srgb, var(--color-danger) 60%, var(--color-white)); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
 .unread-divider::before, .unread-divider::after { content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--color-danger) 45%, transparent); }
 .direct-actions { position: absolute; top: -14px; right: 12px; z-index: 2; display: flex; gap: 2px; padding: 3px; border: 1px solid var(--tint-8); border-radius: var(--radius-md); background: color-mix(in srgb, var(--color-raised) 70%, var(--color-popover)); box-shadow: var(--shadow-2); opacity: 0; pointer-events: none; transition: opacity .1s; }
-.direct-row:focus-within .direct-actions { opacity: 1; pointer-events: auto; }
-@media (hover: hover) { .direct-row:hover .direct-actions { opacity: 1; pointer-events: auto; } }
-.direct-row.message-grouped .direct-actions { top: -14px; }
+.message-row:focus-within .direct-actions { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .message-row:hover .direct-actions { opacity: 1; pointer-events: auto; } }
 /* Emoji palette: composer popover and the expanded reaction picker. */
 .emoji-popover { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 30; width: 300px; max-width: calc(100vw - 32px); padding: 8px; border: 1px solid var(--tint-8); border-radius: var(--radius-lg); background: var(--color-popover); box-shadow: var(--shadow-2); }
 .emoji-grid { max-height: 260px; overflow-y: auto; overscroll-behavior: contain; }
@@ -456,7 +455,7 @@ dialog header > button.icon-button:last-child svg { width: 18px; height: 18px; }
 @media (hover: none), (pointer: coarse) {
   /* Visually hidden (still reachable by screen readers) until the message has focus. */
   .message-actions, .direct-actions { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); border: 0; box-shadow: none; }
-  .message-row:focus-within .message-actions, .direct-row:focus-within .direct-actions { position: static; width: max-content; height: auto; margin: 8px 0 2px auto; padding: 3px; overflow: visible; clip-path: none; border: 1px solid var(--tint-8); }
+  .message-row:focus-within .message-actions, .message-row:focus-within .direct-actions { position: static; width: max-content; height: auto; margin: 8px 0 2px auto; padding: 3px; overflow: visible; clip-path: none; border: 1px solid var(--tint-8); }
   .message-actions .icon-button, .direct-actions .icon-button { width: 44px; height: 44px; }
   .composer-send { min-width: 44px; height: 44px; }
   .segmented-item { min-height: 44px; min-width: 44px; }
@@ -1596,7 +1595,6 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .queued-spoiler-toggle { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; color: var(--color-muted); cursor: pointer; }
 .queued-spoiler-toggle:hover { background: var(--tint-7); color: var(--color-white); }
 .queued-spoiler-toggle svg { width: 15px; height: 15px; }
-.composer-chip.composer-chip-spoiler { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-brand) 50%, transparent); }
 
 /* Edit history. */
 .edited-marker { margin-left: 4px; padding: 0 2px; border-radius: 4px; color: color-mix(in srgb, var(--color-muted) 92%, transparent); font-size: 11px; cursor: pointer; transition: color .12s, background .12s; }

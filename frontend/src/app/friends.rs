@@ -1,3 +1,7 @@
+use super::chat::{
+    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, StatusPill,
+    Target, Thread,
+};
 use super::{
     Field, Ui,
     icons::{Glyph, Icon},
@@ -10,7 +14,7 @@ use futures_util::{
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use thiscord_shared::{
-    ClientMessageId,
+    MessageId,
     friends::*,
     ids::{CallId, ConversationId},
 };
@@ -851,6 +855,70 @@ fn AddFriend(ui: Ui) -> impl IntoView {
     }
 }
 
+/// One open private conversation: the shared thread plus its bounded window.
+#[derive(Clone, Copy)]
+pub(super) struct Direct {
+    pub(super) thread: Thread,
+    pub(super) id: ConversationId,
+    pub(super) messages: RwSignal<Vec<DirectMessage>>,
+    highlight: RwSignal<Option<MessageId>>,
+    pending_jump: RwSignal<Option<MessageId>>,
+    first_unread: RwSignal<Option<MessageId>>,
+    /// Following the newest message.
+    bottom: RwSignal<bool>,
+    /// Showing an older page instead of the live window.
+    past: RwSignal<bool>,
+}
+impl Direct {
+    /// Back to the live window, following new messages.
+    pub(super) fn latest(self) {
+        if self.past.get_untracked() {
+            self.pending_jump.set(None);
+            self.highlight.set(None);
+            self.past.set(false);
+            self.thread.ui.friends.before.set(None);
+        }
+        self.bottom.set(true);
+        self.scroll_to_bottom();
+    }
+    fn scroll_to_bottom(self) {
+        let list = self.thread.list;
+        request_animation_frame(move || {
+            if let Some(node) = list.get_untracked() {
+                node.set_scroll_top(node.scroll_height());
+            }
+        });
+    }
+    /// A message the server confirmed; newer revisions win. A send also joins
+    /// the window; an edit or deletion only updates a row that is shown.
+    pub(super) fn merge(self, message: DirectMessage, sent: bool) {
+        let client = message.client_id;
+        if message.deleted {
+            self.thread.forget_downloads(message.id);
+        }
+        self.messages.update(
+            |rows| match rows.iter_mut().find(|old| old.id == message.id) {
+                Some(old) => {
+                    if old.revision <= message.revision {
+                        *old = message;
+                    }
+                }
+                None if sent => {
+                    rows.push(message);
+                    rows.sort_by_key(|m| (m.created_at, m.id));
+                }
+                None => {}
+            },
+        );
+        if sent {
+            self.thread.pending.update(|p| p.retain(|p| p.id != client));
+            if self.bottom.get_untracked() {
+                self.scroll_to_bottom();
+            }
+        }
+    }
+}
+
 #[component]
 fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     let search = super::search::State::new(
@@ -859,14 +927,42 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             conversation_id: Some(id),
         },
     );
-    let highlight = RwSignal::new(None::<thiscord_shared::MessageId>);
-    let pending_jump = RwSignal::new(None::<thiscord_shared::MessageId>);
+    let friend = Memo::new(move |_| ui.friends.friend(id));
+    let group = Memo::new(move |_| ui.friends.group(id));
+    let thread = Thread::new(
+        ui,
+        Target::Conversation(id),
+        Signal::derive(move || {
+            friend.with(|f| {
+                f.as_ref()
+                    .is_some_and(|f| f.relationship == Relationship::Friend)
+            }) || group.with(Option::is_some)
+        }),
+        "",
+    );
+    let direct = Direct {
+        thread,
+        id,
+        messages: RwSignal::new(vec![]),
+        highlight: RwSignal::new(None),
+        pending_jump: RwSignal::new(None),
+        first_unread: RwSignal::new(None),
+        bottom: RwSignal::new(true),
+        past: RwSignal::new(false),
+    };
+    let Direct {
+        messages,
+        highlight,
+        pending_jump,
+        first_unread,
+        bottom,
+        past,
+        ..
+    } = direct;
+    let room = Room::Direct(direct);
+    let composer = Composer::new(thread);
     let saved_top = StoredValue::new(0);
-    let messages = RwSignal::new(Vec::<DirectMessage>::new());
     let older = RwSignal::new(None);
-    let draft = super::draft_signal(ui, super::Draft::Conversation(id), || false);
-    let input = NodeRef::<leptos::html::Textarea>::new();
-    let edit_request = RwSignal::new(None::<thiscord_shared::MessageId>);
     // Unread count when the conversation opened, consumed by the first history.
     let unread_on_open = StoredValue::new(
         ui.friends
@@ -885,27 +981,25 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             })
             .unwrap_or(0),
     );
-    let first_unread = RwSignal::new(None::<thiscord_shared::MessageId>);
-    let error = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
     let loading = RwSignal::new(false);
-    // Frozen payload of a failed send: ID, text, attachments, spoilers and
-    // whether it was a voice message (which leaves the draft untouched).
-    #[allow(clippy::type_complexity)]
-    let retry = RwSignal::new(
-        None::<(
-            ClientMessageId,
-            String,
-            Vec<thiscord_shared::AttachmentId>,
-            Vec<thiscord_shared::AttachmentId>,
-            bool,
-        )>,
-    );
-    let uploads = super::direct_attachments::Uploads::new(ui, id);
+    // A new session drops uploads, sends and previews; a friends-socket
+    // reconnect, which rechecks private access, reloads previews.
+    Effect::new(move |_| {
+        ui.token.track();
+        thread.access_generation.update(|g| *g += 1);
+        thread.drop_attachments();
+    });
+    Effect::new(move |was: Option<bool>| {
+        let connected = ui.friends.connected.get();
+        if was == Some(false) && connected {
+            thread.drop_attachments();
+        }
+        connected
+    });
     on_cleanup(move || {
         ui.friends.typing_at.set(0.0);
     });
-    let list = NodeRef::<leptos::html::Div>::new();
+    let list = thread.list;
     Effect::new(move |_| {
         if !search.active.get() {
             request_animation_frame(move || {
@@ -915,8 +1009,6 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             });
         }
     });
-    let bottom = RwSignal::new(true);
-    let past = RwSignal::new(false);
     let acknowledged = StoredValue::new(None);
     let reading = StoredValue::new(false);
     let session = ui.token.get_untracked();
@@ -972,8 +1064,6 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     });
     // The owner drops this browser-local timer when the conversation unmounts.
     StoredValue::new_local(read_timer);
-    let friend = Memo::new(move |_| ui.friends.friend(id));
-    let group = Memo::new(move |_| ui.friends.group(id));
     let is_group = move || group.with(Option::is_some);
     let group_title = move || {
         group.with(|g| {
@@ -1037,16 +1127,22 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                 }
                 first_unread.set(first.filter(|_| remaining == 0));
             }
+            // A send whose response was lost is confirmed by the snapshot.
+            let delivered = |p: &thiscord_frontend::attachments::PendingSend| {
+                history.messages.iter().any(|m| m.client_id == p.id)
+            };
+            if thread.pending.with_untracked(|p| p.iter().any(delivered)) {
+                thread.pending.update(|p| p.retain(|p| !delivered(p)));
+            }
             if changed {
                 // The live window is a complete bounded snapshot, so reconnect
                 // cannot leave a gap after more than one page of missed messages.
+                for message in history.messages.iter().filter(|m| m.deleted) {
+                    thread.forget_downloads(message.id);
+                }
                 messages.set(history.messages);
                 if bottom.get_untracked() && !search.active.get_untracked() {
-                    request_animation_frame(move || {
-                        if let Some(node) = list.get_untracked() {
-                            node.set_scroll_top(node.scroll_height());
-                        }
-                    });
+                    direct.scroll_to_bottom();
                 }
             }
             if let Some(target) = pending_jump.get_untracked() {
@@ -1065,7 +1161,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                         }
                     });
                 } else {
-                    error.set("That message is no longer available".into());
+                    thread.fail("That message is no longer available");
                 }
             }
         }
@@ -1074,10 +1170,9 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         let Some(before) =
             thiscord_frontend::direct_history::before_including(hit.created_at, hit.id)
         else {
-            error.set("That message is no longer available".into());
+            thread.fail("That message is no longer available");
             return;
         };
-        error.set(String::new());
         bottom.set(false);
         past.set(true);
         highlight.set(Some(hit.id));
@@ -1089,156 +1184,22 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         // exact bounded history page after the jump, including on reconnect.
         ui.friends.before.set(Some(before));
     });
-    let submit = move |client_id: ClientMessageId,
-                       content: String,
-                       attachments: Vec<thiscord_shared::AttachmentId>,
-                       spoilers: Vec<thiscord_shared::AttachmentId>,
-                       voice: bool| {
-        if content.trim().is_empty() && attachments.is_empty() {
-            return;
-        }
-        busy.set(true);
-        error.set(String::new());
-        retry.set(Some((
-            client_id,
-            content.clone(),
-            attachments.clone(),
-            spoilers.clone(),
-            voice,
-        )));
-        ui.friends.typing_at.set(0.0);
-        leptos::task::spawn_local(async move {
-            let result = request(
-                ui,
-                &Request::Send {
-                    conversation_id: id,
-                    client_id,
-                    content,
-                    attachments,
-                    spoilers,
-                },
-            )
-            .await;
-            if busy.is_disposed() {
-                return;
-            }
-            busy.set(false);
-            match result {
-                Ok(Response::Message { message }) => {
-                    pending_jump.set(None);
-                    highlight.set(None);
-                    messages.update(|m| {
-                        if !m.iter().any(|old| old.id == message.id) {
-                            m.push(message);
-                            m.sort_by_key(|m| (m.created_at, m.id));
-                        }
-                    });
-                    past.set(false);
-                    ui.friends.before.set(None);
-                    if !voice {
-                        uploads.files.set(vec![]);
-                        uploads.spoilers.set(vec![]);
-                        draft.set(String::new());
-                    }
-                    retry.set(None);
-                    bottom.set(true);
-                    request_animation_frame(move || {
-                        if let Some(node) = list.get_untracked() {
-                            node.set_scroll_top(node.scroll_height());
-                        }
-                    });
-                }
-                Err(e) => error.set(e),
-                _ => {}
+    let typing = Signal::derive(move || {
+        let typing = ui.friends.snapshot.with(|s| {
+            if s.conversation_id == Some(id) {
+                s.typing.clone()
+            } else {
+                vec![]
             }
         });
-    };
-    let send = move || {
-        if busy.get_untracked()
-            || uploads.busy.get_untracked()
-            || !ui.friends.connected.get_untracked()
-        {
-            return;
-        }
-        let payload = retry.get_untracked().or_else(|| {
-            window()
-                .crypto()
-                .ok()?
-                .random_uuid()
-                .parse()
-                .ok()
-                .map(|id| {
-                    let files: Vec<_> =
-                        uploads.files.get_untracked().iter().map(|a| a.id).collect();
-                    let spoilers = uploads
-                        .spoilers
-                        .get_untracked()
-                        .into_iter()
-                        .filter(|s| files.contains(s))
-                        .collect();
-                    (id, draft.get_untracked(), files, spoilers, false)
-                })
-        });
-        let Some((client_id, content, attachments, spoilers, voice)) = payload else {
-            error.set("Could not create a message ID".into());
-            return;
-        };
-        submit(client_id, content, attachments, spoilers, voice);
-    };
-    // Voice messages go out alone; the draft and staged files stay.
-    let send_voice = Callback::new(move |recorded: super::voice_message::Recorded| {
-        // Never replace a text send in flight or its frozen retry payload.
-        if busy.get_untracked() || retry.with_untracked(Option::is_some) {
-            error.set("Send or discard the pending message first".into());
-            return;
-        }
-        let Some(client_id) = window()
-            .crypto()
-            .ok()
-            .and_then(|c| c.random_uuid().parse().ok())
-        else {
-            error.set("Could not create a message ID".into());
-            return;
-        };
-        let attachment = recorded.attachment.id;
-        let spoilers = if recorded.spoiler {
-            vec![attachment]
+        if !ui.friends.connected.get() || typing.is_empty() {
+            String::new()
+        } else if is_group() {
+            super::groups::typing(ui, id, &typing).unwrap_or_default()
         } else {
-            vec![]
-        };
-        submit(client_id, String::new(), vec![attachment], spoilers, true);
+            crate::i18n::t("Typing…").to_owned()
+        }
     });
-    on_cleanup(super::voice_message::stop_all);
-    let keydown = move |ev: leptos::ev::KeyboardEvent| {
-        // Up in an empty composer edits your newest message in this window.
-        if ev.key() == "ArrowUp"
-            && !ev.shift_key()
-            && !ev.ctrl_key()
-            && !ev.alt_key()
-            && !ev.meta_key()
-            && !ev.is_composing()
-            && draft.with_untracked(String::is_empty)
-            && retry.with_untracked(Option::is_none)
-            && let Some(me) = ui.account.with_untracked(|a| a.as_ref().map(|a| a.id))
-            && let Some(last) = messages.with_untracked(|rows| {
-                rows.iter()
-                    .rev()
-                    .find(|m| m.author_id == me && !m.deleted)
-                    .map(|m| m.id)
-            })
-        {
-            ev.prevent_default();
-            edit_request.set(Some(last));
-            return;
-        }
-        // Preserve IME candidate selection and Shift+Enter newlines.
-        if ev.key() == "Enter" && !ev.shift_key() && !ev.is_composing() && ev.key_code() != 229 {
-            ev.prevent_default();
-            if !ev.repeat() {
-                send();
-            }
-        }
-    };
     let live = Memo::new(move |_| super::groups::live_call(ui, id));
     let online = move || {
         group.with(|g| {
@@ -1246,18 +1207,22 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                 .map_or(0, |g| g.members.iter().filter(|m| m.online).count())
         })
     };
-    view! {<div class="chat-layout"><section class="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    view! {<div class="chat-layout"><section class="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+        on:dragover=move |ev: leptos::ev::DragEvent| composer.drag_over(&ev)
+        on:drop=move |ev: leptos::ev::DragEvent| composer.drop_files(&ev)>
+        <super::chat::DownloadHost thread/>
         <Show when=is_group>
         <header data-context-conversation=id.to_string() class="pane-header gap-3"><button class="icon-button lg:hidden" aria-label=move || crate::i18n::t("Back to friends") on:click=move |_|{ui.mobile_content.set(false);ui.friends.selected.set(None);}><Icon kind=Glyph::Back/></button>
             <super::groups::GroupAvatar ui group=group/>
             <div class="min-w-0 flex-1"><super::groups::Title ui id/><p class="truncate text-xs text-muted">{move ||thiscord_frontend::groups::member_count(group.with(|g|g.as_ref().map_or(0,|g|g.members.len())),crate::i18n::language())}" · "{move ||thiscord_frontend::localized_format!(crate::i18n::language(), "{} online", online())}</p></div>
+            <StatusPill thread/>
             <button class="icon-button disabled:opacity-40" class:text-success=move ||live.with(Option::is_some) aria-label=move ||if live.with(Option::is_some){crate::i18n::t("Join group call")}else{crate::i18n::t("Start group call")} data-tip=move ||if live.with(Option::is_some){crate::i18n::t("Join call")}else{crate::i18n::t("Start group call")} disabled=move ||!available(ui) || !ui.friends.connected.get() || live.with(|c|c.as_ref().is_some_and(|c|ui.voice.with(|v|v.connected && v.channel_id==Some(c.voice_channel())))) on:click=move |_|super::groups::call(ui,id)><Icon kind=Glyph::Phone/></button>
             <button class="icon-button header-optional" aria-label=move || crate::i18n::t("Add friends to group") data-tip=move || crate::i18n::t("Add friends") disabled=move ||group.with(|g|g.as_ref().is_some_and(|g|g.members.len()>=MAX_GROUP_MEMBERS)) on:click=move |_|super::groups::open_picker(ui,super::groups::Picker::Add {conversation_id:id})><Icon kind=Glyph::Plus/></button>
             <button class="icon-button" aria-label=move || crate::i18n::t("Group members") data-tip=move ||if ui.friends.members_open.get(){crate::i18n::t("Hide members")}else{crate::i18n::t("Show members")} aria-pressed=move ||ui.friends.members_open.get().to_string() on:click=move |_|ui.friends.members_open.update(|o| *o = !*o)><Icon kind=Glyph::Users/></button>
             <super::search::Launcher state=search/></header>
         </Show>
         <Show when=move ||!is_group()>
-        <header data-context-conversation=id.to_string() class="pane-header gap-3"><button class="icon-button lg:hidden" aria-label=move || crate::i18n::t("Back to friends") on:click=move |_|{ui.mobile_content.set(false);ui.friends.selected.set(None);}><Icon kind=Glyph::Back/></button><span class="relative shrink-0"><crate::avatar::Avatar class="size-8 text-xs" name=Signal::derive(move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()) avatar_id=Signal::derive(move ||friend.get().and_then(|f|f.person.avatar_id))/><span class="presence-dot header" class:online=move ||friend.get().is_some_and(|f|f.online)></span></span><div class="min-w-0 flex-1"><h2 class="pane-title truncate">{move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()}</h2><Show when=move ||friend.get().is_some_and(|f|status_line(&f).is_some())><p class="truncate text-xs text-muted">{move ||friend.get().and_then(|f|status_line(&f))}</p></Show></div><span class="presence-pill hidden md:inline-flex" class:online=move ||friend.get().is_some_and(|f|f.online)>{move ||if friend.get().is_some_and(|f|f.online){crate::i18n::t("Online")}else{crate::i18n::t("Offline")}}</span><button class="icon-button disabled:opacity-40" aria-label=move || crate::i18n::t("Start private voice call") data-tip=move || crate::i18n::t("Voice call (desktop)") disabled=move ||!available(ui) || ui.friends.has_calls() on:click=move |_|action(ui,Request::StartCall {conversation_id:id})><Icon kind=Glyph::Phone/></button><button class="icon-button" aria-label=move || crate::i18n::t("Start a group with this friend") data-tip=move || crate::i18n::t("Add friends") disabled=move ||!ui.friends.connected.get() on:click=move |_|super::groups::open_picker(ui,super::groups::Picker::Create {preselected:friend.get_untracked().map(|f|vec![f.person.id]).unwrap_or_default()})><Icon kind=Glyph::Users/></button><super::search::Launcher state=search/></header>
+        <header data-context-conversation=id.to_string() class="pane-header gap-3"><button class="icon-button lg:hidden" aria-label=move || crate::i18n::t("Back to friends") on:click=move |_|{ui.mobile_content.set(false);ui.friends.selected.set(None);}><Icon kind=Glyph::Back/></button><span class="relative shrink-0"><crate::avatar::Avatar class="size-8 text-xs" name=Signal::derive(move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()) avatar_id=Signal::derive(move ||friend.get().and_then(|f|f.person.avatar_id))/><span class="presence-dot header" class:online=move ||friend.get().is_some_and(|f|f.online)></span></span><div class="min-w-0 flex-1"><h2 class="pane-title truncate">{move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()}</h2><Show when=move ||friend.get().is_some_and(|f|status_line(&f).is_some())><p class="truncate text-xs text-muted">{move ||friend.get().and_then(|f|status_line(&f))}</p></Show></div><StatusPill thread/><span class="presence-pill hidden md:inline-flex" class:online=move ||friend.get().is_some_and(|f|f.online)>{move ||if friend.get().is_some_and(|f|f.online){crate::i18n::t("Online")}else{crate::i18n::t("Offline")}}</span><button class="icon-button disabled:opacity-40" aria-label=move || crate::i18n::t("Start private voice call") data-tip=move || crate::i18n::t("Voice call (desktop)") disabled=move ||!available(ui) || ui.friends.has_calls() on:click=move |_|action(ui,Request::StartCall {conversation_id:id})><Icon kind=Glyph::Phone/></button><button class="icon-button" aria-label=move || crate::i18n::t("Start a group with this friend") data-tip=move || crate::i18n::t("Add friends") disabled=move ||!ui.friends.connected.get() on:click=move |_|super::groups::open_picker(ui,super::groups::Picker::Create {preselected:friend.get_untracked().map(|f|vec![f.person.id]).unwrap_or_default()})><Icon kind=Glyph::Users/></button><super::search::Launcher state=search/></header>
         </Show>
         <Show when=is_group><super::groups::CallBar ui id/></Show>
         <super::search::Bar state=search/>
@@ -1272,12 +1237,12 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             <Show when=move ||older.get().is_some()><button class="mb-4 text-sm text-brand disabled:opacity-50" disabled=move ||loading.get() on:click=move |_| {
                 let before=older.get_untracked();if loading.get_untracked(){return;}pending_jump.set(None);highlight.set(None);loading.set(true);past.set(true);ui.friends.before.set(before.clone());
 
-                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {mut history})=>{messages.with_untracked(|current|thiscord_frontend::direct_history::preserve_revisions(&mut history.messages,current));past.set(true);older.set(history.older);messages.set(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>error.set(e),_=>{}}});
+                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {mut history})=>{messages.with_untracked(|current|thiscord_frontend::direct_history::preserve_revisions(&mut history.messages,current));past.set(true);older.set(history.older);messages.set(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>thread.fail(e),_=>{}}});
             }>{move ||if loading.get(){crate::i18n::t("Loading…")}else{crate::i18n::t("Older messages")}}</button></Show>
-            <Show when=move ||past.get()><button class="mb-4 ml-4 text-sm text-brand" on:click=move |_|{pending_jump.set(None);highlight.set(None);bottom.set(true);past.set(false);ui.friends.before.set(None);}>{move || crate::i18n::t("Jump to latest")}</button></Show>
+            <Show when=move ||past.get()><button class="mb-4 ml-4 text-sm text-brand" on:click=move |_|direct.latest()>{move || crate::i18n::t("Jump to latest")}</button></Show>
             <p class="text-sm text-white/60" role="status">{move ||if loading.get(){crate::i18n::t("Loading…")}else{""}}</p>
-            <Show when=move ||messages.get().is_empty() && !loading.get()><div class="private-empty empty-state"><span class="empty-state-icon"><Icon kind=Glyph::Lock/></span><h3 class="empty-state-title">{move || crate::i18n::t("Start a conversation")}</h3><p class="mt-2 text-sm text-white/60">{move ||if is_group(){crate::i18n::t("Only members of this group can access this conversation.")}else{crate::i18n::t("Only you and your friend can access this conversation.")}}</p></div></Show>
-            <Show when=move ||older.get().is_none() && !messages.get().is_empty()>
+            <Show when=move ||messages.with(Vec::is_empty) && thread.pending.with(Vec::is_empty) && !loading.get()><div class="private-empty empty-state"><span class="empty-state-icon"><Icon kind=Glyph::Lock/></span><h3 class="empty-state-title">{move || crate::i18n::t("Start a conversation")}</h3><p class="mt-2 text-sm text-white/60">{move ||if is_group(){crate::i18n::t("Only members of this group can access this conversation.")}else{crate::i18n::t("Only you and your friend can access this conversation.")}}</p></div></Show>
+            <Show when=move ||older.get().is_none() && !messages.with(Vec::is_empty)>
                 <div class="conversation-start">
                     <Show when=is_group fallback=move ||view!{<crate::avatar::Avatar class="size-16 text-2xl" name=Signal::derive(move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()) avatar_id=Signal::derive(move ||friend.get().and_then(|f|f.person.avatar_id))/>}>
                         <super::groups::GroupAvatar ui group=group large=true/>
@@ -1286,98 +1251,55 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                     <p>{move ||if is_group(){if group.with(|g|g.as_ref().is_some_and(|g|g.name.trim().is_empty())){thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your group with {}.", group_title())}else{thiscord_frontend::localized_format!(crate::i18n::language(), "Welcome to {}. This is the beginning of the group.", group_title())}}else{thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your private conversation with {}.", friend.get().map(|f|f.person.display_name).unwrap_or_default())}}</p>
                 </div>
             </Show>
-            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||messages.get() key=|m|m.id children=move |m|view!{<DirectRow ui id message=m messages people=people.into() highlight edit_request first_unread/>}/></ol>
+            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||messages.get() key=|m|m.id children=move |m|view!{<DirectRow direct composer message=m people=people.into()/>}/></ol>
+            <PendingRows room/>
         </div>
-        <p class="px-6 text-xs text-white/60" role="status">{move ||{
-            let typing=ui.friends.snapshot.with(|s|if s.conversation_id==Some(id) {s.typing.clone()} else {vec![]});
-            if !ui.friends.connected.get() || typing.is_empty() {String::new()}
-            else if is_group() {super::groups::typing(ui,id,&typing).unwrap_or_default()}
-            else {crate::i18n::t("Typing…").to_owned()}
-        }}</p>
-        <form class="composer-area" style:display=move ||if search.active.get(){"none"}else{""} on:submit=move |ev|{ev.prevent_default();send();}>
-            <p role="alert" class="composer-error">{move ||crate::i18n::message(error.get())}</p>
-            <super::direct_attachments::Composer uploads locked=Signal::derive(move ||busy.get()||retry.get().is_some())/>
-            <div class="composer"><textarea node_ref=input id="private-composer" on:paste=move |ev: leptos::ev::ClipboardEvent| { if !busy.get_untracked() && retry.with_untracked(Option::is_none) && let Some(file) = ev.clipboard_data().and_then(|d| d.files()).and_then(|f| f.get(0)) { ev.prevent_default(); uploads.add(file); } } class="composer-input max-h-40 read-only:opacity-50" aria-label=move || crate::i18n::t("Private message") aria-describedby="private-message-hint" placeholder=move ||if is_group(){crate::i18n::t("Message the group…")}else{crate::i18n::t("Message your friend…")} maxlength="4000" prop:value=move ||draft.get() readonly=move ||busy.get() || retry.get().is_some() on:keydown=keydown on:input=move |ev|{let text=event_target_value(&ev);ui.friends.typing_at.set(if text.trim().is_empty(){0.0}else{js_sys::Date::now()});draft.set(text);}></textarea><div class="composer-tools"><super::emoji::ComposerEmoji input draft disabled=Signal::derive(move ||busy.get() || retry.get().is_some())/><super::direct_attachments::Picker uploads locked=Signal::derive(move ||busy.get()||retry.get().is_some())/><super::voice_message::Recorder ui target=super::voice_message::Target::Direct { conversation: id } disabled=Signal::derive(move ||busy.get() || retry.get().is_some() || !ui.friends.connected.get()) on_send=send_voice/><button class="composer-send" class:composer-send-text=move ||retry.get().is_some() aria-label=move || crate::i18n::t("Send private message") data-tip=move ||if busy.get(){crate::i18n::t("Sending…")}else{crate::i18n::t("Send")} disabled=move ||busy.get() || uploads.busy.get() || !ui.friends.connected.get() || (draft.get().trim().is_empty() && uploads.files.get().is_empty())>{move ||if retry.get().is_some(){view!{<span>{crate::i18n::t("Retry")}</span>}.into_any()}else{view!{<Icon kind=Glyph::Send/>}.into_any()}}</button></div></div>
-            <p id="private-message-hint" class="composer-hint">{move || crate::i18n::t("Enter to send · Shift+Enter for a new line")}</p>
-            <Show when=move ||retry.get().is_some() && !busy.get()><button type="button" class="mt-2 text-xs text-white/60" on:click=move |_|{retry.set(None);error.set(String::new());}>{move || crate::i18n::t("Discard retry and edit draft")}</button></Show>
-        </form>
+        <ComposerBox room composer typing hidden=search.active
+            placeholder=Signal::derive(move ||if is_group(){crate::i18n::t("Message the group…").to_owned()}else{crate::i18n::t("Message your friend…").to_owned()})/>
     </section><Show when=is_group><super::groups::MemberPanel ui id/></Show></div>}
 }
 
 #[component]
 fn DirectRow(
-    ui: Ui,
-    id: ConversationId,
+    direct: Direct,
+    composer: Composer,
     message: DirectMessage,
-    messages: RwSignal<Vec<DirectMessage>>,
     people: Signal<
         std::collections::HashMap<
             thiscord_shared::AccountId,
             (String, Option<thiscord_shared::AvatarId>),
         >,
     >,
-    highlight: RwSignal<Option<thiscord_shared::MessageId>>,
-    edit_request: RwSignal<Option<thiscord_shared::MessageId>>,
-    first_unread: RwSignal<Option<thiscord_shared::MessageId>>,
 ) -> impl IntoView {
     if let Some(system) = message.system.clone() {
         return system_row(&message, &system).into_any();
     }
+    let Direct {
+        thread,
+        id,
+        messages,
+        ..
+    } = direct;
+    let ui = thread.ui;
+    let message_id = message.id;
     let initial = StoredValue::new(message);
     let message = Signal::derive(move || {
         messages
-            .with(|rows| {
-                rows.iter()
-                    .find(|m| m.id == initial.get_value().id)
-                    .cloned()
-            })
+            .with(|rows| rows.iter().find(|m| m.id == message_id).cloned())
             .unwrap_or_else(|| initial.get_value())
     });
     let own = ui
         .account
         .get_untracked()
-        .is_some_and(|a| a.id == message.get().author_id);
-    let editing = RwSignal::new(false);
-    let edit_revision = StoredValue::new(message.get_untracked().revision);
-    Effect::new(move |_| {
-        if message.get().deleted {
-            editing.set(false);
-        }
-    });
-    let draft = RwSignal::new(message.get().content);
+        .is_some_and(|a| a.id == initial.with_value(|m| m.author_id));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
-    let editor = NodeRef::<leptos::html::Textarea>::new();
-    let start_edit = move || {
-        let m = message.get_untracked();
-        draft.set(m.content);
-        edit_revision.set_value(m.revision);
-        editing.set(true);
-    };
-    Effect::new(move |_| {
-        if edit_request.get() == Some(initial.with_value(|m| m.id)) {
-            edit_request.set(None);
-            if own && !message.get_untracked().deleted {
-                start_edit();
-            }
-        }
-    });
-    Effect::new(move |_| {
-        if editing.get()
-            && let Some(editor) = editor.get()
-        {
-            let _ = editor.focus();
-            let end = editor.value().encode_utf16().count() as u32;
-            let _ = editor.set_selection_range(end, end);
-        }
-    });
-    let divider = move || first_unread.get() == Some(initial.with_value(|m| m.id));
+    let divider = Signal::derive(move || direct.first_unread.get() == Some(message_id));
     let grouped = Memo::new(move |_| {
-        let me = initial.with_value(|m| m.id);
-        !divider()
+        !divider.get()
             && messages
                 .with(|rows| {
-                    let index = rows.iter().position(|m| m.id == me)?;
+                    let index = rows.iter().position(|m| m.id == message_id)?;
                     let previous = rows.get(index.checked_sub(1)?)?;
                     if previous.system.is_some() {
                         return Some(false);
@@ -1420,81 +1342,60 @@ fn DirectRow(
             people.with(|p| p.get(&author).and_then(|(_, avatar)| *avatar))
         }
     });
-    let apply = move |delete: bool| {
+    let delete = move || {
         if busy.get_untracked() {
             return;
         }
-        let m = message.get();
-        let command = if delete {
-            Request::Delete {
-                conversation_id: id,
-                message_id: m.id,
-                revision: m.revision,
-            }
-        } else {
-            Request::Edit {
-                conversation_id: id,
-                message_id: m.id,
-                revision: edit_revision.get_value(),
-                content: draft.get_untracked(),
-            }
-        };
+        let revision = message.with_untracked(|m| m.revision);
         busy.set(true);
         error.set(String::new());
         leptos::task::spawn_local(async move {
-            let result = request(ui, &command).await;
+            let result = request(
+                ui,
+                &Request::Delete {
+                    conversation_id: id,
+                    message_id,
+                    revision,
+                },
+            )
+            .await;
             if busy.is_disposed() {
                 return;
             }
             busy.set(false);
             match result {
-                Ok(Response::Message { message }) => {
-                    editing.set(false);
-                    messages.update(|rows| {
-                        if let Some(old) = rows.iter_mut().find(|old| old.id == message.id)
-                            && old.revision <= message.revision
-                        {
-                            *old = message;
-                        }
-                    });
-                }
+                Ok(Response::Message { message }) => direct.merge(message, false),
                 Err(e) => error.set(e),
                 _ => {}
             }
         });
     };
-    let full_time = move || crate::i18n::datetime(message.get().created_at);
-    view! {<li class="direct-row" class:message-grouped=move ||grouped.get() data-message-id=initial.with_value(|m|m.id.to_string())>
-        <Show when=divider><div class="unread-divider" role="separator"><span>{move || crate::i18n::t("New messages")}</span></div></Show>
-        <div class="message-body" tabindex="-1" class=("bg-brand/20",move ||highlight.get()==Some(initial.with_value(|m|m.id))) class:message-editing=move ||editing.get()>
-        <div class="message-gutter">
-            <Show when=move ||!grouped.get() fallback=move ||view!{<time class="message-hover-time" datetime=message.get().created_at.to_rfc3339() title=full_time>{move ||crate::i18n::clock(message.get().created_at)}</time>}>
-                <span class="block" aria-hidden="true" data-context-user=message.get().author_id.to_string() data-context-name=name><crate::avatar::Avatar class="size-10 text-sm" name avatar_id=avatar/></span>
+    view! {
+        <MessageFrame id=message_id divider grouped name color={None::<String>} avatar
+            author=Signal::derive(move || Some(message.with(|m| m.author_id.to_string())))
+            created_at=Signal::derive(move || message.with(|m| m.created_at))
+            mentioned=false
+            highlighted=Signal::derive(move || direct.highlight.get() == Some(message_id))
+            editing=Signal::derive(move || composer.editing.get() == Some(message_id))>
+            <MessageText thread id=message_id
+                content=Signal::derive(move || message.with(|m| m.content.clone()))
+                deleted=Signal::derive(move || message.with(|m| m.deleted))
+                edited_at=Signal::derive(move || message.with(|m| m.edited_at))
+                created_at=Signal::derive(move || message.with(|m| m.created_at))/>
+            <Show when=move ||!message.with(|m| m.deleted)>
+                <Attachments thread message=message_id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
+                <div class="direct-actions" role="group" aria-label=move ||crate::i18n::t("Message actions")><Show when=move ||own><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Edit message") data-tip=move ||crate::i18n::t("Edit") disabled=move ||busy.get() on:click=move |_| {
+                    let (revision, content) = message.with_untracked(|m| (m.revision, m.content.clone()));
+                    composer.begin_edit(message_id, revision, content);
+                }><Icon kind=Glyph::Edit/></button><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Delete message") data-tip=move ||format!("{}\n{}",crate::i18n::t("Delete"),crate::i18n::t("Shift-click to delete without confirming")) disabled=move ||busy.get() on:click=move |ev:leptos::ev::MouseEvent|{
+                    if ev.shift_key() { delete(); return; }
+                    super::dialog::confirm(ui,super::dialog::Confirmation::new(crate::i18n::t("Delete this message?"),if ui.friends.group(id).is_some(){crate::i18n::t("The message and its attachments are deleted for everyone in the group. This cannot be undone.")}else{crate::i18n::t("The private message and its attachments are deleted for both of you. This cannot be undone.")},crate::i18n::t("Delete"),super::dialog::Action::tracked(delete,busy,error)));
+                }><Icon kind=Glyph::Trash/></button></Show>
+                <Show when=move ||!own><super::safety::ReportButton ui icon=true target=thiscord_shared::safety::ReportTarget::DirectMessage {conversation_id:id,message_id}/></Show></div>
             </Show>
-        </div>
-        <div class="min-w-0 flex-1">
-        <Show when=move ||!grouped.get()><div class="flex items-baseline gap-2"><button class="message-author" aria-haspopup="menu" data-context-user=message.get().author_id.to_string() data-context-name=name>{name}</button>
-        <time class="message-time" datetime=message.get().created_at.to_rfc3339() title=full_time>{move ||crate::i18n::message_time(message.get().created_at)}</time></div></Show>
-        <Show when=move ||!editing.get() fallback=move ||view!{<form class="space-y-2" on:submit=move |ev|{ev.prevent_default();apply(false);}>
-            <textarea node_ref=editor class="w-full rounded bg-white/10 p-2" aria-label=move ||crate::i18n::t("Edit private message") maxlength="4000" prop:value=move ||draft.get() on:input=move |ev|draft.set(event_target_value(&ev))
-                on:keydown=move |ev| {
-                    if ev.key() == "Escape" { ev.prevent_default(); editing.set(false); }
-                    else if ev.key() == "Enter" && !ev.shift_key() && !ev.is_composing() && ev.key_code() != 229 { ev.prevent_default(); if !ev.repeat() { apply(false); } }
-                }/>
-            <p class="text-xs text-white/60">{move ||crate::i18n::t("Escape to cancel · Enter to save")}</p>
-            <button class="mr-3 text-brand" disabled=move ||busy.get()>{move ||crate::i18n::t("Save")}</button><button type="button" disabled=move ||busy.get() on:click=move |_|editing.set(false)>{move ||crate::i18n::t("Cancel")}</button>
-        </form>}><div class="message-text whitespace-pre-wrap break-words">{move ||{let m=message.get();super::message_content::render(if m.deleted {crate::i18n::t("Message deleted")}else{&m.content},ui,None)}}<Show when=move ||message.get().edited_at.is_some()&&!message.get().deleted><super::edit_history::Edited ui scope=super::edit_history::Scope::Direct(id) message=initial.get_value().id edited_at=Signal::derive(move ||message.get().edited_at) created_at=Signal::derive(move ||message.get().created_at) content=Signal::derive(move ||message.get().content)/></Show></div></Show>
-        <Show when=move ||!message.get().deleted>
-            <For each=move ||message.get().attachments key=|a|a.id children=move |attachment|view!{<super::direct_attachments::Card ui id attachment/>}/>
-            <div class="direct-actions" role="group" aria-label=move ||crate::i18n::t("Message actions")><Show when=move ||own><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Edit message") data-tip=move ||crate::i18n::t("Edit") disabled=move ||busy.get() on:click=move |_|start_edit()><Icon kind=Glyph::Edit/></button><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Delete message") data-tip=move ||format!("{}\n{}",crate::i18n::t("Delete"),crate::i18n::t("Shift-click to delete without confirming")) disabled=move ||busy.get() on:click=move |ev:leptos::ev::MouseEvent|{
-                if ev.shift_key() { apply(true); return; }
-                super::dialog::confirm(ui,super::dialog::Confirmation::new(crate::i18n::t("Delete this message?"),if ui.friends.group(id).is_some(){crate::i18n::t("The message and its attachments are deleted for everyone in the group. This cannot be undone.")}else{crate::i18n::t("The private message and its attachments are deleted for both of you. This cannot be undone.")},crate::i18n::t("Delete"),super::dialog::Action::tracked(move ||apply(true),busy,error)));
-            }><Icon kind=Glyph::Trash/></button></Show>
-            <Show when=move ||!own><super::safety::ReportButton ui icon=true target=thiscord_shared::safety::ReportTarget::DirectMessage {conversation_id:id,message_id:message.get().id}/></Show></div>
-        </Show><p role="alert" class="text-xs text-red-200">{move ||crate::i18n::message(error.get())}</p>
-        </div>
-        </div>
-    </li>}.into_any()
+            <p role="alert" class="text-xs text-red-200">{move ||crate::i18n::message(error.get())}</p>
+        </MessageFrame>
+    }.into_any()
 }
 /// A group membership or metadata notice: one centered line, no actions.
 fn system_row(message: &DirectMessage, system: &SystemMessage) -> impl IntoView {

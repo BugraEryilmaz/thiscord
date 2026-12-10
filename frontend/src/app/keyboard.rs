@@ -353,7 +353,7 @@ fn settle_focus() {
             if !lost {
                 return;
             }
-            for id in ["chat-composer", "private-composer", "app-content"] {
+            for id in ["chat-composer", "app-content"] {
                 if let Some(target) = html(document().get_element_by_id(id))
                     && visible(&target)
                     && !target.has_attribute("disabled")

@@ -31,14 +31,30 @@ Mentioned messages are highlighted; channel badges show unread counts and
 an `@` for unread mentions. Online/typing indicators describe people viewing the
 same channel, not deployment-wide availability. Voice uses its separate media transport.
 
-The composer shows sending/failed states. Retry reuses the original client UUID,
+Server channels and private (1:1 and group) conversations share one frontend
+implementation of the composer, pending sends, attachment queue and message rows,
+over their separate wire APIs. Replies, reactions, pins and mentions exist only in
+channels; private conversations do not offer them.
+The composer shows sending/failed states. The conversation header shows the
+connection state while it is not connected, and transient errors (a failed send,
+reaction or download) for about five seconds or until the next success;
+successes are announced to screen readers only. Messages hold up to 4000 characters,
+counted as the server counts them (Unicode scalar values, not UTF-16 units).
+Nothing is cut off: within 200 characters of the limit the composer shows how many
+are left; over it, a red notice says how much too long the text is and Send (or
+Save, when editing) waits until it is shortened. Retry reuses the original client UUID,
 so a response lost after commit cannot create a duplicate. Unsent drafts are kept
 in memory per channel and private conversation while you switch between them; they
 are cleared on sign-out and never persisted to disk. Pending sends stay with the
 open channel. Paste (Ctrl+V) files or screenshots into the composer to queue them
 as attachments; text pastes normally. The emoji button inserts at the caret.
-In an empty composer, Up Arrow edits your newest message; Escape cancels an edit
-and restores the unsent draft. Consecutive messages from one author within seven
+In an empty composer, Up Arrow edits your newest message. In the composer,
+Escape first cancels a pending reply, then an edit (restoring the unsent draft),
+and otherwise marks the channel read. Reply moves focus to the composer. Opening
+a channel or conversation with a mouse click focuses its composer (touch and pen
+do not, so no on-screen keyboard pops up). Typing a character while focus is not
+in a field, dialog, menu or other key-handling widget, and the key is not a
+shortcut, starts a message with it in the composer. Consecutive messages from one author within seven
 minutes share a header (avatar, name, time); their local time shows on hover.
 Messages carry the author's current `author_avatar_id`. Opening a channel or
 conversation with unread messages shows a "New messages" divider above the oldest
@@ -92,7 +108,8 @@ Drop images, videos or other files onto an open text channel, or choose them wit
 the composer's attachment button. Review/remove queued files before sending;
 message text is optional when files are attached. A message accepts up to four
 files, each at most 25 MiB. Sending still requires the channel's SendMessages
-permission. Private messages use their own attachment pipeline ([friends.md](friends.md#private-attachments)).
+permission. Private conversations share this composer, queue and card code over
+their own attachment API and access rules ([friends.md](friends.md#private-attachments)).
 
 Supported pictures render as previews. Videos have a thumbnail with a play button;
 opening one starts playback in a full-window viewer with native playback controls.
@@ -614,11 +631,14 @@ outside the original ten.
 Message pins are shared channel data, distinct from personal sidebar channel pins.
 Pin changes require ReadHistory, ManageMessages and the current message revision.
 A channel holds at most 50 pins. Pins load automatically with the channel and stay
-fixed above the scrolling history, showing authors, timestamps, Markdown bodies
-and attachment filenames. Multiple pins share a height-limited area so history
-remains usable. Jump controls navigate to the original without dismissing pins;
-moderators can unpin directly there. Empty channels show no pinned area. Search
-temporarily hides the area so its history space contains only matching messages.
+fixed above the scrolling history behind a one-line "N pinned messages" bar.
+The bar is a disclosure button with `aria-expanded`; it starts collapsed so pins
+never push history down, and the expanded/collapsed choice is remembered on the
+device for every channel. Expanded, it shows authors, timestamps, Markdown bodies
+and attachment filenames in a height-limited area so history remains usable.
+Jump controls navigate to the original without dismissing pins; moderators can
+unpin directly there. Empty channels show no pinned area. Search temporarily
+hides the area so its history space contains only matching messages.
 Edits, unpins and deletions update the fixed area through normal socket events;
 reconnects reload it and access resets discard it. Pin/reaction changes increment
 message revision and publish existing message events after commit; they do not

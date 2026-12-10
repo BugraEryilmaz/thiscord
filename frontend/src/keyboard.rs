@@ -288,7 +288,7 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         &[
             Shortcut {
                 keys: "Esc",
-                action: "Jump to latest and mark the channel read; closes menus and dialogs first",
+                action: "Cancel a reply or edit in the message box; otherwise jump to latest and mark the channel read. Closes menus and dialogs first",
                 commands: &[],
             },
             Shortcut {

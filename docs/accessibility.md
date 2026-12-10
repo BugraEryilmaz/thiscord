@@ -33,7 +33,7 @@ Defaults:
 | Alt+Shift+↑ / Alt+Shift+↓ | Previous/next unread (and unmuted) channel or conversation |
 | Ctrl+Alt+↑ / Ctrl+Alt+↓ | Previous/next server, with Home first (Ctrl+Shift+↑/↓ also works outside text fields) |
 | Ctrl/⌘+/ | Keyboard shortcut reference |
-| Esc | Closes the open menu, popover, search or dialog; otherwise jumps to the latest message and marks the channel read |
+| Esc | Closes the open menu, popover, search or dialog; in the message box it first cancels a reply, then an edit; otherwise jumps to the latest message and marks the channel read |
 | Ctrl/⌘+F | Search the open conversation (existing) |
 | ↑ in an empty message box | Edit your last message (existing) |
 | Shift+F10 or the Menu key | Context menu for the focused server, channel, member, message author or conversation |
@@ -54,6 +54,14 @@ Notes and conflict rules:
   Option+↑/↓ in the message box navigates channels instead of moving the caret
   by paragraph (as in Discord).
 - Alt+↑/↓ skips voice channels: selecting one joins voice.
+- Typing a character while focus is not in a text field, dialog, menu or other
+  widget that uses keys moves focus to the message box and starts the message
+  there (no Ctrl/Alt/⌘; AltGr characters count on Windows and Linux, macOS
+  Option characters do not). Screen-reader users in browse mode keep their
+  navigation keys, but in focus mode on the message list letters go to the
+  message box. Opening a channel or conversation with a mouse click
+  focuses its message box; keyboard, touch and pen navigation leave focus where
+  it is.
 - The quick switcher lists the open server's channels plus channel lists of
   other servers opened during this session (the cache is cleared on sign-out).
   Choosing one re-reads and re-authorizes the server before opening the channel;
@@ -123,7 +131,9 @@ The confirmation dialog focuses Cancel first.
   moves focus to Stop, and Escape discards. "(edited)" is a button that opens
   the edit-history dialog.
 - A single polite live region announces navigation targets, "marked as read",
-  connection changes (Connected/Reconnecting), voice connect/disconnect, and new
+  connection changes (Connected/Reconnecting), voice connect/disconnect, chat
+  successes such as "Message sent" or "Download started" (which show no visual
+  status), and new
   messages from others **in the open channel only**: author plus at most 140
   characters, batched to one announcement per second ("N new messages. Latest
   from …"). Bodies from other channels are never announced. Typing indicators use
