@@ -893,6 +893,9 @@ impl Direct {
     /// the window; an edit or deletion only updates a row that is shown.
     pub(super) fn merge(self, message: DirectMessage, sent: bool) {
         let client = message.client_id;
+        if message.deleted {
+            self.thread.forget_downloads(message.id);
+        }
         self.messages.update(
             |rows| match rows.iter_mut().find(|old| old.id == message.id) {
                 Some(old) => {
@@ -984,12 +987,12 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     Effect::new(move |_| {
         ui.token.track();
         thread.access_generation.update(|g| *g += 1);
-        thread.attachment_generation.update(|g| *g += 1);
+        thread.drop_attachments();
     });
     Effect::new(move |was: Option<bool>| {
         let connected = ui.friends.connected.get();
         if was == Some(true) && !connected {
-            thread.attachment_generation.update(|g| *g += 1);
+            thread.drop_attachments();
         }
         connected
     });
@@ -1134,6 +1137,9 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             if changed {
                 // The live window is a complete bounded snapshot, so reconnect
                 // cannot leave a gap after more than one page of missed messages.
+                for message in history.messages.iter().filter(|m| m.deleted) {
+                    thread.forget_downloads(message.id);
+                }
                 messages.set(history.messages);
                 if bottom.get_untracked() && !search.active.get_untracked() {
                     direct.scroll_to_bottom();

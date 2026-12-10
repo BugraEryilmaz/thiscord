@@ -212,6 +212,15 @@ impl Thread {
             NOTICE_DURATION,
         );
     }
+    /// Private access may have changed: drop previews and finished downloads.
+    pub(in crate::app) fn drop_attachments(self) {
+        self.attachment_generation.update(|g| *g += 1);
+        attachments::clear_downloads(self);
+    }
+    /// A deleted message's attachments may no longer be saved.
+    pub(in crate::app) fn forget_downloads(self, message: MessageId) {
+        attachments::revoke_message(self, message);
+    }
     /// A success: no visual status, only a screen-reader announcement. It also
     /// clears a showing error.
     pub(in crate::app) fn done(self, message: &str) {
@@ -1046,7 +1055,12 @@ pub(in crate::app) fn Attachments(
     message: MessageId,
     #[prop(into)] attachments: Signal<Vec<thiscord_shared::chat::ChatAttachment>>,
 ) -> impl IntoView {
-    view! {
-        <For each=move || attachments.get() key=|a| a.id children=move |attachment| view! { <attachments::Card thread message attachment/> }/>
+    // Cards capture the access generation when they mount; remount them
+    // when it changes so a reconnect re-enables previews and downloads.
+    move || {
+        thread.attachment_generation.track();
+        view! {
+            <For each=move || attachments.get() key=|a| a.id children=move |attachment| view! { <attachments::Card thread message attachment/> }/>
+        }
     }
 }
