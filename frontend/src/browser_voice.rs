@@ -637,7 +637,18 @@ async fn dispatch(name: &str, args: Value) -> Result<Value, String> {
             action.apply(&mut next);
             store_settings(next.clone());
             apply_settings(&previous, &next);
-            Ok(Value::Null)
+            // Read and changed in one step, so quick double toggles each get
+            // their own before/after for the confirmation cue.
+            let controls = |s: &AudioSettings| thiscord_frontend::voice_cues::Controls {
+                muted: s.muted,
+                deafened: s.deafened,
+            };
+            value(serde_json::to_value(
+                thiscord_frontend::voice_cues::Toggled {
+                    before: controls(&previous),
+                    after: controls(&next),
+                },
+            ))
         }
         "audio_pressed" => {
             pressed(parse(&args, "pressed")?);

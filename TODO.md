@@ -44,6 +44,7 @@ media compatibility spike can happen before chat to expose platform constraints.
 
 - [x] Remote audio settings and diagnostic JSON downloads for connected desktop participants, with instance authorization and stale-edit checks.
 - [ ] Verify remote hardware changes, shortcut/overlay behavior and downloads with real Windows/macOS/Linux desktop clients.
+- [ ] Play desktop mute/deafen and huddle cues through the selected voice output (a native cue bank that also plays while deafened) instead of the WebView's default output, and validate the cues and the "You’re muted" hint on Windows/macOS/Linux.
 - [x] On-demand video playback diagnostics in `/admin`: local WebView bridge records, automatic self-tests, OS/WebView/policy, adapter and firewall summaries (docs/screen-sharing.md).
 - [x] Automatic voice diagnostic reports: admin watch list, desktop join/call recorder with network and machine probes, classified report tabs and recent voice connections in `/admin` (docs/diagnostic-reports.md).
 - [ ] Deploy the backend and release a desktop client with voice reports, then read a watched account's first real reports and tune the classification thresholds.

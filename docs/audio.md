@@ -515,6 +515,17 @@ cameras stay visible ([screen-sharing.md](screen-sharing.md)).
 While deafened your own mute buttons (voice bar and overlay) show the microphone
 as muted, and Unmute (button, shortcut or overlay) undeafens and unmutes in one
 step, even if you had muted before deafening.
+Every self mute, unmute, deafen and undeafen (button, shortcut or overlay) plays
+a short local cue (`frontend/src/voice_cues.rs`): falling two-note pairs switch
+off, rising pairs switch on; mute/unmute are short high plucks, deafen/undeafen
+lower, longer and hollow. Desktop toggles reach the main window as the native
+`audio-toggled` event, which carries the before/after controls; the browser
+client's toggle answers with its own before/after, so quick double toggles each
+get their cue, and a newer cue stops the one still playing. Like the huddle cues,
+it plays through the WebView's default output (not the voice output device chosen
+in settings) at the output volume (at most 100%), also while deafened. Server
+mute/deafen plays none; a toggle relayed by an instance administrator plays on
+the desktop, not on the administrator's page.
 Shortcuts also work before joining voice. Backend speak restrictions remain
 independent and cannot be bypassed by unmuting.
 

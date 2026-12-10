@@ -4,6 +4,7 @@ use super::shortcuts::ShortcutSettings;
 use crate::account_client::{desktop, native};
 use leptos::prelude::*;
 use serde_json::json;
+use thiscord_frontend::voice_cues::SelfCue;
 use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 
 /// 500 ms polls skipped between idle audio-status reads (one read per 2 s).
@@ -297,6 +298,21 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
             up.remove();
         });
     }
+    if desktop() {
+        let listener = StoredValue::new_local(None::<crate::account_client::EventListener>);
+        on_cleanup(move || listener.set_value(None));
+        leptos::task::spawn_local(async move {
+            if let Ok(handle) = crate::account_client::listen(
+                thiscord_frontend::voice_cues::TOGGLED_EVENT,
+                move |event| self_toggled(ui, event),
+            )
+            .await
+                && !listener.is_disposed()
+            {
+                listener.set_value(Some(handle));
+            }
+        });
+    }
     on_cleanup(move || {
         abort.abort();
         if local {
@@ -437,15 +453,23 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
 }
 pub(super) fn toggle(ui: Ui, action: AudioToggle) {
     leptos::task::spawn_local(async move {
+        // The browser client answers with what changed and plays its cue here;
+        // the desktop answers nothing and plays it from the native event, which
+        // also covers global shortcuts and the overlay.
         let result = ui
             .audio_control
-            .invoke::<()>("audio_toggle", json!({"action":action}))
+            .invoke::<Option<thiscord_frontend::voice_cues::Toggled>>(
+                "audio_toggle",
+                json!({"action":action}),
+            )
             .await;
         if ui.status.is_disposed() {
             return;
         }
-        if let Err(error) = result {
-            ui.status.set(error);
+        match result {
+            Ok(Some(toggled)) if browser_voice(ui) => return self_toggled(ui, toggled),
+            Ok(_) => {}
+            Err(error) => ui.status.set(error),
         }
         if let Ok(settings) = ui
             .audio_control
@@ -456,6 +480,83 @@ pub(super) fn toggle(ui: Ui, action: AudioToggle) {
             ui.audio.update(|current| {
                 current.muted = settings.muted;
                 current.deafened = settings.deafened;
+            });
+        }
+    });
+}
+fn controls(settings: &AudioSettings) -> thiscord_frontend::voice_cues::Controls {
+    thiscord_frontend::voice_cues::Controls {
+        muted: settings.muted,
+        deafened: settings.deafened,
+    }
+}
+/// A native toggle from the voice bar, a global shortcut or the overlay.
+fn self_toggled(ui: Ui, event: thiscord_frontend::voice_cues::Toggled) {
+    if ui.audio.is_disposed() {
+        return;
+    }
+    if let Some(cue) = SelfCue::for_change(event.before, event.after) {
+        play_cue(ui, cue);
+    }
+    // Show the new state now instead of at the next poll.
+    if ui.audio.with_untracked(controls) != event.after {
+        ui.audio.update(|current| {
+            current.muted = event.after.muted;
+            current.deafened = event.after.deafened;
+        });
+    }
+}
+thread_local! {
+    static CUE_AUDIO: std::cell::RefCell<Option<web_sys::AudioContext>> = const { std::cell::RefCell::new(None) };
+    /// The cue still playing, stopped when a quicker toggle starts the next.
+    static CUE_PLAYING: std::cell::RefCell<Option<web_sys::AudioBufferSourceNode>> = const { std::cell::RefCell::new(None) };
+}
+/// Plays a mute/deafen confirmation on this device at the output volume (at
+/// most 100%). It plays while deafened: it confirms the toggle itself.
+fn play_cue(ui: Ui, cue: SelfCue) {
+    let volume = ui.audio.with_untracked(|a| a.output_volume).clamp(0.0, 1.0);
+    if volume <= 0.0 {
+        return;
+    }
+    CUE_AUDIO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = web_sys::AudioContext::new().ok();
+        }
+        let Some(context) = slot.as_ref() else {
+            return;
+        };
+        let _ = context.resume();
+        let rate = context.sample_rate();
+        let samples = cue.render(rate as u32);
+        let (Ok(buffer), Ok(source), Ok(gain)) = (
+            context.create_buffer(1, samples.len() as u32, rate),
+            context.create_buffer_source(),
+            context.create_gain(),
+        ) else {
+            return;
+        };
+        if buffer.copy_to_channel(&samples, 0).is_err() {
+            return;
+        }
+        source.set_buffer(Some(&buffer));
+        gain.gain().set_value(volume);
+        if source.connect_with_audio_node(&gain).is_err()
+            || gain
+                .connect_with_audio_node(&context.destination())
+                .is_err()
+        {
+            return;
+        }
+        if source.start().is_ok() {
+            CUE_PLAYING.with(|playing| {
+                if let Some(previous) = playing.borrow_mut().replace(source) {
+                    use wasm_bindgen::JsCast;
+                    let _ = previous
+                        .unchecked_ref::<web_sys::AudioScheduledSourceNode>()
+                        .stop();
+                    let _ = previous.disconnect();
+                }
             });
         }
     });

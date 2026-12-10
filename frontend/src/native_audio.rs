@@ -1,6 +1,6 @@
 //! Control-only IPC. Device samples remain on native threads.
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use thiscord_frontend::audio::{self, AudioEngine, Command};
 use thiscord_shared::audio::*;
@@ -139,7 +139,21 @@ pub async fn audio_toggle(app: tauri::AppHandle, action: AudioToggle) -> Result<
         action.apply(&mut settings);
         audio_restrict(app.clone(), app.state(), settings)?;
     }
-    change_settings(app, None, Some(action), None).await
+    let (before, after) = change_settings(app.clone(), None, Some(action), None).await?;
+    // The main window plays one confirmation cue per toggle, from any entry point.
+    let controls = |s: &AudioSettings| thiscord_frontend::voice_cues::Controls {
+        muted: s.muted,
+        deafened: s.deafened,
+    };
+    let _ = app.emit_to(
+        "main",
+        thiscord_frontend::voice_cues::TOGGLED_EVENT,
+        thiscord_frontend::voice_cues::Toggled {
+            before: controls(&before),
+            after: controls(&after),
+        },
+    );
+    Ok(())
 }
 #[tauri::command]
 pub fn audio_restrict(
@@ -160,7 +174,9 @@ pub fn audio_restrict(
 #[tauri::command]
 pub async fn audio_save(app: tauri::AppHandle, settings: AudioSettings) -> Result<(), String> {
     settings.validate()?;
-    change_settings(app, Some(settings), None, None).await
+    change_settings(app, Some(settings), None, None)
+        .await
+        .map(|_| ())
 }
 pub async fn remote_save(
     app: tauri::AppHandle,
@@ -169,7 +185,9 @@ pub async fn remote_save(
     connection: thiscord_frontend::audio::connection::Connection,
 ) -> Result<(), String> {
     settings.validate()?;
-    change_settings(app, Some(settings), None, Some((expected, connection))).await
+    change_settings(app, Some(settings), None, Some((expected, connection)))
+        .await
+        .map(|_| ())
 }
 async fn change_settings(
     app: tauri::AppHandle,
@@ -179,7 +197,7 @@ async fn change_settings(
         AudioSettings,
         thiscord_frontend::audio::connection::Connection,
     )>,
-) -> Result<(), String> {
+) -> Result<(AudioSettings, AudioSettings), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AudioState>();
         let mut cached = state.file_lock.lock().map_err(|_| "Settings unavailable")?;
@@ -246,7 +264,7 @@ async fn change_settings(
             directory.join("audio.json"),
         )
         .map_err(|_| "Cannot save audio settings")?;
-        Ok(())
+        Ok((previous, settings))
     })
     .await
     .map_err(|_| "Settings task failed")?
