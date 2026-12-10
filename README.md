@@ -52,6 +52,9 @@ backend health, active voice rooms and per-participant network diagnostics.
 Click a participant to adjust their connected desktop's audio settings using the
 same controls as the desktop app, or download their technical diagnostic logs.
 See [admin build, access and deployment](docs/admin.md).
+Put accounts on the dashboard's watch list to have their desktop apps report their
+next voice joins automatically, sorted into critical, bad-service and clean tabs:
+see [automatic voice diagnostic reports](docs/diagnostic-reports.md).
 Automatic backend and desktop UI counters support the prioritized
 [performance audit](docs/performance-audit.md), without collecting user content.
 Voice, camera video and chat capacity on the 2-vCPU VPS, the load tools that

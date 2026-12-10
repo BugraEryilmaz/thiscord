@@ -62,6 +62,14 @@ hides network readings older than fifteen seconds. Raw reports, candidate IPs, S
 credentials, messages and media never enter the response. There is no persisted
 history. The registry and invalidation design cover **one backend process**.
 
+## Voice reports
+
+**Voice reports** collects automatic reports from the desktop apps of accounts on
+a watch list and sorts them into **Critical**, **Bad service** and **Clean** tabs,
+next to the server's own list of **Recent voice connections**. Nothing is asked
+of the watched person. See [diagnostic-reports.md](diagnostic-reports.md) for
+what a report contains, how it is classified, the routes and the limits.
+
 ## Build and serve
 
 Use pinned Rust, Trunk 0.21.14 and the standalone Tailwind in `Trunk.toml`:
@@ -89,8 +97,8 @@ Deployment restarts the backend and disconnects active calls. CI builds a separa
 admin-assets artifact without changing desktop asset paths.
 
 Tests cover current instance privileges, demotion/revocation, static routing/CSP,
-measurement units and live multi-room presence/telemetry/cleanup. No migration or
-additional package is needed.
+measurement units and live multi-room presence/telemetry/cleanup. The dashboard
+itself needs no migration; voice reports have their own two tables.
 
 
 ## Remote audio support

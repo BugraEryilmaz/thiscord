@@ -103,10 +103,11 @@ pub struct Samples {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetworkWindow {
     pub at_ms: i64,
-    /// Echo to the default gateway, timed by the operating system.
+    /// Echo to the gateway on the route to the voice server, timed by the
+    /// operating system.
     #[serde(default)]
     pub gateway: Option<Samples>,
-    /// Echo to the voice server, timed by the operating system.
+    /// Echo to the instance's STUN host, timed by the operating system.
     #[serde(default)]
     pub server: Option<Samples>,
     /// STUN binding on one long-lived UDP socket, timed by the app.
@@ -155,7 +156,8 @@ pub struct ActivityMark {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Environment {
-    /// `ethernet`, `wifi`, `cellular`, `tunnel` or `other`, for the default route.
+    /// `ethernet`, `wifi`, `cellular`, `tunnel` or `other`, for the route to the
+    /// voice server.
     #[serde(default)]
     pub adapter: Option<String>,
     #[serde(default)]
