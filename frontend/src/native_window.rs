@@ -207,56 +207,76 @@ pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
     window.show()
 }
 
-/// Records the main window's placement after a move or resize and saves it
-/// shortly after the last change (or at once when `now`, also after the
-/// window is gone: then only the last recorded placement is written).
+/// Saves the main window's placement shortly after the last move or resize, or
+/// at once when `now` (close, hide, quit; after the window is gone only the
+/// last recorded placement is written). The state is read only once it has
+/// settled: on Windows, maximizing reports a full-screen `Moved` before the
+/// window counts as maximized.
 pub fn geometry_changed(window: &tauri::Window, now: bool) {
     let Some(state) = window.try_state::<Geometry>() else {
         return;
     };
-    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true) {
-        let maximized = window.is_maximized().unwrap_or(false);
-        let bounds = (!maximized)
-            .then(|| {
-                let position = window.outer_position().ok()?;
-                let size = window.inner_size().ok()?;
-                let scale = window.scale_factor().ok()?;
-                Some((position, size.to_logical::<f64>(scale)))
-            })
-            .flatten();
-        if let Ok(mut last) = state.last.lock() {
-            *last = match (bounds, *last) {
-                (Some((position, size)), _) => Some(Saved {
-                    x: position.x,
-                    y: position.y,
-                    width: size.width,
-                    height: size.height,
-                    maximized,
-                }),
-                (None, Some(previous)) => Some(Saved {
-                    maximized,
-                    ..previous
-                }),
-                (None, None) => None,
-            };
-        }
-    }
     let change = state.changes.fetch_add(1, Ordering::AcqRel) + 1;
     if now {
+        record(window, &state);
         state.save();
         return;
     }
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let state = app.state::<Geometry>();
-        if state.changes.load(Ordering::Acquire) == change {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                app.state::<Geometry>().save();
-            })
-            .await;
+        if app.state::<Geometry>().changes.load(Ordering::Acquire) != change {
+            return;
         }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = handle.state::<Geometry>();
+            if state.changes.load(Ordering::Acquire) != change {
+                return;
+            }
+            if let Some(window) = handle
+                .get_webview_window("main")
+                .map(|w| w.as_ref().window())
+            {
+                record(&window, &state);
+            }
+            let handle = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || handle.state::<Geometry>().save());
+        });
     });
+}
+
+/// Records the visible, not minimized window's normal bounds (kept while it is
+/// maximized) and maximized state.
+fn record(window: &tauri::Window, state: &Geometry) {
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let bounds = (!maximized)
+        .then(|| {
+            let position = window.outer_position().ok()?;
+            let size = window.inner_size().ok()?;
+            let scale = window.scale_factor().ok()?;
+            Some((position, size.to_logical::<f64>(scale)))
+        })
+        .flatten();
+    if let Ok(mut last) = state.last.lock() {
+        *last = match (bounds, *last) {
+            (Some((position, size)), _) => Some(Saved {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+                maximized,
+            }),
+            (None, Some(previous)) => Some(Saved {
+                maximized,
+                ..previous
+            }),
+            (None, None) => None,
+        };
+    }
 }
 
 pub fn restore(app: &tauri::AppHandle) {
