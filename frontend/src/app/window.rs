@@ -56,6 +56,8 @@ pub fn WindowSettings() -> impl IntoView {
 thread_local! {
     /// The desktop main window's zoom in percent (`native_window::Zoom`).
     static ZOOM: ArcRwSignal<u16> = ArcRwSignal::new(thiscord_frontend::zoom::DEFAULT);
+    /// A level was chosen here; the startup read must not replace it.
+    static ZOOM_CHOSEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn zoom() -> ArcRwSignal<u16> {
     ZOOM.with(Clone::clone)
@@ -65,6 +67,7 @@ async fn set_zoom(level: u16) -> Result<(), String> {
     let level = thiscord_frontend::zoom::snap(level);
     // Replies can arrive out of order; the native side applies this same
     // snapped level, so the newest request stays the one shown.
+    ZOOM_CHOSEN.with(|c| c.set(true));
     zoom().set(level);
     native::<u16>("window_zoom", json!({"level":level}))
         .await
@@ -74,7 +77,9 @@ async fn set_zoom(level: u16) -> Result<(), String> {
 /// The saved level was applied before the window appeared; this loads it.
 pub(super) fn install_zoom() {
     leptos::task::spawn_local(async {
-        if let Ok(level) = native::<u16>("window_zoom", json!({})).await {
+        if let Ok(level) = native::<u16>("window_zoom", json!({})).await
+            && !ZOOM_CHOSEN.with(std::cell::Cell::get)
+        {
             zoom().set(level);
         }
     });
@@ -83,18 +88,24 @@ pub(super) fn install_zoom() {
             return;
         }
         let (key, code) = (e.key(), e.code());
-        let Some(step) = thiscord_frontend::zoom::step(&thiscord_frontend::keyboard::Keys {
+        let keys = thiscord_frontend::keyboard::Keys {
             key: &key,
             code: &code,
             control: e.ctrl_key(),
             shift: e.shift_key(),
             alt: e.alt_key(),
             meta: e.meta_key(),
-        }) else {
+        };
+        let Some(step) = thiscord_frontend::zoom::step(&keys) else {
             return;
         };
-        // A shortcut recorded for an app command keeps working.
-        if super::keyboard::command(&e, super::audio::editable(e.target())).is_some() {
+        // A shortcut recorded for an app command keeps working. Handled
+        // first, so preventing the default also stops the app's own handler.
+        if thiscord_frontend::zoom::yields(
+            &super::keyboard::bindings_untracked(),
+            &keys,
+            super::audio::editable(e.target()),
+        ) {
             return;
         }
         e.prevent_default();

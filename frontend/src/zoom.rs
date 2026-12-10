@@ -1,6 +1,6 @@
 //! Desktop app zoom: the allowed levels and the fixed Ctrl/⌘ + `=`/`-`/`0`
 //! shortcuts. Browsers keep their own zoom; the web client never intercepts it.
-use crate::keyboard::Keys;
+use crate::keyboard::{AppShortcuts, Keys};
 
 /// Zoom levels in percent, like browsers offer.
 pub const LEVELS: [u16; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
@@ -24,9 +24,21 @@ pub fn step(keys: &Keys) -> Option<Step> {
     match (keys.key, keys.code) {
         (_, "NumpadAdd") | ("=" | "+", _) => Some(Step::In),
         (_, "NumpadSubtract") | ("-", _) => Some(Step::Out),
-        (_, "Numpad0") | ("0", _) => Some(Step::Reset),
+        // Keypad 0 types "0" only with Num Lock on; otherwise it is Insert
+        // (Ctrl+Insert copies).
+        ("0", _) => Some(Step::Reset),
         _ => None,
     }
+}
+
+/// A zoom key gives way to an app command only when the user recorded that
+/// command's shortcut. Default chords match physical keys, and on German or
+/// Nordic layouts `-` sits on the `Slash` key of the default Ctrl+/ help.
+pub fn yields(shortcuts: &AppShortcuts, keys: &Keys, typing: bool) -> bool {
+    let defaults = AppShortcuts::default();
+    shortcuts
+        .command(keys, typing)
+        .is_some_and(|command| shortcuts.get(command) != defaults.get(command))
 }
 
 /// The nearest allowed level; damaged values fall back to 100%.
@@ -82,10 +94,9 @@ mod tests {
         assert_eq!(step(&keys("-", "Equal", true, false)), Some(Step::Out));
         // Numeric keypad, also without Num Lock.
         assert_eq!(step(&keys("+", "NumpadAdd", true, false)), Some(Step::In));
-        assert_eq!(
-            step(&keys("Insert", "Numpad0", true, false)),
-            Some(Step::Reset)
-        );
+        assert_eq!(step(&keys("0", "Numpad0", true, false)), Some(Step::Reset));
+        // Without Num Lock, Ctrl+Insert stays Copy.
+        assert_eq!(step(&keys("Insert", "Numpad0", true, false)), None);
     }
 
     #[test]
@@ -99,6 +110,20 @@ mod tests {
         assert_eq!(step(&keys("k", "KeyK", true, false)), None);
         assert_eq!(step(&keys("/", "Slash", true, false)), None);
         assert_eq!(step(&keys("1", "Digit1", true, false)), None);
+    }
+
+    #[test]
+    fn only_recorded_app_shortcuts_take_zoom_keys() {
+        let defaults = AppShortcuts::default();
+        // German layout: "-" is on the Slash key, the default help chord.
+        let german_minus = keys("-", "Slash", true, false);
+        assert_eq!(step(&german_minus), Some(Step::Out));
+        assert!(defaults.command(&german_minus, false).is_some());
+        assert!(!yields(&defaults, &german_minus, false));
+        let mut custom = AppShortcuts::default();
+        custom.quick_switcher = "CmdOrCtrl+Equal".into();
+        assert!(yields(&custom, &keys("=", "Equal", true, false), false));
+        assert!(!yields(&custom, &keys("0", "Digit0", true, false), false));
     }
 
     #[test]
