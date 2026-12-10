@@ -495,7 +495,9 @@ fn desired(ui: Ui) -> Subscription {
 #[component]
 pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
     let abort = StoredValue::new(None::<AbortHandle>);
+    let mouse = thread::track_mouse();
     on_cleanup(move || {
+        mouse.remove();
         if let Some(abort) = abort.get_value() {
             abort.abort();
         }

@@ -98,6 +98,46 @@ impl Target {
 
 thread_local! {
     static NEXT_THREAD: Cell<u64> = const { Cell::new(0) };
+    /// When the mouse was last pressed (ms since epoch).
+    static MOUSE_DOWN: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+}
+
+/// Remembers mouse presses so a conversation opened by a click can focus its
+/// composer. Touch and pen presses do not count: focusing there would pop up
+/// the on-screen keyboard.
+pub(super) fn track_mouse() -> WindowListenerHandle {
+    window_event_listener(leptos::ev::pointerdown, |e| {
+        if e.pointer_type() == "mouse" {
+            MOUSE_DOWN.with(|at| at.set(js_sys::Date::now()));
+        }
+    })
+}
+
+/// Whether the mouse was pressed within the last moment.
+fn mouse_recent() -> bool {
+    js_sys::Date::now() - MOUSE_DOWN.with(Cell::get) < 1500.0
+}
+
+/// Whether focus may move to the composer without taking it from something
+/// that is using the keyboard: a field, a dialog, a menu or another widget.
+fn focus_free(target: Option<web_sys::EventTarget>) -> bool {
+    use wasm_bindgen::JsCast;
+    if crate::app::audio::editable(target.clone()) || crate::app::dialog::modal_open() {
+        return false;
+    }
+    !target
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .is_some_and(|element| {
+            element
+                .closest(
+                    "dialog,[role=dialog],[role=alertdialog],[role=menu],[role=menubar],[role=listbox],\
+                     [role=grid],[role=tree],[role=slider],[role=tablist],[role=radiogroup],[role=combobox],\
+                     [role=spinbutton],video,audio",
+                )
+                .ok()
+                .flatten()
+                .is_some()
+        })
 }
 
 /// State every open conversation view has, whatever its wire API.
@@ -491,6 +531,17 @@ impl Composer {
             });
         }
     }
+    /// Moves focus to the composer, caret at the end.
+    pub(in crate::app) fn focus(self) {
+        if let Some(input) = self.input.get_untracked() {
+            leptos::task::spawn_local(async move {
+                leptos::task::tick().await;
+                let _ = input.focus();
+                let end = input.value().encode_utf16().count() as u32;
+                let _ = input.set_selection_range(end, end);
+            });
+        }
+    }
     pub(in crate::app) fn end_edit(self) {
         self.editing.set(None);
         self.draft.set(
@@ -682,6 +733,13 @@ pub(in crate::app) fn ComposerBox(
             return;
         }
         let plain = !ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
+        // Escape first drops a pending reply, then an edit; otherwise it falls
+        // through to the global "mark read".
+        if ev.key() == "Escape" && room.reply_to().is_some() {
+            ev.prevent_default();
+            room.clear_reply();
+            return;
+        }
         if ev.key() == "Escape" && editing.get_untracked().is_some() {
             ev.prevent_default();
             composer.end_edit();
@@ -709,6 +767,78 @@ pub(in crate::app) fn ComposerBox(
         }
     };
     let disabled = Signal::derive(move || !room.can_compose());
+    // Opened with a mouse click: focus the composer once it can be typed in
+    // (guild permissions arrive with the subscription), unless focus moved on.
+    if mouse_recent() {
+        let opened = js_sys::Date::now();
+        Effect::new(move |done: Option<bool>| {
+            if done == Some(true) {
+                return true;
+            }
+            if !thread.writable.get() || hidden.get() {
+                return false;
+            }
+            if js_sys::Date::now() - opened < 5000.0
+                && focus_free(document().active_element().map(Into::into))
+            {
+                composer.focus();
+            }
+            true
+        });
+    }
+    // Typing a character while nothing else takes keys starts a message.
+    let type_to_focus = window_event_listener(leptos::ev::keydown, move |e| {
+        let key = e.key();
+        if e.default_prevented()
+            || e.is_composing()
+            || e.ctrl_key()
+            || e.alt_key()
+            || e.meta_key()
+            || key.chars().count() != 1
+            || key == " "
+            || hidden.get_untracked()
+            || !room.can_compose_untracked()
+            || ui.context_menu.with_untracked(Option::is_some)
+            || !focus_free(e.target())
+            || crate::app::keyboard::command(&e, false).is_some()
+        {
+            return;
+        }
+        let code = e.code();
+        let pressed = thiscord_frontend::web_shortcuts::Pressed {
+            code: &code,
+            control: false,
+            shift: e.shift_key(),
+            alt: false,
+            meta: false,
+        };
+        if crate::account_client::web_app()
+            && crate::browser_voice::shortcut_bindings()
+                .action(&pressed, false)
+                .is_some()
+        {
+            return;
+        }
+        // A hidden composer (another page is showing) has no layout box.
+        let Some(textarea) = input
+            .get_untracked()
+            .filter(|t| t.offset_parent().is_some())
+        else {
+            return;
+        };
+        e.prevent_default();
+        let _ = textarea.focus();
+        let text = format!("{}{key}", textarea.value());
+        textarea.set_value(&text);
+        let end = text.encode_utf16().count() as u32;
+        let _ = textarea.set_selection_range(end, end);
+        room.typed(&text);
+        draft.set(text);
+        if let Some(m) = mentions {
+            m.input();
+        }
+    });
+    on_cleanup(move || type_to_focus.remove());
     let reply = move || match room {
         Room::Channel(chat) => chat.reply_to.get().map(|id| {
             chat.messages.with(|cache| {

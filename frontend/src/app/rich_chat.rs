@@ -365,7 +365,7 @@ pub(super) fn Actions(
             <div class="message-actions" role="group" aria-label=move ||crate::i18n::t("Message actions")>
                 <Show when=can_send>
                     <button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Reply") data-tip=move ||crate::i18n::t("Reply")
-                        on:click=move |_|chat.reply_to.set(Some(message.with_untracked(|m|m.id)))><Icon kind=Glyph::Reply/></button>
+                        on:click=move |_|{chat.reply_to.set(Some(message.with_untracked(|m|m.id)));composer.focus();}><Icon kind=Glyph::Reply/></button>
                     <ActionPopover chat label="Add reaction" icon=Glyph::Reaction>
                         <div class="message-reaction-picker" role="group" aria-label=move ||crate::i18n::t("Quick reactions")
                             on:keydown=move |e| super::super::keyboard::rove_grid(&e, "button")>

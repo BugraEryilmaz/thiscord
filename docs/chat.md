@@ -44,8 +44,13 @@ in memory per channel and private conversation while you switch between them; th
 are cleared on sign-out and never persisted to disk. Pending sends stay with the
 open channel. Paste (Ctrl+V) files or screenshots into the composer to queue them
 as attachments; text pastes normally. The emoji button inserts at the caret.
-In an empty composer, Up Arrow edits your newest message; Escape cancels an edit
-and restores the unsent draft. Consecutive messages from one author within seven
+In an empty composer, Up Arrow edits your newest message. In the composer,
+Escape first cancels a pending reply, then an edit (restoring the unsent draft),
+and otherwise marks the channel read. Reply moves focus to the composer. Opening
+a channel or conversation with a mouse click focuses its composer (touch and pen
+do not, so no on-screen keyboard pops up). Typing a character while focus is not
+in a field, dialog, menu or other key-handling widget, and the key is not a
+shortcut, starts a message with it in the composer. Consecutive messages from one author within seven
 minutes share a header (avatar, name, time); their local time shows on hover.
 Messages carry the author's current `author_avatar_id`. Opening a channel or
 conversation with unread messages shows a "New messages" divider above the oldest
