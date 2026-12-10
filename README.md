@@ -182,6 +182,10 @@ hidden in the tray, instead of opening a second instance.
 On macOS, clicking the Dock icon also restores the window. Linux minimizes to the
 taskbar as well, keeping a recovery path on desktops without a tray host. Tray creation failures
 disable the preference for that run. With the setting off, closing exits the app.
+The main window reopens at its last size, position and maximized state on this
+computer (`window-state.json` in the app config folder); if that monitor is gone or
+the window would be off screen, it moves fully onto a present monitor. The voice
+overlay and notification banners keep their own placement.
 The voice bar shows recent quality observations; Voice & audio has advanced
 [voice-quality diagnostics](docs/audio-quality.md) for local buffering, timing,
 clipping and packet handling. Metrics work without logging or recording audio.

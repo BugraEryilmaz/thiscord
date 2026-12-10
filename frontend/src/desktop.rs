@@ -63,6 +63,7 @@ fn main() {
         .setup(|app| {
             use tauri::Manager;
             native_download::create_main_window(app)?;
+            native_window::place_main(app.handle())?;
             if native_invites::start(app.handle()).is_err() {
                 eprintln!("Desktop invite links are unavailable");
             }
@@ -107,9 +108,13 @@ fn main() {
             }
             let engine = &window.state::<native_audio::AudioState>().engine;
             match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    native_window::geometry_changed(window, false);
+                }
                 tauri::WindowEvent::CloseRequested { api, .. }
                     if native_window::close_to_tray(window.app_handle()) =>
                 {
+                    native_window::geometry_changed(window, true);
                     api.prevent_close();
                     engine.notify(thiscord_frontend::audio::Command::Pressed(false));
                     // Linux can create an indicator without a tray host displaying it.
@@ -121,7 +126,12 @@ fn main() {
                         let _ = window.minimize();
                     }
                 }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    native_window::geometry_changed(window, true);
+                }
                 tauri::WindowEvent::Destroyed => {
+                    // Quit from the tray closes without CloseRequested.
+                    native_window::geometry_changed(window, true);
                     thiscord_frontend::audio::diagnostics::event(
                         "window_destroyed",
                         serde_json::json!({}),

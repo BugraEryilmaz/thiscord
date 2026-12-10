@@ -42,6 +42,7 @@ pub mod voice_clip;
 pub mod voice_overlay;
 pub mod web_notifications;
 pub mod web_shortcuts;
+pub mod window_geometry;
 
 pub mod audio_quality;
 pub mod media_layout;

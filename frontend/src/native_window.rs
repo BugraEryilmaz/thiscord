@@ -1,9 +1,10 @@
-//! Window lifetime and a local, opt-in close-to-tray preference.
+//! Window lifetime, a local, opt-in close-to-tray preference and the main
+//! window's remembered size and position.
 use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tauri::{
@@ -11,6 +12,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
+use thiscord_frontend::window_geometry::{Area, Saved, place};
 
 pub struct WindowState {
     enabled: AtomicBool,
@@ -46,6 +48,152 @@ impl WindowState {
         self.enabled.store(enabled, Ordering::Release);
         Ok(())
     }
+}
+
+/// The main window's last normal (not maximized) bounds and maximized state,
+/// saved per device in `window-state.json`. Other windows place themselves.
+pub struct Geometry {
+    path: PathBuf,
+    last: Mutex<Option<Saved>>,
+    changes: AtomicU64,
+}
+
+impl Geometry {
+    fn save(&self) {
+        let Ok(last) = self.last.lock() else {
+            return;
+        };
+        let Some(saved) = *last else {
+            return;
+        };
+        let Ok(text) = serde_json::to_vec(&saved) else {
+            return;
+        };
+        // Same atomic write as the close-to-tray preference; failures keep
+        // the previous placement.
+        let temporary = self.path.with_extension("tmp");
+        if self
+            .path
+            .parent()
+            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::write(&temporary, text).is_ok()
+        {
+            let _ = std::fs::rename(temporary, &self.path);
+        }
+    }
+}
+
+/// Restores the saved placement onto a present monitor, then shows the main
+/// window (created hidden so it does not jump after appearing).
+pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let path = app
+        .path()
+        .app_config_dir()
+        .ok()
+        .map(|directory| directory.join("window-state.json"));
+    // Missing or damaged state keeps the default size, centered by the OS.
+    let saved = path
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|data| serde_json::from_slice::<Saved>(&data).ok());
+    if let Some(path) = path {
+        app.manage(Geometry {
+            path,
+            last: Mutex::new(saved),
+            changes: AtomicU64::new(0),
+        });
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    if let Some(saved) = saved {
+        let primary = window.primary_monitor().ok().flatten();
+        let monitors: Vec<Area> = primary
+            .iter()
+            .chain(
+                window
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|m| {
+                        primary
+                            .as_ref()
+                            .is_none_or(|p| p.position() != m.position())
+                    }),
+            )
+            .map(|m| {
+                let area = m.work_area();
+                Area {
+                    x: area.position.x,
+                    y: area.position.y,
+                    width: area.size.width,
+                    height: area.size.height,
+                    scale: m.scale_factor(),
+                }
+            })
+            .collect();
+        if let Some(placed) = place(saved, &monitors, (700.0, 500.0)) {
+            // Position first: moving to another monitor can rescale the window.
+            let _ = window.set_position(tauri::PhysicalPosition::new(placed.x, placed.y));
+            let _ = window.set_size(tauri::LogicalSize::new(placed.width, placed.height));
+            if placed.maximized {
+                let _ = window.maximize();
+            }
+        }
+    }
+    window.show()
+}
+
+/// Records the main window's placement after a move or resize and saves it
+/// shortly after the last change (or at once when `now`, also after the
+/// window is gone: then only the last recorded placement is written).
+pub fn geometry_changed(window: &tauri::Window, now: bool) {
+    let Some(state) = window.try_state::<Geometry>() else {
+        return;
+    };
+    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true) {
+        let maximized = window.is_maximized().unwrap_or(false);
+        let bounds = (!maximized)
+            .then(|| {
+                let position = window.outer_position().ok()?;
+                let size = window.inner_size().ok()?;
+                let scale = window.scale_factor().ok()?;
+                Some((position, size.to_logical::<f64>(scale)))
+            })
+            .flatten();
+        if let Ok(mut last) = state.last.lock() {
+            *last = match (bounds, *last) {
+                (Some((position, size)), _) => Some(Saved {
+                    x: position.x,
+                    y: position.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized,
+                }),
+                (None, Some(previous)) => Some(Saved {
+                    maximized,
+                    ..previous
+                }),
+                (None, None) => None,
+            };
+        }
+    }
+    let change = state.changes.fetch_add(1, Ordering::AcqRel) + 1;
+    if now {
+        state.save();
+        return;
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let state = app.state::<Geometry>();
+        if state.changes.load(Ordering::Acquire) == change {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app.state::<Geometry>().save();
+            })
+            .await;
+        }
+    });
 }
 
 pub fn restore(app: &tauri::AppHandle) {
