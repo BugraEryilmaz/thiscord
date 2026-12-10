@@ -1,4 +1,4 @@
-//! Notification presentation checks and bounded FIFO for account preference writes.
+//! Notification presentation checks, call ringing and bounded FIFO for account preference writes.
 //! Revisions are assigned only when
 //! a command leaves the queue, after the preceding server response was applied.
 use std::collections::VecDeque;
@@ -9,6 +9,46 @@ use thiscord_shared::{
 
 pub fn can_present(alert: &Alert, ringing: &[CallId]) -> bool {
     alert.call_id.is_none_or(|id| ringing.contains(&id))
+}
+
+/// The backend's ring timeout (docs/friends.md#calls). Call banners and the
+/// ring never outlive it, even if the end of the call is never pushed.
+pub const CALL_RING_MS: u32 = 45_000;
+/// The incoming-call cue (1.09 s) repeats with this period while it rings.
+pub const RING_PERIOD_MS: u32 = 3_000;
+/// How long a banner stays at most: calls stay until answered, declined,
+/// dismissed or ended, bounded by the ring timeout.
+pub fn banner_lifetime_ms(kind: Kind) -> u32 {
+    if kind == Kind::IncomingCall {
+        CALL_RING_MS
+    } else {
+        12_000
+    }
+}
+/// What decides whether an incoming call keeps ringing on this device.
+#[derive(Debug, Clone, Copy)]
+pub struct Ring<'a> {
+    /// Calls the server still reports as ringing for this account.
+    pub ringing: &'a [CallId],
+    /// Calls this device still rings for: not yet accepted, declined,
+    /// dismissed or snoozed from a banner here.
+    pub audible: &'a [CallId],
+    pub elapsed_ms: f64,
+    pub do_not_disturb: bool,
+    /// The session that started the ring is still signed in.
+    pub same_session: bool,
+}
+impl Ring<'_> {
+    /// The ring stops when the caller cancels, the call is answered, declined
+    /// or joined (here or on another device) or times out, on any banner
+    /// action, on sign-out and during Do Not Disturb.
+    pub fn keep_ringing(&self, call: CallId) -> bool {
+        self.same_session
+            && !self.do_not_disturb
+            && self.ringing.contains(&call)
+            && self.audible.contains(&call)
+            && self.elapsed_ms < f64::from(CALL_RING_MS)
+    }
 }
 
 /// A message alert for the chat already on screen in a focused, visible app
@@ -59,6 +99,61 @@ mod tests {
             version: None,
             guild_icon_id: None,
         }
+    }
+    #[test]
+    fn ring_stops_for_every_end_of_the_call_and_banner_action() {
+        let call: CallId = "11111111-1111-4111-8111-111111111111".parse().unwrap();
+        let other: CallId = "77777777-7777-4777-8777-777777777777".parse().unwrap();
+        let ring = Ring {
+            ringing: &[call, other],
+            audible: &[call],
+            elapsed_ms: 1_000.0,
+            do_not_disturb: false,
+            same_session: true,
+        };
+        assert!(ring.keep_ringing(call));
+        // Accepted/declined/dismissed/snoozed here: no longer audible.
+        assert!(!ring.keep_ringing(other));
+        // Caller cancelled, answered or declined on another device, or joined.
+        assert!(
+            !Ring {
+                ringing: &[other],
+                ..ring
+            }
+            .keep_ringing(call)
+        );
+        // Ring timeout, sign-out and Do Not Disturb.
+        assert!(
+            !Ring {
+                elapsed_ms: f64::from(CALL_RING_MS),
+                ..ring
+            }
+            .keep_ringing(call)
+        );
+        assert!(
+            Ring {
+                elapsed_ms: f64::from(CALL_RING_MS - RING_PERIOD_MS),
+                ..ring
+            }
+            .keep_ringing(call)
+        );
+        assert!(
+            !Ring {
+                same_session: false,
+                ..ring
+            }
+            .keep_ringing(call)
+        );
+        assert!(
+            !Ring {
+                do_not_disturb: true,
+                ..ring
+            }
+            .keep_ringing(call)
+        );
+        // Call banners last until the ring ends, other banners briefly.
+        assert_eq!(banner_lifetime_ms(Kind::IncomingCall), CALL_RING_MS);
+        assert_eq!(banner_lifetime_ms(Kind::DirectMessage), 12_000);
     }
     #[test]
     fn open_chat_in_a_focused_window_is_silent_but_calls_and_other_chats_alert() {

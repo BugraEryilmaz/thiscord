@@ -227,6 +227,7 @@ fn main() {
             native_notifications::notification_sync_calls,
             native_notifications::notification_snoozed,
             native_notifications::notification_sound,
+            native_notifications::notification_sound_stop,
             native_notifications::notification_snapshot,
             native_notifications::notification_resize,
             native_notifications::notification_action,

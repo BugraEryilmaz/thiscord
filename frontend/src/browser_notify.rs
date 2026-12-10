@@ -91,6 +91,11 @@ pub fn show(alert: &Alert, body: &str, open: impl FnOnce() + 'static) {
     options.set_tag(&alert.id);
     // The page plays the event's own sound; avoid a second system sound.
     options.set_silent(Some(true));
+    // Calls stay until handled or no longer ringing (`retain_calls`), instead
+    // of the system's few-second display time.
+    if alert.call_id.is_some() {
+        options.set_require_interaction(true);
+    }
     let Ok(notification) = Notification::new_with_options(&title, &options) else {
         return;
     };

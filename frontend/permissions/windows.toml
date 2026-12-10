@@ -9,6 +9,7 @@ commands.allow = [
   "notification_sync_calls",
   "notification_snoozed",
   "notification_sound",
+  "notification_sound_stop",
   "window_close_to_tray",
   "window_set_close_to_tray",
   "activity_status",

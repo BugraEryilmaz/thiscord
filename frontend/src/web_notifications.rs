@@ -48,14 +48,11 @@ impl Presentation {
     }
 }
 
-/// Seconds a system notification stays before this tab closes it, matching
-/// the in-app banner lifetime.
+/// Milliseconds a system notification stays before this tab closes it,
+/// matching the in-app banner lifetime. Calls close earlier when they stop
+/// ringing.
 pub fn lifetime_ms(kind: Kind) -> u32 {
-    if kind == Kind::IncomingCall {
-        30_000
-    } else {
-        12_000
-    }
+    crate::notification_queue::banner_lifetime_ms(kind)
 }
 
 /// Notification title and body. Message text is never included: alerts carry
@@ -143,7 +140,7 @@ mod tests {
         assert_eq!(Permission::parse(Some("denied")), Permission::Denied);
         assert_eq!(Permission::parse(Some("default")), Permission::Default);
         assert_eq!(Permission::parse(None), Permission::Unsupported);
-        assert_eq!(lifetime_ms(Kind::IncomingCall), 30_000);
+        assert_eq!(lifetime_ms(Kind::IncomingCall), 45_000);
         assert_eq!(lifetime_ms(Kind::GuildMessage), 12_000);
         let mut long = alert(true);
         long.title = "x".repeat(500);

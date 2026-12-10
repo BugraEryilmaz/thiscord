@@ -30,6 +30,15 @@ for updates. Sounds vary in rhythm, pitch movement and timbre, with smooth edges
 and bounded levels. The longest is the 1.09-second incoming-call cue. Browser
 previews replace the previous sound to avoid overlapping previews.
 
+An incoming call rings in a loop (the cue every three seconds, at the call's
+notification volume) until you accept, decline, dismiss or snooze its banner, the
+caller cancels, the call is answered, declined or joined on any of your devices,
+or the 45-second ring timeout passes (`notification_queue::Ring`). Signing out and
+Do Not Disturb also stop it, and deafen mutes it like other notification sounds.
+Outside voice a stopped cue is cut off at once; in voice the mixer finishes the
+current cue. A notification socket reconnect ends the ring: the replayed call
+restores its banner silently, as before.
+
 Right-click a channel or conversation for notification settings or hover **Mute**
 to choose 15 minutes, 1 hour, 1 day, 30 days, until manually unmuted, or Unmute.
 The submenu also opens with a click, Enter, Space or Right Arrow; Left Arrow or
@@ -148,7 +157,9 @@ height for the current revision, and acting on an existing banner. It has no
 credential, account, network or media command access. Accept/Decline are forwarded
 to the main window and then to the authenticated, authoritative call API. Clicking
 a banner opens its source.
-Up to three banners are retained, with 12-second lifetimes (30 seconds for calls).
+Up to three banners are retained, with 12-second lifetimes. A call banner stays
+until you act on it or the call stops ringing for you (answered, declined, joined,
+cancelled or timed out), at most for the 45-second ring timeout.
 Logout clears the native banner state and advances its session generation. Delayed
 presentation/actions from the previous session are rejected; popup revisions prevent
 an older initial snapshot from replacing a newer clear. In-app fallback also checks
@@ -183,7 +194,8 @@ through the Web `Notification` API, the counterpart of the desktop banner window
   unit-tested). Calls must still be ringing.
 - It shows the alert's source title and event name, never message text. The page's
   own sound plays, so the notification is silent. At most three stay open; each
-  closes after the banner lifetime (12 s, 30 s for calls), when a call stops ringing,
+  closes after the banner lifetime (12 s; calls ask the browser to keep them until
+  used, at most for the 45-second ring), when a call stops ringing,
   when the tab regains focus, on sign-out or when turned off.
 - Clicking focuses the tab and opens the source like the desktop banner. For an
   incoming call it opens the conversation and keeps the in-app banner with Accept

@@ -17,6 +17,8 @@ pub(super) struct State {
     queue: RwSignal<thiscord_frontend::notification_queue::PreferenceQueue>,
     generation: RwSignal<Option<u32>>,
     ringing: RwSignal<Vec<thiscord_shared::ids::CallId>>,
+    /// Calls ringing aloud on this device, with when each ring started.
+    audible: RwSignal<Vec<(thiscord_shared::ids::CallId, f64)>>,
     pub editor: RwSignal<Option<(Target, String)>>,
     banners: RwSignal<Vec<Alert>>,
     error: RwSignal<String>,
@@ -31,6 +33,7 @@ impl State {
             queue: RwSignal::new(Default::default()),
             generation: RwSignal::new(None),
             ringing: RwSignal::new(vec![]),
+            audible: RwSignal::new(vec![]),
             editor: RwSignal::new(None),
             banners: RwSignal::new(vec![]),
             error: RwSignal::new(String::new()),
@@ -189,7 +192,7 @@ fn sound(ui: Ui, kind: Kind, volume: u8) {
                     }
                     // Bound browser playback to one sound; rapid previews must
                     // not layer into an indistinguishable, louder chord.
-                    if let Some(previous) = audio.active.take() {
+                    if let Some((_, previous)) = audio.active.take() {
                         let _ = previous
                             .unchecked_ref::<web_sys::AudioScheduledSourceNode>()
                             .stop();
@@ -211,15 +214,92 @@ fn sound(ui: Ui, kind: Kind, volume: u8) {
                     source
                         .unchecked_ref::<web_sys::AudioScheduledSourceNode>()
                         .set_onended(Some(ended.unchecked_ref()));
-                    audio.active = Some(source);
+                    audio.active = Some((kind, source));
                 }
             }
         });
     }
 }
+/// Cuts off a ring cue that is still playing (the call stopped ringing).
+fn stop_ring_sound() {
+    if client::desktop() {
+        leptos::task::spawn_local(async {
+            let _ = client::native::<()>("notification_sound_stop", serde_json::json!({})).await;
+        });
+    } else {
+        BROWSER_AUDIO.with(|slot| {
+            if let Some(audio) = slot.borrow_mut().as_mut()
+                && audio
+                    .active
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == Kind::IncomingCall)
+                && let Some((_, source)) = audio.active.take()
+            {
+                let _ = source
+                    .unchecked_ref::<web_sys::AudioScheduledSourceNode>()
+                    .stop();
+                let _ = source.disconnect();
+            }
+        });
+    }
+}
+/// Rings for an incoming call until it is handled or ends (`Ring`).
+fn ring(ui: Ui, call: thiscord_shared::ids::CallId, volume: u8) {
+    if ui
+        .notifications
+        .audible
+        .with_untracked(|a| a.iter().any(|(id, _)| *id == call))
+    {
+        return;
+    }
+    let started = js_sys::Date::now();
+    ui.notifications.audible.update(|a| a.push((call, started)));
+    let token = ui.token.get_untracked();
+    leptos::task::spawn_local(async move {
+        loop {
+            if ui.notifications.audible.is_disposed() {
+                return;
+            }
+            let audible: Vec<_> = ui.notifications.audible.with_untracked(|a| {
+                a.iter()
+                    .filter(|(_, at)| *at == started)
+                    .map(|(id, _)| *id)
+                    .collect()
+            });
+            let keep = thiscord_frontend::notification_queue::Ring {
+                ringing: &ui.notifications.ringing.get_untracked(),
+                audible: &audible,
+                elapsed_ms: js_sys::Date::now() - started,
+                do_not_disturb: untrack(|| do_not_disturb(ui)),
+                same_session: ui.token.get_untracked() == token,
+            }
+            .keep_ringing(call);
+            if !keep {
+                silence(ui, call);
+                return;
+            }
+            sound(ui, Kind::IncomingCall, volume);
+            gloo_timers::future::TimeoutFuture::new(
+                thiscord_frontend::notification_queue::RING_PERIOD_MS,
+            )
+            .await;
+        }
+    });
+}
+/// Stops ringing for `call` on this device, cutting off its cue at once.
+fn silence(ui: Ui, call: thiscord_shared::ids::CallId) {
+    let mut was = false;
+    ui.notifications.audible.update(|a| {
+        was = a.iter().any(|(id, _)| *id == call);
+        a.retain(|(id, _)| *id != call);
+    });
+    if was && ui.notifications.audible.with_untracked(Vec::is_empty) {
+        stop_ring_sound();
+    }
+}
 struct BrowserAudio {
     context: web_sys::AudioContext,
-    active: Option<web_sys::AudioBufferSourceNode>,
+    active: Option<(Kind, web_sys::AudioBufferSourceNode)>,
 }
 thread_local! { static BROWSER_AUDIO: std::cell::RefCell<Option<BrowserAudio>> = const { std::cell::RefCell::new(None) }; }
 /// The server channel or conversation on screen, if any.
@@ -294,7 +374,10 @@ fn receive(ui: Ui, mut alert: Alert, replayed: bool) {
         }
     }
     if alert.delivery.sound && !replayed {
-        sound(ui, alert.kind, alert.delivery.volume);
+        match alert.call_id {
+            Some(call) if alert.kind == Kind::IncomingCall => ring(ui, call, alert.delivery.volume),
+            _ => sound(ui, alert.kind, alert.delivery.volume),
+        }
     }
     if !alert.delivery.banner {
         return;
@@ -367,11 +450,7 @@ fn show_in_app(ui: Ui, alert: Alert) {
         return;
     }
     let id = alert.id.clone();
-    let timeout = if alert.kind == Kind::IncomingCall {
-        30000
-    } else {
-        12000
-    };
+    let timeout = thiscord_frontend::notification_queue::banner_lifetime_ms(alert.kind);
     ui.notifications.banners.update(|items| {
         items.retain(|a| a.id != id);
         items.push(alert);
@@ -389,6 +468,13 @@ fn show_in_app(ui: Ui, alert: Alert) {
     });
 }
 fn interaction(ui: Ui, alert: Alert, action: BannerAction) {
+    // Pressing anything on a call banner stops its ring, except an Accept
+    // that cannot work here (below), which leaves the call to another device.
+    if let Some(call) = alert.call_id
+        && !(matches!(action, BannerAction::Accept) && !super::audio::voice_available(ui))
+    {
+        silence(ui, call);
+    }
     if let BannerAction::Snooze { duration } = action {
         snooze(ui, alert.target, duration);
         return;
@@ -484,6 +570,13 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
             handle.abort();
         }
     });
+    // Do Not Disturb (from any device) silences a ringing call at once.
+    Effect::new(move |_| {
+        if do_not_disturb(ui) && ui.notifications.audible.with_untracked(|a| !a.is_empty()) {
+            ui.notifications.audible.set(vec![]);
+            stop_ring_sound();
+        }
+    });
     let abort = StoredValue::new(None::<AbortHandle>);
     let desktop_listener = StoredValue::new_local(None::<client::EventListener>);
     if client::desktop() {
@@ -521,6 +614,8 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         ui.notifications.queue.set(Default::default());
         ui.notifications.generation.set(None);
         ui.notifications.ringing.set(vec![]);
+        ui.notifications.audible.set(vec![]);
+        stop_ring_sound();
         ui.notifications.editor.set(None);
         if client::web_app() {
             crate::browser_notify::close_all();
@@ -579,6 +674,15 @@ async fn sync_calls(ui: Ui, ringing: Vec<thiscord_shared::ids::CallId>) {
         crate::browser_notify::retain_calls(&ringing);
     }
     ui.notifications.ringing.set(ringing.clone());
+    let ended: Vec<_> = ui.notifications.audible.with_untracked(|a| {
+        a.iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !ringing.contains(id))
+            .collect()
+    });
+    for call in ended {
+        silence(ui, call);
+    }
     ui.notifications
         .banners
         .update(|items| items.retain(|a| a.call_id.is_none_or(|id| ringing.contains(&id))));
