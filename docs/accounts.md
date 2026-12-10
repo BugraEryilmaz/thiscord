@@ -558,8 +558,8 @@ generic "Check the information you entered." in Turkish.
   a stale socket response cannot clear a newer login.
 - Desktop startup with a saved token shows the loading splash, not the login form,
   while it rotates the session. Only a definitive refusal (401 or another client
-  error, `session_restore::refused`) shows the login form; a 401 also deletes the
-  saved token. When the server cannot be reached (no answer, rate limit, 5xx), or
+  error except 404/405, `session_restore::refused`) shows the login form; a 401 also deletes the
+  saved token. When the server cannot be reached (no or invalid answer, rate limit, 5xx, 404/405), or
   a rotation has no answer after 10 s (it is still awaited, never resent, since a
   resend could replay the rotated token), the app shows "Can't reach Thiscord.
   Retrying…" and retries after 2 s, doubling to one minute, with **Retry** and
