@@ -120,8 +120,10 @@ mod tests {
         assert_eq!(step(&german_minus), Some(Step::Out));
         assert!(defaults.command(&german_minus, false).is_some());
         assert!(!yields(&defaults, &german_minus, false));
-        let mut custom = AppShortcuts::default();
-        custom.quick_switcher = "CmdOrCtrl+Equal".into();
+        let custom = AppShortcuts {
+            quick_switcher: "CmdOrCtrl+Equal".into(),
+            ..Default::default()
+        };
         assert!(yields(&custom, &keys("=", "Equal", true, false), false));
         assert!(!yields(&custom, &keys("0", "Digit0", true, false), false));
     }
