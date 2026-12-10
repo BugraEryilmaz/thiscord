@@ -66,3 +66,16 @@ the session.
 **Mark server as read** in a server's context menu (shown while it has unread
 channels) marks each unread channel read through its latest message, one
 channel at a time, like the channel menu's **Mark as read**.
+
+## Conversation order
+
+The direct-message sidebar, the Messages list and its groups use the same
+order. Conversations with unread messages come first, live as messages arrive
+(muted conversations do not float). The rest, and the unread ones among
+themselves, follow how often you used each conversation on this device:
+opening one counts once, and so does each message you send in it. Counting,
+halving and bounds work like the server rail; equal counts keep the order in
+which they were first used, then title order.
+The popularity order is fixed from the session's first conversation list
+(when the friends socket first delivers it after launch) until the next
+launch; conversations new to the session go after the others.

@@ -9,7 +9,7 @@ use thiscord_frontend::{
     recall::{Memory, Place, SessionOrder, restore, storage_key},
 };
 use thiscord_shared::{
-    ChannelId, GuildId,
+    AccountId, ChannelId, GuildId,
     ids::ConversationId,
     permissions::{Channel, Guild},
 };
@@ -31,6 +31,8 @@ thread_local! {
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Done) };
     /// The server rail's order, fixed for the app session.
     static SERVER_ORDER: RefCell<SessionOrder<GuildId>> = RefCell::default();
+    /// The conversation list's popularity order, fixed for the app session.
+    static CONVERSATION_ORDER: RefCell<SessionOrder<ConversationId>> = RefCell::default();
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -42,10 +44,14 @@ fn key(ui: Ui) -> Option<String> {
         .with_untracked(|a| a.as_ref().map(|a| storage_key(a.id)))
 }
 
+fn load(account: Option<AccountId>) -> Memory {
+    let text = account.and_then(|a| storage()?.get_item(&storage_key(a)).ok().flatten());
+    Memory::load(text.as_deref())
+}
+
 /// This account's memory on this device; empty when signed out or unavailable.
 pub(super) fn read(ui: Ui) -> Memory {
-    let text = key(ui).and_then(|key| storage()?.get_item(&key).ok().flatten());
-    Memory::load(text.as_deref())
+    load(ui.account.with_untracked(|a| a.as_ref().map(|a| a.id)))
 }
 
 /// Changes and saves the memory when `change` reports a change. Device
@@ -81,6 +87,35 @@ pub(super) fn quiet(opened: Option<ChannelId>) -> bool {
 pub(super) fn begin_session(ui: Ui) {
     PHASE.set(Phase::Servers(ui.navigation.get_untracked().current()));
     SERVER_ORDER.take();
+    CONVERSATION_ORDER.take();
+}
+
+/// Conversations (given in title order) by how much this device uses them,
+/// fixed from the session's first non-empty list (`docs/navigation.md`).
+pub(super) fn conversation_order(
+    account: Option<AccountId>,
+    by_title: &[ConversationId],
+) -> Vec<ConversationId> {
+    let mut ids = by_title.to_vec();
+    // An empty list is the snapshot not having arrived yet: don't freeze it.
+    if !ids.is_empty() {
+        CONVERSATION_ORDER.with_borrow_mut(|order| {
+            order.arrange(
+                &mut ids,
+                |id| *id,
+                |ids| load(account).conversations.order(ids),
+            );
+        });
+    }
+    ids
+}
+
+/// A message was sent in a conversation: it counts as a use.
+pub(super) fn used_conversation(ui: Ui, conversation: ConversationId) {
+    update(ui, |memory| {
+        memory.conversations.record(conversation);
+        true
+    });
 }
 
 /// Sorts the joined servers into this session's rail order: most opened on
@@ -186,7 +221,19 @@ pub(super) fn track(ui: Ui) {
     });
     Effect::new(move |_| {
         if ui.friends.connected.get() {
-            untrack(|| conversations_loaded(ui));
+            untrack(|| {
+                conversations_loaded(ui);
+                // Fix the list's order now, at launch, not when first shown.
+                let me = ui.account.with_untracked(|a| a.as_ref().map(|a| a.id));
+                let _ = ui.friends.conversations(me, |_| false);
+            });
+        }
+    });
+    // A memo: reselecting the open conversation does not count again.
+    let selected = Memo::new(move |_| ui.friends.selected.get());
+    Effect::new(move |_| {
+        if let Some(conversation) = selected.get() {
+            untrack(|| used_conversation(ui, conversation));
         }
     });
     Effect::new(move |_| {

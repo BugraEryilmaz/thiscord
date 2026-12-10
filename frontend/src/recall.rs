@@ -1,6 +1,6 @@
 //! Per-account, per-device navigation memory (`docs/navigation.md`): the last
 //! text channel read in each server, the last place open and how often each
-//! server is opened (its rail order). Presentation only: the backend still
+//! server and conversation is used (their list order). Presentation only: the backend still
 //! authorizes every view, so remembered IDs are hints, never access grants.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,9 @@ pub struct Memory {
     /// How often each server was opened: the server rail's order.
     #[serde(deserialize_with = "lenient_default")]
     pub servers: Usage<GuildId>,
+    /// How often each conversation was opened or written in.
+    #[serde(deserialize_with = "lenient_default")]
+    pub conversations: Usage<ConversationId>,
 }
 
 fn lenient_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
@@ -175,6 +178,14 @@ impl<K: Copy + PartialEq> SessionOrder<K> {
     fn is_frozen(&self) -> bool {
         self.rank.is_some()
     }
+}
+
+/// The conversation list: unread first, as messages arrive, each group in
+/// the session order.
+pub fn unread_first<K: Copy>(ordered: &[K], unread: impl Fn(&K) -> bool) -> Vec<K> {
+    let (mut first, rest): (Vec<K>, Vec<K>) = ordered.iter().partition(|item| unread(item));
+    first.extend(rest);
+    first
 }
 
 /// A value a newer or older client wrote differently loads as `None`
@@ -431,6 +442,34 @@ mod tests {
         let mut rail = vec![id(1), id(2), id(3)];
         next.arrange(&mut rail, |g| *g, |ids| usage.order(ids));
         assert_eq!(rail, [id(2), id(3), id(1)]);
+    }
+
+    #[test]
+    fn conversations_list_unread_first_then_frozen_popularity() {
+        let mut usage = Usage::<ConversationId>::default();
+        // By title: 1, 2, 3, 4. Conversation 3 is used most, then 4.
+        for _ in 0..3 {
+            usage.record(id(3));
+        }
+        usage.record(id(4));
+        let mut session = SessionOrder::default();
+        let mut ids = vec![id(1), id(2), id(3), id(4)];
+        session.arrange(&mut ids, |c| *c, |ids| usage.order(ids));
+        assert_eq!(ids, [id(3), id(4), id(1), id(2)]);
+        assert_eq!(unread_first(&ids, |_| false), ids);
+        // Unread floats to the top live, keeping popularity among unread.
+        let unread = [id(2), id(4)];
+        assert_eq!(
+            unread_first(&ids, |c| unread.contains(c)),
+            [id(4), id(2), id(3), id(1)]
+        );
+        // Popularity stays fixed for the session even as counts change.
+        for _ in 0..10 {
+            usage.record(id(1));
+        }
+        let mut again = vec![id(1), id(2), id(3), id(4)];
+        session.arrange(&mut again, |c| *c, |_| unreachable!("frozen"));
+        assert_eq!(again, ids);
     }
 
     #[test]

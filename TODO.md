@@ -146,6 +146,7 @@ and single-process chat/media enforcement.
 - [x] Server rail ordered by how often each server is opened on this device, fixed for the session.
 - [x] Rail unread pill and mention count per server (muted channels excluded), Mark server as read.
 - [x] Sidebar voice channels show n/8 occupancy and a Full state; full rooms explain instead of failing to join.
+- [x] DM list: unread first, then by use on this device (fixed for the session).
 - [x] Custom server icons: upload/replace/remove with ManageGuild, live rail/header/banner updates.
 - [x] Server join-password change/removal in Overview (ManageGuild, revision-checked).
 - [x] Invite links with optional expiry/use limits, revocation and join validation.

@@ -19,6 +19,10 @@ appear in the list), with server invitations above them (see
 Messages, the direct-message sidebar and individual conversations show unread
 message bubbles. Zero counts are hidden; counts above 99 display `99+`.
 Muting sounds/banners does not hide unread counts.
+The direct-message sidebar and Messages list conversations with unread
+messages first (muted ones excluded), then by how often you open or write in
+them on this device, fixed for the session; see
+[navigation memory](navigation.md#conversation-order).
 Right-click a voice participant, a message author's name, or a person in the home
 friend list to add or unfriend them. Pending requests offer Accept/Decline or
 Cancel instead; removing a friend requires confirmation. These actions follow
