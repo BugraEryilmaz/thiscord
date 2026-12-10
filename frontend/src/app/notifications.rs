@@ -275,7 +275,15 @@ fn ring(ui: Ui, call: thiscord_shared::ids::CallId, volume: u8) {
             }
             .keep_ringing(call);
             if !keep {
-                silence(ui, call);
+                // Only this ring's entry: a newer ring for the call keeps going.
+                let mut was = false;
+                ui.notifications.audible.update(|a| {
+                    was = a.contains(&(call, started));
+                    a.retain(|entry| *entry != (call, started));
+                });
+                if was && ui.notifications.audible.with_untracked(Vec::is_empty) {
+                    stop_ring_sound();
+                }
                 return;
             }
             sound(ui, Kind::IncomingCall, volume);
@@ -287,7 +295,7 @@ fn ring(ui: Ui, call: thiscord_shared::ids::CallId, volume: u8) {
     });
 }
 /// Stops ringing for `call` on this device, cutting off its cue at once.
-fn silence(ui: Ui, call: thiscord_shared::ids::CallId) {
+pub(super) fn silence(ui: Ui, call: thiscord_shared::ids::CallId) {
     let mut was = false;
     ui.notifications.audible.update(|a| {
         was = a.iter().any(|(id, _)| *id == call);

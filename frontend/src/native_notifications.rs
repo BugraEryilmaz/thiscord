@@ -310,6 +310,8 @@ pub async fn notification_sound(
     kind: Kind,
     volume: u8,
 ) -> Result<(), String> {
+    // A stop handled while this command awaits the engine still applies.
+    let epoch = RING_EPOCH.load(Ordering::Acquire);
     let engine = app
         .state::<crate::native_audio::AudioState>()
         .engine
@@ -335,7 +337,7 @@ pub async fn notification_sound(
         sender
     });
     // Coalesce bursts by dropping sounds when the bounded playback queue is full.
-    let _ = sender.try_send((kind, volume.min(100), RING_EPOCH.load(Ordering::Acquire)));
+    let _ = sender.try_send((kind, volume.min(100), epoch));
     Ok(())
 }
 /// Advanced when a call stops ringing: queued or playing ring cues outside
