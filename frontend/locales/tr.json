@@ -1637,7 +1637,7 @@
   "Previous or next unread channel": "Önceki veya sonraki okunmamış kanal",
   "Previous or next server (Ctrl+Shift+↑ / ↓ also works)": "Önceki veya sonraki sunucu (Ctrl+Shift+↑ / ↓ de çalışır)",
   "Show keyboard shortcuts": "Klavye kısayollarını göster",
-  "Jump to latest and mark the channel read; closes menus and dialogs first": "En yeniye git ve kanalı okundu olarak işaretle; önce açık menüleri ve pencereleri kapatır",
+  "Cancel a reply or edit in the message box; otherwise jump to latest and mark the channel read. Closes menus and dialogs first": "Mesaj kutusundaki yanıtı veya düzenlemeyi iptal et; yoksa en yeniye git ve kanalı okundu olarak işaretle. Önce açık menüleri ve pencereleri kapatır",
   "Edit your last message (empty composer)": "Son mesajını düzenle (mesaj kutusu boşken)",
   "Send message / new line": "Mesaj gönder / yeni satır",
   "Move between servers, channels, members, friends and menu items": "Sunucular, kanallar, üyeler, arkadaşlar ve menü öğeleri arasında gezin",

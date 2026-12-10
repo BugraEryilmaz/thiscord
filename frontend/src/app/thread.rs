@@ -763,12 +763,12 @@ pub(in crate::app) fn ComposerBox(
         let plain = !ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
         // Escape first drops a pending reply, then an edit; otherwise it falls
         // through to the global "mark read".
-        if ev.key() == "Escape" && room.reply_to().is_some() {
+        if ev.key() == "Escape" && !ev.is_composing() && room.reply_to().is_some() {
             ev.prevent_default();
             room.clear_reply();
             return;
         }
-        if ev.key() == "Escape" && editing.get_untracked().is_some() {
+        if ev.key() == "Escape" && !ev.is_composing() && editing.get_untracked().is_some() {
             ev.prevent_default();
             composer.end_edit();
             return;
@@ -799,6 +799,8 @@ pub(in crate::app) fn ComposerBox(
     // (guild permissions arrive with the subscription), unless focus moved on.
     if mouse_recent() {
         let opened = js_sys::Date::now();
+        // What the click focused; anything focused after it is the user's choice.
+        let clicked = StoredValue::new_local(document().active_element());
         Effect::new(move |done: Option<bool>| {
             if done == Some(true) {
                 return true;
@@ -806,8 +808,10 @@ pub(in crate::app) fn ComposerBox(
             if !thread.writable.get() || hidden.get() {
                 return false;
             }
-            if js_sys::Date::now() - opened < 5000.0
-                && focus_free(document().active_element().map(Into::into))
+            let active = document().active_element();
+            let moved = active != clicked.get_value()
+                && active.as_ref() != document().body().as_ref().map(AsRef::as_ref);
+            if js_sys::Date::now() - opened < 5000.0 && !moved && focus_free(active.map(Into::into))
             {
                 composer.focus();
             }
@@ -817,10 +821,11 @@ pub(in crate::app) fn ComposerBox(
     // Typing a character while nothing else takes keys starts a message.
     let type_to_focus = window_event_listener(leptos::ev::keydown, move |e| {
         let key = e.key();
+        // Windows reports AltGr as Ctrl+Alt; its characters (e.g. @) still type.
+        let modified = (e.ctrl_key() || e.alt_key()) && !e.get_modifier_state("AltGraph");
         if e.default_prevented()
             || e.is_composing()
-            || e.ctrl_key()
-            || e.alt_key()
+            || modified
             || e.meta_key()
             || key.chars().count() != 1
             || key == " "
@@ -854,6 +859,18 @@ pub(in crate::app) fn ComposerBox(
         else {
             return;
         };
+        // A recording covers the composer, and fullscreen media hides it.
+        let covered = document()
+            .query_selector(".voice-recorder")
+            .ok()
+            .flatten()
+            .is_some()
+            || document()
+                .fullscreen_element()
+                .is_some_and(|full| !full.contains(Some(textarea.as_ref())));
+        if covered {
+            return;
+        }
         e.prevent_default();
         let _ = textarea.focus();
         let text = format!("{}{key}", textarea.value());
