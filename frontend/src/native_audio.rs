@@ -1,6 +1,6 @@
 //! Control-only IPC. Device samples remain on native threads.
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use thiscord_frontend::audio::{self, AudioEngine, Command};
 use thiscord_shared::audio::*;
@@ -8,13 +8,37 @@ use thiscord_shared::audio::*;
 pub struct AudioState {
     pub engine: AudioEngine,
     file_lock: Mutex<Option<AudioSettings>>,
+    /// The latest joined room whose speaker levels are saved under another
+    /// scope: a private or group call's conversation (stable across calls).
+    volume_scope: Mutex<Option<(thiscord_shared::GuildId, thiscord_shared::GuildId)>>,
 }
 impl Default for AudioState {
     fn default() -> Self {
         Self {
             engine: AudioEngine::new(),
             file_lock: Mutex::new(None),
+            volume_scope: Mutex::new(None),
         }
+    }
+}
+impl AudioState {
+    pub fn set_volume_scope(
+        &self,
+        room: thiscord_shared::GuildId,
+        saved_as: Option<thiscord_shared::GuildId>,
+    ) {
+        if let Ok(mut scope) = self.volume_scope.lock() {
+            *scope = saved_as.map(|saved_as| (room, saved_as));
+        }
+    }
+    /// Where `room`'s speaker levels are saved; the room itself for guilds.
+    fn saved_volume_scope(&self, room: thiscord_shared::GuildId) -> thiscord_shared::GuildId {
+        self.volume_scope
+            .lock()
+            .ok()
+            .and_then(|scope| *scope)
+            .filter(|(joined, _)| *joined == room)
+            .map_or(room, |(_, saved_as)| saved_as)
     }
 }
 /// The push-to-talk key currently registered, so a changed key unregisters
@@ -115,7 +139,21 @@ pub async fn audio_toggle(app: tauri::AppHandle, action: AudioToggle) -> Result<
         action.apply(&mut settings);
         audio_restrict(app.clone(), app.state(), settings)?;
     }
-    change_settings(app, None, Some(action), None).await
+    let (before, after) = change_settings(app.clone(), None, Some(action), None).await?;
+    // The main window plays one confirmation cue per toggle, from any entry point.
+    let controls = |s: &AudioSettings| thiscord_frontend::voice_cues::Controls {
+        muted: s.muted,
+        deafened: s.deafened,
+    };
+    let _ = app.emit_to(
+        "main",
+        thiscord_frontend::voice_cues::TOGGLED_EVENT,
+        thiscord_frontend::voice_cues::Toggled {
+            before: controls(&before),
+            after: controls(&after),
+        },
+    );
+    Ok(())
 }
 #[tauri::command]
 pub fn audio_restrict(
@@ -136,7 +174,9 @@ pub fn audio_restrict(
 #[tauri::command]
 pub async fn audio_save(app: tauri::AppHandle, settings: AudioSettings) -> Result<(), String> {
     settings.validate()?;
-    change_settings(app, Some(settings), None, None).await
+    change_settings(app, Some(settings), None, None)
+        .await
+        .map(|_| ())
 }
 pub async fn remote_save(
     app: tauri::AppHandle,
@@ -145,7 +185,9 @@ pub async fn remote_save(
     connection: thiscord_frontend::audio::connection::Connection,
 ) -> Result<(), String> {
     settings.validate()?;
-    change_settings(app, Some(settings), None, Some((expected, connection))).await
+    change_settings(app, Some(settings), None, Some((expected, connection)))
+        .await
+        .map(|_| ())
 }
 async fn change_settings(
     app: tauri::AppHandle,
@@ -155,7 +197,7 @@ async fn change_settings(
         AudioSettings,
         thiscord_frontend::audio::connection::Connection,
     )>,
-) -> Result<(), String> {
+) -> Result<(AudioSettings, AudioSettings), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AudioState>();
         let mut cached = state.file_lock.lock().map_err(|_| "Settings unavailable")?;
@@ -222,7 +264,7 @@ async fn change_settings(
             directory.join("audio.json"),
         )
         .map_err(|_| "Cannot save audio settings")?;
-        Ok(())
+        Ok((previous, settings))
     })
     .await
     .map_err(|_| "Settings task failed")?
@@ -426,7 +468,9 @@ pub fn start_voice(
         .app_config_dir()
         .map_err(|_| "Settings directory unavailable")?
         .join("speaker-volumes.json");
-    let volumes = audio::volumes::Store::load(&path)?.profile(guild);
+    // A missing, corrupt or oversized level file never keeps voice from starting.
+    let volumes = audio::volumes::Store::load_or_default(&path)
+        .profile_saved_as(guild, state.saved_volume_scope(guild));
     state.engine.command(Command::VoiceStart {
         volumes,
         connection,
@@ -450,18 +494,23 @@ pub async fn audio_volume(
             .app_config_dir()
             .map_err(|_| "Settings directory unavailable")?
             .join("speaker-volumes.json");
-        let mut store = if target.is_some() {
-            Some(audio::volumes::Store::load(&path)?)
-        } else {
-            None
-        };
+        // Read before applying, as before: a file that cannot be read now
+        // rejects the change (the slider snaps back, nothing plays louder), and
+        // a corrupt file is replaced instead of failing every change.
+        let mut store = target
+            .map(|_| audio::volumes::Store::load_for_save(&path))
+            .transpose()?;
         let status = state.engine.command(Command::Volume {
             stream,
             gain,
             target,
         })?;
         if let (Some(store), Some(target)) = (&mut store, target) {
-            store.save(&path, target, gain)?;
+            let saved = SpeakerVolumeTarget {
+                guild_id: state.saved_volume_scope(target.guild_id),
+                ..target
+            };
+            store.save(&path, saved, gain)?;
         }
         Ok(status)
     })

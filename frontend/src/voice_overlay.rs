@@ -100,6 +100,7 @@ pub fn snapshot(voice: &VoiceStatus, audio: &AudioStatus) -> OverlaySnapshot {
         huddles: own
             .filter(|own| own.split)
             .map(|own| OverlayHuddles { own: own.huddle }),
+        muted_speech: false,
     };
     let split = snapshot.huddles.is_some();
     snapshot.participants.sort_by_key(|p| {

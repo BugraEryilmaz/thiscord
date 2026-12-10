@@ -23,6 +23,7 @@ pub(super) fn home(ui: Ui) {
 
 pub(super) fn reset_session(ui: Ui) {
     ui.invites.clear_links();
+    super::soundboard::reset_cache();
     home(ui);
     super::recall::begin_session(ui);
     ui.server_refresh

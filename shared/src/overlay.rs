@@ -10,6 +10,9 @@ pub struct OverlaySnapshot {
     /// Present while the voice room is split into huddles (docs/huddles.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub huddles: Option<OverlayHuddles>,
+    /// You have been talking for about a second while self-muted or deafened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted_speech: bool,
 }
 
 /// The viewer's side of a split room.

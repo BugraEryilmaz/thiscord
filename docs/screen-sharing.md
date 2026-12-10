@@ -6,6 +6,14 @@ select a source, resolution/frame rate and whether to include system audio, then
 choose **Go live**. Selecting a source alone never starts capture. On Linux the
 desktop's ScreenCast portal owns source selection: the picker offers **Screen** and
 **Window** entries, and **Go live** opens the system dialog for the actual choice.
+The picker reopens with your last share's choices on this device (localStorage
+`thiscord.screen-share.v1`): resolution, frame rate, system audio and the source,
+found again by its ID and title, else a single source with the same title (IDs
+change when apps restart), else, until Thiscord restarts, the same ID (a window
+whose title changed; the system reuses IDs later). When it is gone or ambiguous
+nothing is preselected. The title is stored only as an unsalted hash, so it is not
+kept in readable form (titles can name documents or people), and choices are saved
+only once sharing has started.
 Voice rooms and private calls show a grid of all active webcams and screen shares.
 Click a participant's name or LIVE badge to open the room's grid; this joins that
 voice channel if needed, using the current microphone settings. A participant
@@ -1118,6 +1126,8 @@ Publishing:
   whole system's audio; other browsers share video only. Without
   `getDisplayMedia` (iOS, Android) the control explains “Screen sharing isn't
   supported in this browser”. Cancelling the browser's picker is not an error.
+  The picker reopens with the last resolution, frame rate and **Share audio**
+  choice from this browser, saved once sharing has started.
 - The answer negotiates the member's own screen, screen-audio and camera m-lines
   `sendrecv` with idle senders (Speak permission required), so starting, switching
   and stopping media use `replaceTrack` with no renegotiation. The client sends

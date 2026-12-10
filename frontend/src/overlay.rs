@@ -240,6 +240,9 @@ fn OverlayRow(
         if p.soundboard {
             states.push(crate::i18n::t("Playing a sound"));
         }
+        if p.is_self && snapshot.with(|s| s.muted_speech) {
+            states.push(crate::i18n::t("You’re muted"));
+        }
         if states.is_empty() {
             states.push(crate::i18n::t("Listening"));
         }
@@ -261,7 +264,7 @@ fn OverlayRow(
             <span class="contents" aria-hidden="true"><crate::avatar::Avatar class="overlay-avatar" name=Signal::derive(name) avatar_id=Signal::derive(move || person.with(|p| p.as_ref().and_then(|p| p.avatar_id)))/></span>
             <span class="overlay-label" aria-hidden="true"><span class="truncate">{name}</span>
                 {move || own_huddle().map(|huddle| view! {
-                    <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span>{huddle_name(huddle)}</span>
+                    <span class="overlay-huddle" data-huddle=huddle.to_string() aria-hidden="true"><span class="huddle-dot"></span><span class="truncate">{huddle_name(huddle)}</span></span>
                 })}
                 // Marks combine: mute/deafen stay visible for people in other huddles.
                 <Show when=move || get(|p| !p.audible || p.soundboard || p.deafened || p.muted || p.speaking)>
@@ -273,12 +276,17 @@ fn OverlayRow(
                         <Show when=move || get(|p| p.speaking && !p.muted && !p.deafened)>"•"</Show>
                     </span>
                 </Show>
+                // Talking for a second while muted or deafened.
+                <Show when=move || get(|p| p.is_self) && snapshot.with(|s| s.muted_speech)>
+                    <span class="overlay-muted-hint">{move || crate::i18n::t("You’re muted")}</span>
+                </Show>
             </span>
             <Show when=move || get(|p| p.is_self)>
                 <span class="overlay-actions">
-                    <button aria-pressed=move || get(|p| p.muted) disabled=move || busy.get()
+                    // Deafened also silences your microphone; Unmute undeafens too.
+                    <button aria-pressed=move || get(|p| p.muted || p.deafened) disabled=move || busy.get()
                         on:click=move |_| toggle.run(thiscord_shared::audio::AudioToggle::Mute)>
-                        {move || if get(|p| p.muted) { crate::i18n::t("Unmute") } else { crate::i18n::t("Mute") }}
+                        {move || if get(|p| p.muted || p.deafened) { crate::i18n::t("Unmute") } else { crate::i18n::t("Mute") }}
                     </button>
                     <button aria-pressed=move || get(|p| p.deafened) disabled=move || busy.get()
                         on:click=move |_| toggle.run(thiscord_shared::audio::AudioToggle::Deafen)>

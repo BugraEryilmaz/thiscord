@@ -16,8 +16,15 @@ pub enum AudioToggle {
     Deafen,
 }
 impl AudioToggle {
+    /// Deafen flips only `deafened`, so undeafening restores the manual mute
+    /// choice. Mute while deafened means "let me talk": it undeafens and unmutes,
+    /// even if you had muted before deafening.
     pub fn apply(self, settings: &mut AudioSettings) {
         match self {
+            Self::Mute if settings.deafened => {
+                settings.deafened = false;
+                settings.muted = false;
+            }
             Self::Mute => settings.muted = !settings.muted,
             Self::Deafen => settings.deafened = !settings.deafened,
         }
@@ -479,6 +486,22 @@ mod control_tests {
         AudioToggle::Mute.apply(&mut settings);
         AudioToggle::Deafen.apply(&mut settings);
         assert!(!settings.muted && settings.deafened);
+    }
+
+    #[test]
+    fn unmuting_while_deafened_undeafens_and_unmutes() {
+        for manually_muted in [false, true] {
+            let mut settings = AudioSettings {
+                muted: manually_muted,
+                deafened: true,
+                ..AudioSettings::default()
+            };
+            AudioToggle::Mute.apply(&mut settings);
+            assert!(!settings.muted && !settings.deafened);
+            // A later mute is an ordinary manual mute again.
+            AudioToggle::Mute.apply(&mut settings);
+            assert!(settings.muted && !settings.deafened);
+        }
     }
 
     #[test]

@@ -45,6 +45,10 @@ pub(super) fn BrowserScreenControls(ui: Ui) -> impl IntoView {
     let choose = move |_| {
         video::clear_error();
         if supported {
+            // The browser picks the source; the options are remembered here.
+            let saved = super::screen::saved_share();
+            quality.set(saved.quality);
+            audio.set(audio_supported && saved.audio);
             picking.set(true);
         } else {
             video::show_error("Screen sharing isn't supported in this browser");
@@ -56,12 +60,23 @@ pub(super) fn BrowserScreenControls(ui: Ui) -> impl IntoView {
             return;
         }
         busy.set(true);
-        let started = video::start_screen(
-            quality.get_untracked(),
-            audio_supported && audio.get_untracked(),
-        );
+        let (chosen, with_audio) = (quality.get_untracked(), audio.get_untracked());
+        let started = video::start_screen(chosen, audio_supported && with_audio);
         leptos::task::spawn_local(async move {
             started.await;
+            // Remembered only once sharing started, not when the browser's
+            // dialog was cancelled or failed.
+            if video::state_untracked().screen {
+                let mut saved = super::screen::saved_share();
+                // Keep the audio choice where this browser cannot share audio.
+                let audio = if audio_supported {
+                    with_audio
+                } else {
+                    saved.audio
+                };
+                saved.remember(None, audio, chosen, super::screen::app_run());
+                super::screen::save_share(&saved);
+            }
             if busy.is_disposed() {
                 return;
             }

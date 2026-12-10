@@ -87,6 +87,9 @@ struct State {
     /// Bumped by every stop so a test still awaiting permission cannot start.
     test_generation: u64,
     listening: bool,
+    /// The joined call room and the conversation its speaker levels are saved
+    /// under, so private/group call levels outlive each call ID.
+    volume_scope: Option<(GuildId, GuildId)>,
 }
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
@@ -193,18 +196,29 @@ fn with_volumes<T>(f: impl FnOnce(&mut VolumeStore) -> T) -> T {
         f(volumes)
     })
 }
+/// Where levels for `room` are saved: its conversation for a private or group
+/// call, else the room itself.
+fn saved_volume_scope(room: GuildId) -> GuildId {
+    STATE
+        .with(|state| state.borrow().volume_scope)
+        .filter(|(joined, _)| *joined == room)
+        .map_or(room, |(_, saved_as)| saved_as)
+}
 /// The saved voice or stream-audio level for one person in one guild (1.0
 /// when unset). Voice and stream audio are stored separately.
 fn stream_gain(guild_id: GuildId, account_id: AccountId, source: RemoteSource) -> f32 {
     let key = rules::volume_key(&SpeakerVolumeTarget {
-        guild_id,
+        guild_id: saved_volume_scope(guild_id),
         account_id,
         shared_audio: source == RemoteSource::SystemAudio,
     });
     with_volumes(|volumes| volumes.get(&key).unwrap_or(1.0))
 }
 fn store_gain(target: &SpeakerVolumeTarget, gain: f32) {
-    let key = rules::volume_key(target);
+    let key = rules::volume_key(&SpeakerVolumeTarget {
+        guild_id: saved_volume_scope(target.guild_id),
+        ..*target
+    });
     let text = with_volumes(|volumes| {
         volumes.set(key, gain);
         volumes.to_json()
@@ -469,6 +483,8 @@ async fn voice_join(args: &Value) -> Result<Value, String> {
         token: String,
         guild_id: GuildId,
         channel_id: ChannelId,
+        #[serde(default)]
+        volume_scope: Option<GuildId>,
     }
     let join: Join = serde_json::from_value(args.clone()).map_err(|_| "Invalid voice request")?;
     if let Some(call) = current()
@@ -485,6 +501,7 @@ async fn voice_join(args: &Value) -> Result<Value, String> {
     let id = STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.next_call += 1;
+        state.volume_scope = join.volume_scope.map(|saved_as| (join.guild_id, saved_as));
         state.voice = VoiceStatus {
             channel_id: Some(join.channel_id),
             message: "Connecting to voice…".into(),
@@ -620,7 +637,18 @@ async fn dispatch(name: &str, args: Value) -> Result<Value, String> {
             action.apply(&mut next);
             store_settings(next.clone());
             apply_settings(&previous, &next);
-            Ok(Value::Null)
+            // Read and changed in one step, so quick double toggles each get
+            // their own before/after for the confirmation cue.
+            let controls = |s: &AudioSettings| thiscord_frontend::voice_cues::Controls {
+                muted: s.muted,
+                deafened: s.deafened,
+            };
+            value(serde_json::to_value(
+                thiscord_frontend::voice_cues::Toggled {
+                    before: controls(&previous),
+                    after: controls(&next),
+                },
+            ))
         }
         "audio_pressed" => {
             pressed(parse(&args, "pressed")?);

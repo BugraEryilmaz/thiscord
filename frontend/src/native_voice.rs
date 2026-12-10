@@ -416,6 +416,7 @@ pub async fn voice_join(
     guild_id: GuildId,
     channel_id: ChannelId,
     settings: AudioSettings,
+    volume_scope: Option<GuildId>,
 ) -> Result<(), String> {
     static NEXT_JOIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let join_id = NEXT_JOIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -454,6 +455,8 @@ pub async fn voice_join(
         return Ok(());
     }
     stop_job(&app, &state, &mut job).await;
+    app.state::<crate::native_audio::AudioState>()
+        .set_volume_scope(guild_id, volume_scope);
     crate::native_audio::register_ptt(&app, &settings)
         .inspect_err(|_| outcome(JoinOutcome::PttRegistrationFailed))?;
     *state.settings.lock().map_err(|_| {

@@ -4,6 +4,7 @@ use super::shortcuts::ShortcutSettings;
 use crate::account_client::{desktop, native};
 use leptos::prelude::*;
 use serde_json::json;
+use thiscord_frontend::voice_cues::SelfCue;
 use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 
 /// 500 ms polls skipped between idle audio-status reads (one read per 2 s).
@@ -51,6 +52,9 @@ pub(super) struct VoiceLocation {
     pub channel_id: ChannelId,
     pub channel_name: String,
     pub guild_name: String,
+    /// Saves speaker levels under this scope instead of `guild_id`: a private
+    /// or group call's conversation, while the room stays the call ID.
+    pub volume_scope: Option<GuildId>,
 }
 
 pub(super) fn join(
@@ -76,6 +80,7 @@ pub(super) fn join(
             channel_id: channel.id,
             channel_name: channel.name,
             guild_name: guild.name,
+            volume_scope: None,
         },
     );
 }
@@ -100,7 +105,7 @@ pub(super) fn join_location(ui: Ui, location: VoiceLocation) {
     ui.voice_joining.set(true);
     let settings = ui.audio.get_untracked();
     leptos::task::spawn_local(async move {
-        let result = ui.audio_control.invoke::<()>("voice_join", json!({"token":token,"guildId":location.guild_id,"channelId":location.channel_id,"settings":settings})).await;
+        let result = ui.audio_control.invoke::<()>("voice_join", json!({"token":token,"guildId":location.guild_id,"channelId":location.channel_id,"settings":settings,"volumeScope":location.volume_scope})).await;
         ui.voice_joining.set(false);
         if ui.token.get_untracked().as_deref() != Some(&token) {
             return;
@@ -293,6 +298,21 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
             up.remove();
         });
     }
+    if desktop() {
+        let listener = StoredValue::new_local(None::<crate::account_client::EventListener>);
+        on_cleanup(move || listener.set_value(None));
+        leptos::task::spawn_local(async move {
+            if let Ok(handle) = crate::account_client::listen(
+                thiscord_frontend::voice_cues::TOGGLED_EVENT,
+                move |event| self_toggled(ui, event),
+            )
+            .await
+                && !listener.is_disposed()
+            {
+                listener.set_value(Some(handle));
+            }
+        });
+    }
     on_cleanup(move || {
         abort.abort();
         if local {
@@ -433,15 +453,23 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
 }
 pub(super) fn toggle(ui: Ui, action: AudioToggle) {
     leptos::task::spawn_local(async move {
+        // The browser client answers with what changed and plays its cue here;
+        // the desktop answers nothing and plays it from the native event, which
+        // also covers global shortcuts and the overlay.
         let result = ui
             .audio_control
-            .invoke::<()>("audio_toggle", json!({"action":action}))
+            .invoke::<Option<thiscord_frontend::voice_cues::Toggled>>(
+                "audio_toggle",
+                json!({"action":action}),
+            )
             .await;
         if ui.status.is_disposed() {
             return;
         }
-        if let Err(error) = result {
-            ui.status.set(error);
+        match result {
+            Ok(Some(toggled)) if browser_voice(ui) => return self_toggled(ui, toggled),
+            Ok(_) => {}
+            Err(error) => ui.status.set(error),
         }
         if let Ok(settings) = ui
             .audio_control
@@ -456,16 +484,123 @@ pub(super) fn toggle(ui: Ui, action: AudioToggle) {
         }
     });
 }
+fn controls(settings: &AudioSettings) -> thiscord_frontend::voice_cues::Controls {
+    thiscord_frontend::voice_cues::Controls {
+        muted: settings.muted,
+        deafened: settings.deafened,
+    }
+}
+/// A native toggle from the voice bar, a global shortcut or the overlay.
+fn self_toggled(ui: Ui, event: thiscord_frontend::voice_cues::Toggled) {
+    if ui.audio.is_disposed() {
+        return;
+    }
+    if let Some(cue) = SelfCue::for_change(event.before, event.after) {
+        play_cue(ui, cue);
+    }
+    // Show the new state now instead of at the next poll.
+    if ui.audio.with_untracked(controls) != event.after {
+        ui.audio.update(|current| {
+            current.muted = event.after.muted;
+            current.deafened = event.after.deafened;
+        });
+    }
+}
+thread_local! {
+    static CUE_AUDIO: std::cell::RefCell<Option<web_sys::AudioContext>> = const { std::cell::RefCell::new(None) };
+    /// The cue still playing, stopped when a quicker toggle starts the next.
+    static CUE_PLAYING: std::cell::RefCell<Option<web_sys::AudioBufferSourceNode>> = const { std::cell::RefCell::new(None) };
+}
+/// Plays a mute/deafen confirmation on this device at the output volume (at
+/// most 100%). It plays while deafened: it confirms the toggle itself.
+fn play_cue(ui: Ui, cue: SelfCue) {
+    let volume = ui.audio.with_untracked(|a| a.output_volume).clamp(0.0, 1.0);
+    if volume <= 0.0 {
+        return;
+    }
+    CUE_AUDIO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = web_sys::AudioContext::new().ok();
+        }
+        let Some(context) = slot.as_ref() else {
+            return;
+        };
+        let _ = context.resume();
+        let rate = context.sample_rate();
+        let samples = cue.render(rate as u32);
+        let (Ok(buffer), Ok(source), Ok(gain)) = (
+            context.create_buffer(1, samples.len() as u32, rate),
+            context.create_buffer_source(),
+            context.create_gain(),
+        ) else {
+            return;
+        };
+        if buffer.copy_to_channel(&samples, 0).is_err() {
+            return;
+        }
+        source.set_buffer(Some(&buffer));
+        gain.gain().set_value(volume);
+        if source.connect_with_audio_node(&gain).is_err()
+            || gain
+                .connect_with_audio_node(&context.destination())
+                .is_err()
+        {
+            return;
+        }
+        if source.start().is_ok() {
+            CUE_PLAYING.with(|playing| {
+                if let Some(previous) = playing.borrow_mut().replace(source) {
+                    use wasm_bindgen::JsCast;
+                    let _ = previous
+                        .unchecked_ref::<web_sys::AudioScheduledSourceNode>()
+                        .stop();
+                    let _ = previous.disconnect();
+                }
+            });
+        }
+    });
+}
 #[component]
 fn VoiceControls(ui: Ui) -> impl IntoView {
     let available = move || voice_available(ui);
+    // Deafened also silences the microphone; unmuting then undeafens too.
+    let mic_off = move || ui.audio.with(|a| a.muted || a.deafened);
     view! {<div class="flex shrink-0 items-center">
-        <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Mute") data-tip=move ||if !available(){crate::i18n::t("Microphone requires desktop")}else if ui.audio.get().muted{crate::i18n::t("Unmute")}else{crate::i18n::t("Mute")} aria-pressed=move || ui.audio.get().muted on:click=move |_|toggle(ui, AudioToggle::Mute)>{move||view!{<Icon kind=if ui.audio.get().muted{Glyph::MicOff}else{Glyph::Mic}/>}}</button>
+        <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Mute") data-tip=move ||if !available(){crate::i18n::t("Microphone requires desktop")}else if mic_off(){crate::i18n::t("Unmute")}else{crate::i18n::t("Mute")} aria-pressed=mic_off on:click=move |_|toggle(ui, AudioToggle::Mute)>{move||view!{<Icon kind=if mic_off(){Glyph::MicOff}else{Glyph::Mic}/>}}</button>
         <button class="icon-button" disabled=move ||!available() aria-label=move ||crate::i18n::t("Deafen") data-tip=move ||if !available(){crate::i18n::t("Audio requires desktop")}else if ui.audio.get().deafened{crate::i18n::t("Undeafen")}else{crate::i18n::t("Deafen")} aria-pressed=move || ui.audio.get().deafened on:click=move |_|toggle(ui, AudioToggle::Deafen)>{move||view!{<Icon kind=if ui.audio.get().deafened{Glyph::Deafen}else{Glyph::Headphones}/>}}</button>
     </div>}
 }
 #[component]
 pub(super) fn VoiceBar(ui: Ui) -> impl IntoView {
+    // Talking while muted: fed by the existing in-call status polls (500 ms).
+    let detector = StoredValue::new(thiscord_frontend::voice_cues::MutedSpeech::default());
+    let muted_speech = Memo::new(move |_| {
+        let raw = ui
+            .audio_status
+            .with(|s| s.as_ref().map_or(0.0, |s| s.raw_input_level));
+        let (controls, push_to_talk, threshold, gain) = ui.audio.with(|a| {
+            (
+                controls(a),
+                a.mode == TransmitMode::PushToTalk,
+                a.activation_threshold,
+                a.input_gain,
+            )
+        });
+        let mut shown = false;
+        detector.update_value(|detector| {
+            shown = !ui.audio_control.is_remote()
+                && detector.update(
+                    js_sys::Date::now(),
+                    controls,
+                    push_to_talk,
+                    threshold,
+                    gain,
+                    raw,
+                );
+        });
+        shown
+    });
     let location = move || {
         let channel = ui.voice.get().channel_id;
         ui.voice_location
@@ -503,6 +638,13 @@ pub(super) fn VoiceBar(ui: Ui) -> impl IntoView {
                 <button class="icon-button voice-action" aria-label=move || crate::i18n::t("Audio settings") data-tip=move || crate::i18n::t("Audio settings") on:click=move |_|ui.page.set("audio")><Icon kind=Glyph::Sliders/></button>
                 <Show when=move||!ui.audio_control.is_remote() && ui.audio.get().mode==TransmitMode::PushToTalk><button class="icon-button voice-action touch-none select-none" aria-label=move || crate::i18n::t("Hold to talk") data-tip=move || crate::i18n::t("Hold to talk") on:pointerdown=move |_|pressed(true) on:pointerup=move |_|pressed(false) on:pointerleave=move |_|pressed(false) on:pointercancel=move |_|pressed(false) on:keydown=move|e|{if matches!(e.key().as_str()," "|"Enter"){e.prevent_default();pressed(true);}} on:keyup=move|_|pressed(false) on:blur=move |_|pressed(false)><Icon kind=Glyph::Mic/></button></Show>
             </div>
+        <Show when=move ||muted_speech.get()>
+            <div class="mt-2 flex items-center gap-2 rounded-md bg-red-500/15 px-2 py-1 text-xs font-semibold text-red-200" role="status">
+                <span class="shrink-0"><Icon kind=Glyph::MicOff/></span>
+                <span class="min-w-0 flex-1 truncate">{move || crate::i18n::t("You’re muted")}</span>
+                <button class="shrink-0 rounded px-2 py-0.5 text-white hover:bg-white/10" on:click=move |_|toggle(ui, AudioToggle::Mute)>{move || crate::i18n::t("Unmute")}</button>
+            </div>
+        </Show>
         <super::huddles::HuddleStatus ui=ui/>
         <super::huddles::HuddleShortcut ui=ui/>
         <ResumeNotice ui=ui/>

@@ -35,11 +35,13 @@ pub mod rich_chat;
 pub mod safety;
 #[cfg(all(not(target_arch = "wasm32"), feature = "screen-share"))]
 pub mod screen;
+pub mod screen_choice;
 pub mod session_restore;
 pub mod soundboard;
 pub mod video_bridge;
 pub mod video_feedback;
 pub mod voice_clip;
+pub mod voice_cues;
 pub mod voice_overlay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod voice_report;

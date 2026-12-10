@@ -29,6 +29,54 @@ async fn send(ui: Ui, request: &SoundboardRequest) -> Result<SoundboardState, St
     client::api_request(SOUNDBOARD_PATH, request, token.as_deref()).await
 }
 
+/// The voice dock's last sound list (account, guild, call channel), shown at
+/// once on the next open while a background reload refreshes it. Management
+/// changes in Server settings and signing out drop it; the dock's own Add
+/// replaces it. Every change bumps the generation, so a reload that started
+/// earlier never writes back an older list.
+type CacheKey = (thiscord_shared::AccountId, GuildId, ChannelId);
+thread_local! {
+    static CACHE: std::cell::RefCell<Option<(CacheKey, SoundboardState)>> =
+        const { std::cell::RefCell::new(None) };
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn generation() -> u64 {
+    GENERATION.with(std::cell::Cell::get)
+}
+fn changed() {
+    GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+}
+fn cache_key(ui: Ui, guild_id: GuildId, channel_id: ChannelId) -> Option<CacheKey> {
+    let account = ui.account.with_untracked(|a| a.as_ref().map(|a| a.id))?;
+    Some((account, guild_id, channel_id))
+}
+fn cached(key: &CacheKey) -> Option<SoundboardState> {
+    CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(cached, _)| cached == key)
+            .map(|(_, state)| state.clone())
+    })
+}
+fn remember(key: CacheKey, state: &SoundboardState) {
+    CACHE.with(|cache| *cache.borrow_mut() = Some((key, state.clone())));
+}
+/// Signing out or switching accounts (`servers::reset_session`).
+pub(super) fn reset_cache() {
+    forget(None);
+}
+/// Forgets the cached list (all guilds when `None`).
+fn forget(guild: Option<GuildId>) {
+    changed();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if guild.is_none_or(|guild| cache.as_ref().is_some_and(|((_, g, _), _)| *g == guild)) {
+            *cache = None;
+        }
+    });
+}
+
 fn call(ui: Ui) -> Option<(GuildId, ChannelId)> {
     let voice = ui.voice.get();
     ui.voice_location
@@ -67,7 +115,10 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
             open.set(false);
         }
     });
-    // Permissions and sounds can change at any time; reload on every open.
+    // The cache is keyed by account, server and call channel, so another
+    // account or server's call never shows it.
+    // Permissions and sounds can change at any time: show the cached list at
+    // once and reload it on every open.
     Effect::new(move |_| {
         if !open.get() {
             return;
@@ -97,7 +148,11 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
                 (height - dock.bottom()).max(8.0),
             ));
         }
-        sounds.set(None);
+        let key = cache_key(ui, guild_id, channel_id);
+        sounds.set(key.as_ref().and_then(cached).map(Ok));
+        // Each open makes every earlier, still-running refresh stale.
+        changed();
+        let started = generation();
         notice.set(String::new());
         added.set(false);
         leptos::task::spawn_local(async move {
@@ -106,9 +161,21 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
                 channel_id: Some(channel_id),
             };
             let result = send(ui, &request).await;
+            // Signed out, switched account, or the list changed meanwhile
+            // (an Add here, edits in Server settings): this answer is stale.
+            if generation() != started || cache_key(ui, guild_id, channel_id) != key {
+                return;
+            }
+            match (&result, key) {
+                (Ok(state), Some(key)) => remember(key, state),
+                (Ok(_), None) => {}
+                // Lost access or a failed reload: never keep showing old sounds.
+                (Err(_), _) => forget(Some(guild_id)),
+            }
             if !sounds.is_disposed()
                 && open.get_untracked()
                 && untrack(|| call(ui)) == Some((guild_id, channel_id))
+                && sounds.with_untracked(|current| current.as_ref() != Some(&result))
             {
                 sounds.set(Some(result));
             }
@@ -194,6 +261,10 @@ pub(super) fn SoundboardControls(ui: Ui) -> impl IntoView {
             </Show>
             {move || guild.get().map(|guild| view! {
                 <super::sound_upload::AddSound ui=ui guild=guild open=adding on_added=Callback::new(move |(state, name): (SoundboardState, String)| {
+                    changed();
+                    if let Some(key) = untrack(|| call(ui)).and_then(|(guild_id, channel_id)| cache_key(ui, guild_id, channel_id)) {
+                        remember(key, &state);
+                    }
                     sounds.set(Some(Ok(state)));
                     notice.set(thiscord_frontend::localized_format!(crate::i18n::language(), "Added “{}”. Click it to play it for everyone.", name));
                     added.set(true);
@@ -228,6 +299,10 @@ fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
             if state.is_disposed() || ui.token.get_untracked() != session {
                 ui.busy.set(false);
                 return;
+            }
+            // Uploads and deletions change what the voice dock lists.
+            if !matches!(request, SoundboardRequest::List { .. }) {
+                forget(Some(guild));
             }
             match result {
                 Ok(next) => {
@@ -279,6 +354,7 @@ fn GuildSounds(ui: Ui, guild: GuildId) -> impl IntoView {
                 on:click=move |_| adding.set(true)><Icon kind=Glyph::Plus/><span>{move || crate::i18n::t("Add sound")}</span></button>
         </section>
         <super::sound_upload::AddSound ui=ui guild=guild open=adding on_added=Callback::new(move |(next, name): (SoundboardState, String)| {
+            forget(Some(guild));
             state.set(Some(next));
             ui.status.set(thiscord_frontend::localized_format!(crate::i18n::language(), "Added “{}”", name));
         })/>

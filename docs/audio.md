@@ -161,8 +161,9 @@ Soundboard: the voice-bar Soundboard grid works as on desktop; see
 [soundboard.md](soundboard.md#web-client).
 
 Settings persist in `localStorage` (`thiscord.browser-audio.v1`; per-speaker voice
-and stream-audio volumes in `thiscord.browser-volumes.v1`, keyed by guild, account
-and voice/stream, bounded to 512 entries; per-person soundboard levels in
+and stream-audio volumes in `thiscord.browser-volumes.v1`, keyed by guild (the
+conversation for private and group calls), account and voice/stream, bounded to
+512 entries; per-person soundboard levels in
 `thiscord.browser-soundboard-volumes.v1`, at most 1000); they are not secrets.
 Browser defaults turn on the browser's echo cancellation, noise suppression and
 automatic gain; changing them or the input device reopens the microphone and swaps
@@ -320,7 +321,13 @@ have separate volume and mute controls beside their video; changing either level
 does not change the other. Gains persist locally per
 guild/account ID in `speaker-volumes.json`, including 0% mutes, and restore on
 rejoin/reconnect/restart regardless of username or stream slot. The same person
-can have different gains in different guilds. Preferences belong to this local
+can have different gains in different guilds. Private and group calls save gains
+per conversation (the call room and signaling keep the call ID), so they carry
+over to the next call with the same people. The file keeps at most 4096 scopes and
+4096 levels, pruning whole scopes (those with the fewest levels first) when saving
+and dropping out-of-range levels. A corrupt file plays everyone at 100% instead of
+keeping voice from starting, and the next saved level replaces it; a file that
+cannot be read at the moment fails that save rather than losing every level. Preferences belong to this local
 installation, are not synced to the backend and are shared by accounts using this
 OS profile. Test-stream gains are temporary. Device IDs, master gain, microphone boost, activation
 threshold, mute/deafen,
@@ -505,6 +512,34 @@ microphone transmission and all playback (voices, screen-share audio, soundboard
 undeafening preserves your manual mute choice. Deafen is audio-only: your screen
 share (with its system audio) and camera keep publishing, and others' screens and
 cameras stay visible ([screen-sharing.md](screen-sharing.md)).
+While deafened your own mute buttons (voice bar and overlay) show the microphone
+as muted, and Unmute (button, shortcut or overlay) undeafens and unmutes in one
+step, even if you had muted before deafening.
+Every self mute, unmute, deafen and undeafen (button, shortcut or overlay) plays
+a short local cue (`frontend/src/voice_cues.rs`): falling two-note pairs switch
+off, rising pairs switch on; mute/unmute are short high plucks, deafen/undeafen
+lower, longer and hollow. Desktop toggles reach the main window as the native
+`audio-toggled` event, which carries the before/after controls; the browser
+client's toggle answers with its own before/after, so quick double toggles each
+get their cue, and a newer cue stops the one still playing. Like the huddle cues,
+it plays through the WebView's default output (not the voice output device chosen
+in settings) at the output volume (at most 100%), also while deafened. Server
+mute/deafen plays none; a toggle relayed by an instance administrator plays on
+the desktop, not on the administrator's page.
+
+"You’re muted": while you are self-muted or deafened in a call and the raw
+microphone peak times the microphone boost stays at or above the voice-activation
+threshold (at least 0.02) for about a second (at least three loud samples, at most
+1.3 s apart and at least half of all samples, so clicks and typing do not count),
+the voice dock shows **You’re muted** with an Unmute button, and the overlay shows a red
+**You’re muted** chip on your row. It clears after about 1.2 s of quiet or when you
+unmute, and never shows in push-to-talk mode, where people talk to the room without
+holding the key. The microphone keeps being captured and metered while muted, so
+this only reuses levels the existing status polls read (dock: every 500 ms;
+overlay: each 100 ms snapshot while visible); no audio-callback work is added
+(`voice_cues::MutedSpeech`). Desktop voice reports the raw level while muted, and so do
+the browser's processed send routes; the browser's raw route disables the captured
+track while muted, so the hint does not show there.
 Shortcuts also work before joining voice. Backend speak restrictions remain
 independent and cannot be bypassed by unmuting.
 

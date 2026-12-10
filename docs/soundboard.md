@@ -4,6 +4,13 @@ Guild voice calls have a soundboard. The **Soundboard** button in the connected
 voice dock opens a grid of the server's sounds; clicking one plays it for everyone
 in the call, including you. It works in the desktop app and in the browser web
 client (see [Web client](#web-client)).
+The grid opens instantly with the list from the last open in the same call
+channel and refreshes it in the background (a failed refresh or lost access
+replaces it). The list belongs to the signed-in account, server and call
+channel. Adding a sound from the dock updates it; adding or deleting one in
+Server settings, a different server's call, signing out and switching accounts
+discard it, and a refresh that started before such a change is ignored. Playing
+is still authorized by the backend, so a cached sound never outlives lost access.
 
 ## Built-in sounds
 

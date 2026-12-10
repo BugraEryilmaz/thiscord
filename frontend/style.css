@@ -559,8 +559,11 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-away { height: 32px; }
 .overlay-away .overlay-avatar { flex-basis: 30px; height: 30px; border-width: 2px; font-size: 13px; opacity: .85; }
 .overlay-away .overlay-label { padding: 3px 8px; font-size: 13px; color: color-mix(in srgb, var(--color-content) 50%, var(--color-muted)); }
-.overlay-huddle { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--huddle) 24%, var(--color-popover)); color: color-mix(in srgb, var(--huddle) 40%, var(--color-white)); font-size: 11px; font-weight: 700; text-shadow: none; }
+/* Barely shrinks next to the name, so the name truncates first and the chip
+   only ellipsizes after it; status marks always fit. */
+.overlay-huddle { display: inline-flex; flex-shrink: .01; min-width: 0; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--huddle) 24%, var(--color-popover)); color: color-mix(in srgb, var(--huddle) 40%, var(--color-white)); font-size: 11px; font-weight: 700; text-shadow: none; }
 .overlay-huddle .huddle-dot { width: 6px; height: 6px; }
+.overlay-muted-hint { flex-shrink: 0; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--color-danger) 65%, black); color: var(--color-white); font-size: 11px; font-weight: 700; text-shadow: none; }
 
 /* Content-sized native banners and the matching in-app fallback. */
 html:has(.notification-window), body:has(.notification-window) { margin: 0; background: transparent; overflow: hidden; }
@@ -1704,7 +1707,7 @@ kbd { display: inline-block; padding: 2px 7px; border: 1px solid var(--tint-15);
 .huddle-person:hover { border-color: var(--tint-19); }
 .huddle-person:active { cursor: grabbing; }
 .huddle-person.picked { border-color: var(--brand-ink); box-shadow: 0 0 0 2px var(--brand-soft); }
-.huddle-you { color: var(--color-muted); font-size: 11px; }
+.huddle-you { flex-shrink: 0; color: var(--color-muted); font-size: 11px; }
 .huddle-empty { align-self: center; color: var(--color-muted); font-size: 12px; }
 .huddle-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .huddle-toggle { flex: 1; min-height: 40px; padding: 8px 16px; border-radius: var(--radius-md); background: var(--color-brand); color: var(--color-on-brand); font-size: 14px; font-weight: 650; box-shadow: var(--shadow-1); cursor: pointer; }

@@ -438,6 +438,8 @@ fn join_room(ui: Ui, id: CallId, conversation: ConversationId) {
             channel_id: thiscord_shared::ChannelId::from_uuid(id.as_uuid()),
             guild_name: crate::i18n::t(if group { "Group call" } else { "Private call" }).into(),
             channel_name: name,
+            // Levels follow the conversation; each call has a new ID.
+            volume_scope: Some(thiscord_shared::GuildId::from_uuid(conversation.as_uuid())),
         },
     );
 }
