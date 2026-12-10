@@ -971,9 +971,6 @@ button.stream-live-badge:hover { background: color-mix(in srgb, var(--color-dang
 .stream-player { position: relative; display: flex; align-items: center; justify-content: center; min-height: 160px; background: #08090c; }
 .stream-player video { width: 100%; aspect-ratio: 16 / 9; max-height: 65dvh; object-fit: contain; }
 .stream-player-status { position: absolute; max-width: 80%; padding: 12px 18px; border-radius: 8px; background: color-mix(in srgb, var(--color-popover) 90%, transparent); color: color-mix(in srgb, var(--color-content) 5%, var(--color-muted)); font-size: 12px; text-align: center; }
-.stream-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 300px; padding: 24px; color: color-mix(in srgb, var(--color-muted) 90%, transparent); font-size: 14px; }
-.stream-placeholder > svg { width: 36px; height: 36px; color: var(--speaking-ink); }
-.stream-placeholder h3 { color: color-mix(in srgb, var(--color-content) 80%, var(--color-muted)); font-size: 20px; font-weight: 600; }
 .stream-audio-bar:has(.stream-volume) { padding: 12px 16px; border-top: 1px solid var(--tint-4); }
 .stream-volume { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 0; }
 .stream-volume label { flex: 1; }
@@ -1080,7 +1077,6 @@ button.stream-live-badge:hover { background: color-mix(in srgb, var(--color-dang
 .media-tile:has(> .media-tile-content:focus-visible), .media-tile:has(> .media-tile-content[data-keyboard]:focus) { box-shadow: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--focus-ring); }
 .media-tile .stream-player { position: absolute; inset: 0; min-height: 0; background: transparent; }
 .media-tile .stream-player video { width: 100%; height: 100%; max-height: none; aspect-ratio: auto; object-fit: contain; }
-.media-tile .stream-placeholder { height: 100%; min-height: 0; padding: 12px; font-size: 12px; text-align: center; color: #c9cbd3; }
 /* Overlay chips: one dark glass on any picture, in every theme. */
 .media-tile-caption, .media-quality, .media-tile-button { background: rgb(10 11 15 / .74); color: #fff; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
 .media-tile-caption { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 6px; max-width: calc(100% - 16px); min-height: 28px; padding: 0 12px 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; pointer-events: none; }

@@ -933,11 +933,9 @@ pub(super) fn ScreenViewer(
                                 _ => {}
                             }
                         }>
-                        <Show when=move ||!super::audio::media_deafened(ui) fallback=||view!{<div class="stream-placeholder">{move || crate::i18n::t("Undeafen to view media")}</div>}>
-                            {move || if super::audio::browser_voice(ui) {view!{<super::browser_media::BrowserVideo watch=watch own=own/>}.into_any()}
-                            else if own && camera {view!{<super::camera::LocalCamera/>}.into_any()}
-                            else {view!{<super::screen::ScreenVideo watch=watch/>}.into_any()}}
-                        </Show>
+                        {move || if super::audio::browser_voice(ui) {view!{<super::browser_media::BrowserVideo watch=watch own=own/>}.into_any()}
+                        else if own && camera {view!{<super::camera::LocalCamera/>}.into_any()}
+                        else {view!{<super::screen::ScreenVideo watch=watch/>}.into_any()}}
                     </div>
                     <figcaption class="media-tile-caption"><Icon kind=if camera {Glyph::Camera} else {Glyph::Screen}/>
                         <crate::avatar::Avatar class="media-tile-avatar size-5 text-[10px]" name=member.display_name().to_owned() avatar_id=member.avatar_id/>

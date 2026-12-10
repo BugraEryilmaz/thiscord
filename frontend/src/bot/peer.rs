@@ -433,11 +433,10 @@ pub(super) async fn run(
                     if !current.deafened { downlink.push(packet, current.profile, Instant::now()); }
                 },
                 Some((packet, received)) = video_incoming.recv() => {
-                    if !current.deafened {
-                        let accepted = received.elapsed() <= super::video::MAX_AGE
-                            && video_link.push_video(packet.clone(), current.profile, Instant::now());
-                        video.received(&packet, !accepted);
-                    }
+                    // Deafen silences audio only; video keeps flowing.
+                    let accepted = received.elapsed() <= super::video::MAX_AGE
+                        && video_link.push_video(packet.clone(), current.profile, Instant::now());
+                    video.received(&packet, !accepted);
                 }
             }
         };

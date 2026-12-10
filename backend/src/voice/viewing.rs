@@ -106,7 +106,7 @@ pub(super) async fn update(
     let now = Instant::now();
     let mut next = [None; ROOM_CAPACITY * 2];
     let mut source_permits = Vec::new();
-    if receiver.active.load(Ordering::Acquire) && !receiver.info.is_deafened() {
+    if receiver.active.load(Ordering::Acquire) {
         for subscription in views {
             let subscription = Subscription {
                 h264_high: subscription.h264_high
@@ -190,7 +190,8 @@ pub(super) fn receives(
         || !source.active.load(Ordering::Acquire)
         || !may_publish(&source.info, kind)
         || receiver.info.slot == source.info.slot
-        || receiver.info.is_deafened()
+        // Deafen silences audio only; screens and cameras stay watchable.
+        || (!kind.is_video() && receiver.info.is_deafened())
         || !receiver.active.load(Ordering::Acquire)
         || !receiver
             .access
@@ -537,7 +538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn viewer_presence_follows_kind_epoch_hide_expiry_deafen_and_access() {
+    async fn viewer_presence_follows_kind_epoch_hide_expiry_and_access_not_deafen() {
         let room = room().await;
         let screen = subscription(&room).await;
         {
@@ -607,8 +608,11 @@ mod tests {
                 .generation
                 .store(source.access.snapshot().unwrap(), Ordering::Release);
         }
+        // Deafen is audio-only: a deafened viewer keeps watching.
         update_voice_state(&room, 1, false, true, &live).await;
-        assert!(audience(&room).await.camera_viewers.is_empty());
+        assert_eq!(audience(&room).await.camera_viewers, [viewer]);
+        assert!(update(&room, 1, vec![camera], &live).await);
+        assert_eq!(audience(&room).await.camera_viewers, [viewer]);
         update_voice_state(&room, 1, false, false, &live).await;
         assert!(update(&room, 1, vec![camera], &live).await);
         room.members
@@ -869,7 +873,7 @@ mod tests {
         assert_eq!(layer_target(&room, 0, MediaKind::ScreenVideo).await, None);
     }
     #[tokio::test]
-    async fn stale_leases_identity_epochs_deafen_and_access_fail_closed() {
+    async fn stale_leases_identity_epochs_and_access_fail_closed_deafen_mutes_audio() {
         let room = room().await;
         let view = subscription(&room).await;
         assert!(update(&room, 1, vec![view], &AtomicBool::new(true)).await);
@@ -880,11 +884,18 @@ mod tests {
         assert!(!allowed(&room, 1, MediaKind::ScreenVideo, Instant::now()).await);
         assert_eq!(target(&room, 0, MediaKind::ScreenVideo).await, Some((9, 0)));
         assert!(update(&room, 1, vec![view], &AtomicBool::new(true)).await);
+        assert!(allowed(&room, 1, MediaKind::SystemAudio, Instant::now()).await);
+        // A deafened viewer keeps the screen video but not its audio.
         update_voice_state(&room, 1, false, true, &AtomicBool::new(true)).await;
-        assert!(!allowed(&room, 1, MediaKind::ScreenVideo, Instant::now()).await);
+        assert!(allowed(&room, 1, MediaKind::ScreenVideo, Instant::now()).await);
+        assert!(!allowed(&room, 1, MediaKind::SystemAudio, Instant::now()).await);
         update_voice_state(&room, 1, false, false, &AtomicBool::new(true)).await;
-        assert!(!allowed(&room, 1, MediaKind::ScreenVideo, Instant::now()).await);
-        assert!(update(&room, 1, vec![view], &AtomicBool::new(true)).await);
+        assert!(allowed(&room, 1, MediaKind::SystemAudio, Instant::now()).await);
+        // A deafened publisher keeps publishing screen video and audio.
+        update_voice_state(&room, 0, false, true, &AtomicBool::new(true)).await;
+        assert!(allowed(&room, 1, MediaKind::ScreenVideo, Instant::now()).await);
+        assert!(allowed(&room, 1, MediaKind::SystemAudio, Instant::now()).await);
+        update_voice_state(&room, 0, false, false, &AtomicBool::new(true)).await;
         let old_ingress = Instant::now();
         update_screen_state(&room, 0, false, false, &AtomicBool::new(true))
             .await
@@ -1067,12 +1078,9 @@ mod tests {
             .info
             .can_speak = false;
         assert!(!allowed(&room, 1, MediaKind::Camera, Instant::now()).await);
-        update_voice_state(&room, 1, false, true, &live).await;
-        assert!(
-            room.members.read().await[&1]
-                .views
-                .iter()
-                .all(Option::is_none)
-        );
+        // Deafen is audio-only: it keeps the viewer's subscriptions.
+        assert!(update_voice_state(&room, 1, false, true, &live).await);
+        assert!(room.members.read().await[&1].info.deafened);
+        assert!(room.members.read().await[&1].views[MediaKind::Camera.view_index(0)].is_some());
     }
 }

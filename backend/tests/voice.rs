@@ -17,6 +17,8 @@ mod admission;
 mod bots;
 #[path = "voice/browser.rs"]
 mod browser;
+#[path = "voice/deafen.rs"]
+mod deafen;
 #[path = "voice/friends.rs"]
 mod friends;
 #[path = "voice/huddles.rs"]
@@ -1795,7 +1797,8 @@ async fn sfu_forwarding_permissions_isolation_and_cleanup() {
     )
     .await;
     still_connected(&mut b.socket).await;
-    screen_blocked(&mut a, &mut b).await;
+    // Deafen is audio-only; voice/deafen.rs covers the silenced screen audio.
+    screen_forwarded(&mut a, &mut b, 0).await;
     send(
         &mut b.socket,
         ClientEvent::State {

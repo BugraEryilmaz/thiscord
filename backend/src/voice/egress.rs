@@ -2457,6 +2457,7 @@ mod tests {
 
     #[tokio::test]
     async fn independent_writers_reject_revoked_deafened_stopped_and_replaced_sources() {
+        use std::sync::atomic::AtomicUsize;
         for kind in [
             MediaKind::Microphone,
             MediaKind::ScreenVideo,
@@ -2479,13 +2480,27 @@ mod tests {
                         _ => packet.source_active.store(false, Ordering::Release),
                     }
                 }
+                // Deafen is audio-only: a deafened receiver keeps screen video,
+                // and a deafened publisher keeps its screen video and audio.
+                let deafen_only = matches!(
+                    (kind, reason),
+                    (MediaKind::ScreenVideo, 0 | 4 | 5) | (MediaKind::SystemAudio, 5)
+                );
                 tx.try_send(packet).unwrap();
                 drop(tx);
+                let sent = Arc::new(AtomicUsize::new(0));
+                let counter = sent.clone();
                 writer
-                    .run(kind, rx, |_, _| async {
-                        panic!("unauthorized packet sent")
+                    .run(kind, rx, move |_, _| {
+                        let counter = counter.clone();
+                        async move {
+                            assert!(deafen_only, "unauthorized packet sent");
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
                     })
                     .await;
+                assert_eq!(sent.load(Ordering::Relaxed), usize::from(deafen_only));
             }
         }
     }

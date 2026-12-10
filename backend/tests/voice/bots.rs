@@ -453,7 +453,11 @@ async fn owner_bots_watch_cameras_screens_audio_and_renew_revoke_viewers() {
         .iter()
         .find(|b| b["id"] == good)
         .unwrap();
-    assert!(good_bot["video"].as_array().unwrap().is_empty());
+    // Deafen is audio-only: the bot keeps watching, but screen audio stops.
+    assert!(
+        !good_bot["video"].as_array().unwrap().is_empty(),
+        "a deafened viewer must keep its video: {good_bot}"
+    );
     let audio_before = good_bot["received_system_audio_packets"].clone();
     pump_video(&mut publisher, &frame, Duration::from_secs(1)).await;
     let listed = bots(
