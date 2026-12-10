@@ -163,6 +163,7 @@ fn main() {
             native_performance::performance_report,
             native_window::window_close_to_tray,
             native_window::window_set_close_to_tray,
+            native_window::window_zoom,
             native_activity::activity_status,
             native_activity::activity_set_enabled,
             native_activity::activity_set_games,

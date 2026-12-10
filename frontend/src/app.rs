@@ -768,6 +768,9 @@ pub fn App() -> impl IntoView {
     } else {
         Restore::Done
     });
+    if client::desktop() {
+        window::install_zoom();
+    }
     let retry = RestoreRetry {
         now: StoredValue::new(false),
         abandon: StoredValue::new(false),

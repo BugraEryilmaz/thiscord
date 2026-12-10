@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
 };
 use tauri::{
@@ -83,8 +83,54 @@ impl Geometry {
     }
 }
 
-/// Restores the saved placement onto a present monitor, then shows the main
-/// window (created hidden so it does not jump after appearing).
+/// The main window's zoom in percent, saved per device in `zoom.json`.
+pub struct Zoom {
+    path: Option<PathBuf>,
+    level: AtomicU16,
+    file_lock: Mutex<()>,
+}
+
+/// Sets the main window's zoom (snapped to an allowed level), saves it and
+/// returns the level in effect. `None` only reads it.
+#[tauri::command]
+pub async fn window_zoom(app: tauri::AppHandle, level: Option<u16>) -> Result<u16, String> {
+    let state = app.state::<Zoom>();
+    let Some(level) = level.map(thiscord_frontend::zoom::snap) else {
+        return Ok(state.level.load(Ordering::Acquire));
+    };
+    {
+        // Concurrent calls apply and record their levels in the same order.
+        let _guard = state.file_lock.lock().map_err(|_| "Zoom unavailable")?;
+        app.get_webview_window("main")
+            .ok_or("Main window unavailable")?
+            .set_zoom(f64::from(level) / 100.0)
+            .map_err(|_| "Cannot zoom this window")?;
+        state.level.store(level, Ordering::Release);
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<Zoom>();
+        let _guard = state.file_lock.lock().map_err(|_| "Zoom unavailable")?;
+        let path = state
+            .path
+            .as_ref()
+            .ok_or("Settings directory unavailable")?;
+        let directory = path.parent().ok_or("Settings directory unavailable")?;
+        std::fs::create_dir_all(directory).map_err(|_| "Cannot create settings directory")?;
+        // Write the level current under the lock, so saves cannot reorder.
+        let temporary = path.with_extension("tmp");
+        std::fs::write(&temporary, state.level.load(Ordering::Acquire).to_string())
+            .map_err(|_| "Cannot save zoom")?;
+        std::fs::rename(temporary, path).map_err(|_| "Cannot save zoom")
+    })
+    .await
+    .map_err(|_| "Zoom settings task failed")??;
+    Ok(level)
+}
+
+/// Restores the saved placement onto a present monitor and the saved zoom,
+/// then shows the main window (created hidden so it does not jump or flash
+/// at the default zoom after appearing).
 pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
     let path = app
         .path()
@@ -96,6 +142,20 @@ pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
         .as_ref()
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|data| serde_json::from_slice::<Saved>(&data).ok());
+    let zoom_path = path.as_ref().map(|path| path.with_file_name("zoom.json"));
+    let zoom = zoom_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .map_or(
+            thiscord_frontend::zoom::DEFAULT,
+            thiscord_frontend::zoom::snap,
+        );
+    app.manage(Zoom {
+        path: zoom_path,
+        level: AtomicU16::new(zoom),
+        file_lock: Mutex::new(()),
+    });
     if let Some(path) = path {
         app.manage(Geometry {
             path,
@@ -106,6 +166,9 @@ pub fn place_main(app: &tauri::AppHandle) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
+    if zoom != thiscord_frontend::zoom::DEFAULT {
+        let _ = window.set_zoom(f64::from(zoom) / 100.0);
+    }
     if let Some(saved) = saved {
         let primary = window.primary_monitor().ok().flatten();
         let monitors: Vec<Area> = primary
