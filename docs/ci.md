@@ -9,6 +9,13 @@ then verify and publish. That workflow does not rerun the PR test suite; only ta
 a commit whose checks have passed. Signed artifacts and the complete platform feed
 are verified before publication.
 
+Client release tags (`client-v*`) also run the `Backend image` workflow. It builds the
+production server executables in the Ubuntu 24.04 build container (its own
+`ubuntu24-container` slot, shared with the Linux installers) and the
+admin/web app/welcome bundles natively, then pushes them to GHCR for the VPS
+deploy script ([vps.md](vps.md#updating-the-backend)). Like client releases, it
+does not rerun the PR test suite.
+
 Backend integration tests run with `--include-ignored --test-threads=4`. Each voice
 fixture owns a five-connection pool and a schema-management connection; unrestricted
 test parallelism can exhaust PostgreSQL's connection limit as the suite grows. Use

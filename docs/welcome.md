@@ -31,7 +31,7 @@ or place the bundle in `welcome/` beside the executable. An explicitly configure
 missing/invalid directory fails startup; without either directory the backend
 continues to run API-only. No database is needed to serve the page.
 
-`infra/vps/deploy-backend.sh` builds and installs the page alongside the admin
+`infra/vps/deploy-backend.sh` installs the CI-built page alongside the admin
 bundle before activating a release. Rollback restores the prior executable and
 its matching bundles. CI builds and uploads `welcome-assets`. These repository
 changes do not themselves deploy the site or configure DNS.

@@ -1,0 +1,122 @@
+name: Backend image
+
+# Builds the production server bundle for each client release tag, the same trigger
+# as release-client.yml, and publishes it as ghcr.io/<owner>/thiscord-backend with
+# the tags sha-<commit> and <release tag>. The VPS deploy script pulls this image
+# instead of compiling on the VPS (docs/vps.md). Manual dispatch builds the selected
+# branch or tag so that commit can be deployed too.
+on:
+  push:
+    tags: ['client-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# THISCORD_API_URL is deliberately unset: the server bundle has always been built
+# without it, unlike the desktop client builds.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  THISCORD_DISABLE_LOCAL_CACHE: ${{ vars.THISCORD_DISABLE_LOCAL_CACHE }}
+
+jobs:
+  web:
+    name: Admin, web app and welcome bundles
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned toolchain
+        run: rustup show
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: wasm
+      - uses: ./.github/actions/cargo-tool
+        with:
+          crate: trunk
+          version: 0.21.14
+      - name: Build web bundles
+        working-directory: frontend
+        env:
+          # Match CI's Linux wasm-opt workaround (docs/ci.md).
+          BINARYEN_CORES: "1"
+        run: |
+          trunk build --release --locked --public-url /admin/ --dist dist-admin
+          trunk build --release --locked --public-url /app/ --dist dist-app
+          trunk build welcome/index.html --release --locked --public-url /welcome/ --dist dist-welcome
+          for bundle in dist-admin dist-app dist-welcome; do
+            [[ -s $bundle/index.html ]] || { echo "$bundle/index.html is missing." >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-web-bundles
+          path: |
+            frontend/dist-admin/
+            frontend/dist-app/
+            frontend/dist-welcome/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Report Cargo storage
+        if: always() && env.CARGO_TARGET_DIR != ''
+        shell: pwsh
+        run: ./scripts/maintain-cargo-builds.ps1 -BuildRoot $env:CARGO_TARGET_DIR | Format-Table -AutoSize
+
+  image:
+    name: Build and publish server image
+    needs: web
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: backend-image-ubuntu24-container
+          local-group: ubuntu24-container
+      - name: Build server executables in Ubuntu 24.04
+        run: bash scripts/build-backend-binaries.sh "$RUNNER_TEMP/backend-bundle"
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-web-bundles
+          path: ${{ runner.temp }}/backend-web
+      - name: Assemble release bundle
+        run: |
+          bundle="$RUNNER_TEMP/backend-bundle"
+          mv "$RUNNER_TEMP/backend-web/dist-admin" "$bundle/admin"
+          mv "$RUNNER_TEMP/backend-web/dist-app" "$bundle/app"
+          mv "$RUNNER_TEMP/backend-web/dist-welcome" "$bundle/welcome"
+          printf '%s\n' "$GITHUB_SHA" > "$bundle/COMMIT"
+          ls -la "$bundle"
+      - name: Build and push image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/thiscord-backend"
+          image="$repository:sha-$GITHUB_SHA"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          # Keep the registry credential out of the persistent runner's home.
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -p "$DOCKER_CONFIG"
+          docker build -f infra/ci/backend-bundle.Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.description=Thiscord server release bundle (not a runtime image)" \
+            -t "$image" "$RUNNER_TEMP/backend-bundle"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          if [[ $GITHUB_REF == refs/tags/client-v* ]]; then
+            docker tag "$image" "$repository:$GITHUB_REF_NAME"
+            docker push "$repository:$GITHUB_REF_NAME"
+            docker image rm "$repository:$GITHUB_REF_NAME"
+          fi
+          echo "Published $image"
+      - name: Remove registry credential and local image
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/docker-config" "$RUNNER_TEMP/backend-bundle" "$RUNNER_TEMP/backend-web"
+          if [[ -n ${IMAGE:-} ]]; then docker image rm "$IMAGE" >/dev/null 2>&1 || true; fi
+      - name: Report Cargo storage
+        if: always() && env.CARGO_TARGET_DIR != ''
+        shell: pwsh
+        run: ./scripts/maintain-cargo-builds.ps1 -BuildRoot $env:CARGO_TARGET_DIR | Format-Table -AutoSize

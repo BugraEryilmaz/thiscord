@@ -127,8 +127,8 @@ Response headers on `/app`:
   `Permissions-Policy: microphone=(self), camera=(self), display-capture=(self)`.
 
 Production requires HTTPS (`Secure` cookies) and `https://thiscord.com.tr` in
-`ALLOWED_ORIGINS`. `infra/vps/deploy-backend.sh` builds and installs `app` next to
-`admin` and `welcome` in each versioned release, with the same build-only,
+`ALLOWED_ORIGINS`. `infra/vps/deploy-backend.sh` installs the CI-built `app` next to
+`admin` and `welcome` in each versioned release, with the same pull-only,
 backup, activation and rollback behavior, and checks `/app/` after activation.
 CI uploads the bundle as the `web-app-assets` artifact.
 
