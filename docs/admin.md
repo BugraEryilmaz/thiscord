@@ -90,9 +90,9 @@ for the process lifetime; restart after replacement. Serve only the built bundle
 never source or secrets. Production requires HTTPS and the public origin in
 `ALLOWED_ORIGINS` for account login.
 
-`infra/vps/deploy-backend.sh` builds/installs the bundle in the binary's versioned
-release. Install pinned Trunk on the build host first. Build-only verifies both
-builds; ordinary deployment uses the existing backup/activation/health procedure.
+The `Backend image` workflow builds the bundle and `infra/vps/deploy-backend.sh`
+installs it in the binary's versioned release ([vps.md](vps.md#updating-the-backend)).
+`--pull-only` verifies the image without deploying; ordinary deployment uses the existing backup/activation/health procedure.
 Deployment restarts the backend and disconnects active calls. CI builds a separate
 admin-assets artifact without changing desktop asset paths.
 

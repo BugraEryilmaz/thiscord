@@ -4,24 +4,39 @@ set -Eeuo pipefail
 umask 077
 
 usage() {
-    echo 'Usage: thiscord-deploy [--build-only] [GIT_REF]'
-    echo 'Default: fetch and deploy origin/main from /home/ubuntu/thiscord.'
+    echo 'Usage: thiscord-deploy [--pull-only] [GIT_REF]'
+    echo 'Default: deploy the CI-built image of the newest client-v* release tag.'
+    echo 'GIT_REF is resolved in /home/ubuntu/thiscord.'
+    echo '--pull-only downloads and verifies the image without touching production.'
 }
-build_only=false
+pull_only=false
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
-if [[ ${1:-} == --build-only ]]; then build_only=true; shift; fi
-[[ $# -le 1 && ${1:-origin/main} != -* ]] || { usage >&2; exit 2; }
+if [[ ${1:-} == --pull-only ]]; then pull_only=true; shift; fi
+[[ $# -le 1 && ${1:-x} != -* ]] || { usage >&2; exit 2; }
 [[ $(id -un) == ubuntu ]] || { echo 'Run as ubuntu, without sudo.' >&2; exit 1; }
-ref=${1:-origin/main}
 repo=/home/ubuntu/thiscord
-export PATH="/home/ubuntu/.cargo/bin:$PATH"
+# Published by .github/workflows/backend-image.yml for each client-v* release tag,
+# or for any branch/tag the workflow is run on manually.
+image_repository=ghcr.io/bugraeryilmaz/thiscord-backend
+# The active release plus this many earlier releases stay in /opt/thiscord/releases.
+retained_backups=3
 mkdir -p /home/ubuntu/.cache
 exec 9>/home/ubuntu/.cache/thiscord-deploy.lock
 flock -n 9 || { echo 'Another deployment is running.' >&2; exit 1; }
 sudo -n true
 git -C "$repo" fetch origin --tags
+if [[ $# -eq 1 ]]; then
+    ref=$1
+else
+    ref=$(git -C "$repo" for-each-ref --count=1 --sort=-v:refname --format='%(refname:short)' 'refs/tags/client-v*')
+    [[ -n $ref ]] || { echo 'No client-v* release tag found; pass GIT_REF explicitly.' >&2; exit 1; }
+fi
 commit=$(git -C "$repo" rev-parse --verify --end-of-options "$ref^{commit}")
+image="$image_repository:sha-$commit"
 source_dir=$(mktemp -d /tmp/thiscord-deploy.XXXXXXXX)
+bundle="$source_dir/bundle"
+container=''
+pulled=false
 stopped=false
 activated=false
 previous=''
@@ -40,38 +55,64 @@ cleanup() {
             echo 'Inspect sudo journalctl -u thiscord. Do not roll back the binary without checking migrations.' >&2
         fi
     fi
+    # A release that never became active must not take one of the retained backup slots.
+    if [[ $result -ne 0 && $activated == false && -n $release ]]; then
+        sudo -n rm -rf -- "$release" || true
+    fi
+    if [[ -n $container ]]; then sudo -n docker rm "$container" >/dev/null 2>&1 || true; fi
+    # The release directory keeps the files; do not keep a second copy in Docker storage.
+    if [[ $pulled == true ]]; then sudo -n docker image rm "$image" >/dev/null 2>&1 || true; fi
     case "$source_dir" in /tmp/thiscord-deploy.*) rm -rf -- "$source_dir" ;; esac
     exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-echo "Building $commit ($ref); the running backend stays available."
-git -C "$repo" archive "$commit" | tar -x -C "$source_dir"
-cd "$source_dir"
-export CARGO_TARGET_DIR="$repo/target"
-export CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
-[[ $(trunk --version) == 'trunk 0.21.14' ]] || { echo 'Install trunk 0.21.14 with cargo install trunk --version 0.21.14 --locked.' >&2; exit 1; }
-pkg-config --exists alsa || { echo 'Install libasound2-dev for the native voice-bot companion before deploying.' >&2; exit 1; }
-cargo build -p thiscord-backend --bin thiscord-backend --release --locked
-cargo build -p thiscord-frontend --features voice-bot --bin thiscord-voice-bot --release --locked
-# Validate the companion before touching the running release. CPAL links ALSA
-# even though the bot uses virtual devices and never opens sound hardware.
-ldd "$CARGO_TARGET_DIR/release/thiscord-voice-bot" > "$source_dir/voice-bot-libraries.txt"
-if grep -q 'not found' "$source_dir/voice-bot-libraries.txt"; then
-    echo 'Voice-bot companion has missing runtime libraries; deployment aborted.' >&2
+prune_releases() {
+    local current name kept=0
+    current=$(sudo -n readlink -f /opt/thiscord/current) && [[ -n $current ]] || return 1
+    # Release names are COMMIT12-UTCSTAMP.RANDOM: newest deployment first.
+    # Directories named any other way are never removed.
+    while IFS= read -r name; do
+        [[ /opt/thiscord/releases/$name != "$current" ]] || continue
+        if ((kept < retained_backups)); then
+            kept=$((kept + 1))
+            continue
+        fi
+        echo "Removing old release $name"
+        sudo -n rm -rf -- "/opt/thiscord/releases/$name"
+    done < <(sudo -n find /opt/thiscord/releases -mindepth 1 -maxdepth 1 -type d \
+        -regextype posix-extended -regex '.*/[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z\.[A-Za-z0-9]{8}' \
+        -printf '%f\n' | sort -t- -k2,2r)
+}
+echo "Pulling $image ($ref); the running backend stays available."
+pulled=true
+if ! sudo -n docker pull --quiet "$image" >/dev/null; then
+    echo "No server image for $commit. Wait for the Backend image workflow on that commit," >&2
+    echo 'or run that workflow manually for a branch or tag (docs/vps.md).' >&2
     exit 1
 fi
-# Serialize Binaryen like CI: multithreaded Linux wasm-opt can crash on large bundles.
-export BINARYEN_CORES=1
-(cd frontend && trunk build --release --locked --public-url /admin/ --dist dist-admin)
-[[ -s frontend/dist-admin/index.html ]] || { echo 'Admin bundle is missing; refusing to activate an API-only release.' >&2; exit 1; }
-(cd frontend && trunk build --release --locked --public-url /app/ --dist dist-app)
-[[ -s frontend/dist-app/index.html ]] || { echo 'Web app bundle is missing; deployment aborted.' >&2; exit 1; }
-(cd frontend && trunk build welcome/index.html --release --locked --public-url /welcome/ --dist dist-welcome)
-[[ -s frontend/dist-welcome/index.html ]] || { echo 'Welcome bundle is missing; deployment aborted.' >&2; exit 1; }
-if [[ $build_only == true ]]; then
-    echo "Build verified: $commit. No production service or database changes."
+container=$(sudo -n docker create "$image")
+sudo -n docker cp "$container:/bundle" - | tar -x -C "$source_dir"
+sudo -n docker rm "$container" >/dev/null
+container=''
+[[ $(<"$bundle/COMMIT") == "$commit" ]] || { echo "Image $image does not contain commit $commit." >&2; exit 1; }
+for executable in thiscord-backend thiscord-voice-bot; do
+    [[ -x "$bundle/$executable" ]] || { echo "$executable is missing from the image." >&2; exit 1; }
+    # CI builds in Ubuntu 24.04. Check this host's libraries before touching the
+    # running release. CPAL links ALSA even though the voice bot never opens hardware.
+    ldd "$bundle/$executable" > "$source_dir/$executable-libraries.txt"
+    if grep -q 'not found' "$source_dir/$executable-libraries.txt"; then
+        echo "$executable has missing runtime libraries; deployment aborted:" >&2
+        grep 'not found' "$source_dir/$executable-libraries.txt" >&2
+        exit 1
+    fi
+done
+for site in admin app welcome; do
+    [[ -s "$bundle/$site/index.html" ]] || { echo "The $site bundle is missing; deployment aborted." >&2; exit 1; }
+done
+if [[ $pull_only == true ]]; then
+    echo "Image verified: $commit. No production service or database changes."
     exit 0
 fi
 sudo -n systemctl is-active --quiet thiscord
@@ -79,23 +120,15 @@ previous=$(sudo -n readlink -f /opt/thiscord/current)
 [[ -x "$previous/thiscord-backend" ]] || { echo 'Previous release is invalid.' >&2; exit 1; }
 release=$(sudo -n mktemp -d "/opt/thiscord/releases/${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
 sudo -n chmod 0755 "$release"
-sudo -n install -o root -g root -m 0755 "$CARGO_TARGET_DIR/release/thiscord-backend" "$release/thiscord-backend"
-sudo -n install -o root -g root -m 0755 "$CARGO_TARGET_DIR/release/thiscord-voice-bot" "$release/thiscord-voice-bot"
-sudo -n install -d -o root -g root -m 0755 "$release/admin"
-sudo -n cp -R frontend/dist-admin/. "$release/admin/"
-sudo -n chown -R root:root "$release/admin"
-sudo -n find "$release/admin" -type d -exec chmod 0755 {} +
-sudo -n find "$release/admin" -type f -exec chmod 0644 {} +
-sudo -n install -d -o root -g root -m 0755 "$release/welcome"
-sudo -n cp -R frontend/dist-welcome/. "$release/welcome/"
-sudo -n chown -R root:root "$release/welcome"
-sudo -n find "$release/welcome" -type d -exec chmod 0755 {} +
-sudo -n find "$release/welcome" -type f -exec chmod 0644 {} +
-sudo -n install -d -o root -g root -m 0755 "$release/app"
-sudo -n cp -R frontend/dist-app/. "$release/app/"
-sudo -n chown -R root:root "$release/app"
-sudo -n find "$release/app" -type d -exec chmod 0755 {} +
-sudo -n find "$release/app" -type f -exec chmod 0644 {} +
+sudo -n install -o root -g root -m 0755 "$bundle/thiscord-backend" "$release/thiscord-backend"
+sudo -n install -o root -g root -m 0755 "$bundle/thiscord-voice-bot" "$release/thiscord-voice-bot"
+for site in admin welcome app; do
+    sudo -n install -d -o root -g root -m 0755 "$release/$site"
+    sudo -n cp -R "$bundle/$site/." "$release/$site/"
+    sudo -n chown -R root:root "$release/$site"
+    sudo -n find "$release/$site" -type d -exec chmod 0755 {} +
+    sudo -n find "$release/$site" -type f -exec chmod 0644 {} +
+done
 echo "Stopping backend and backing up PostgreSQL before activation: $release"
 echo 'Voice and chat clients are told the server is restarting and rejoin automatically.'
 stopped=true
@@ -124,6 +157,7 @@ done
 [[ $ready == true ]] || { echo 'Origin readiness check failed.' >&2; exit 1; }
 stopped=false
 echo "Deployed $commit. Origin HTTPS and database readiness passed."
+prune_releases || echo 'Warning: could not prune old releases; check /opt/thiscord/releases.' >&2
 if ! curl --noproxy '*' --silent --show-error --fail --max-time 10 \
     --resolve thiscord.com.tr:443:127.0.0.1 \
     https://thiscord.com.tr/admin >/dev/null; then
@@ -144,5 +178,7 @@ if ! curl --silent --show-error --fail --max-time 20 https://thiscord.com.tr/adm
     echo 'Public admin check failed; healthy origin left running. Check Cloudflare routing.' >&2
     exit 1
 fi
-echo
-echo "Previous release retained: $previous"
+if [[ -d $previous ]]; then
+    echo
+    echo "Previous release retained: $previous"
+fi

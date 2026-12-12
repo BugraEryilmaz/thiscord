@@ -162,26 +162,46 @@ This reloads TLS without disconnecting active sessions. The source hook is
 The installed deployment command performs the update as `ubuntu`:
 
 ```sh
+# Deploy the newest client-v* release tag:
 ssh vps thiscord-deploy
-# Or select an explicit reviewed commit/tag:
-ssh vps thiscord-deploy COMMIT_OR_TAG
-# Verify a build without changing the production service/database:
-ssh vps thiscord-deploy --build-only
+# Or select an explicit reviewed tag/commit that has an image:
+ssh vps thiscord-deploy TAG_OR_COMMIT
+# Download and verify the image without changing the production service/database:
+ssh vps thiscord-deploy --pull-only
 ```
 
 Source: `infra/vps/deploy-backend.sh`, installed at `/usr/local/bin/thiscord-deploy`.
-It fetches Git, builds an isolated archive of the selected revision (default
-`origin/main`) using its pinned Rust toolchain, and reuses the VPS Cargo cache.
-It uses two build jobs with release LTO disabled for the 4 GiB machine. Local
-checkout changes and `.env` files are not included in the build archive.
+The VPS does not compile anything. The `Backend image` workflow
+(`.github/workflows/backend-image.yml`) has the same trigger as client releases:
+pushing a `client-v*` tag. It builds the backend and the `frontend` package's
+`voice-bot` binary in the pinned Ubuntu 24.04 build image
+(`scripts/build-backend-binaries.sh`) with the normal release profile, and builds
+the admin, web app and welcome bundles. It publishes them as
+`ghcr.io/bugraeryilmaz/thiscord-backend:sha-<full commit>`, also tagged with the
+release tag. The image is only a transport for these files (`FROM scratch`); the
+backend still runs under systemd. To deploy a commit between releases, run the
+workflow manually on that branch or tag (`gh workflow run backend-image.yml --ref
+main`), then pass that commit explicitly: `thiscord-deploy COMMIT`. Tags created
+before this workflow existed (up to `client-v0.1.70`) have no image, so the
+no-argument command fails until the next release tag publishes one.
 
-The build host needs `libasound2-dev` (install once with
-`sudo apt-get install libasound2-dev`). The deployment script builds both the
-backend and the `frontend` package's `voice-bot` binary, checks the companion's
-runtime libraries and installs them together before activation. Bots use virtual
-audio devices; the server needs no sound hardware or audio daemon. Updating Git
-alone does not update `/usr/local/bin/thiscord-deploy`: install the reviewed script
-there with `sudo install -o root -g root -m 0755 infra/vps/deploy-backend.sh /usr/local/bin/thiscord-deploy`.
+The deploy script fetches Git only to resolve the selected revision (default: the
+newest `client-v*` tag) to a commit. It then pulls that commit's image, extracts the
+bundle and removes the image from Docker storage again. It checks that the bundle
+belongs to that commit, that both executables have all their runtime libraries on
+this host (`ldd`), and that all three web bundles exist, all before touching the
+running release. A missing image means the workflow has not finished, or failed,
+for that commit. Bots use virtual audio devices; the server needs no sound hardware
+or audio daemon, but the ALSA and libpq runtime libraries must stay installed.
+
+The GHCR package must be public so the VPS can pull it without credentials.
+After the first workflow run, set its visibility once under the package settings
+on GitHub. Alternatively, run `sudo docker login ghcr.io` on the VPS with a token
+that only has `read:packages`.
+
+Updating Git alone does not update `/usr/local/bin/thiscord-deploy`: install the
+reviewed script there with
+`sudo install -o root -g root -m 0755 infra/vps/deploy-backend.sh /usr/local/bin/thiscord-deploy`.
 
 An immediate 503 when adding a bot can mean the companion is absent. Check
 `test -x /opt/thiscord/current/thiscord-voice-bot` and
@@ -191,7 +211,7 @@ from account authentication errors. Installing a missing companion from the
 **exact deployed commit** does not require restarting the backend; it launches
 the executable on each bot addition.
 
-After a successful build it installs a new release directory, stops the backend,
+After a successful verification it installs a new release directory, stops the backend,
 runs the database backup service, atomically switches `/opt/thiscord/current`,
 and starts the backend using the existing production environment. Startup applies
 migrations. It checks origin HTTPS/database readiness directly before checking
@@ -207,6 +227,14 @@ The previous release and database backups remain available. Use reviewed migrati
 rollback behavior or restore a pre-update backup to a separate database. A public
 DNS/proxy check failure leaves a healthy origin running and reports the failure.
 The command does not update OS packages, coturn, secrets, or its own installed copy.
+
+Once origin readiness passes, the script keeps the active release and the three
+most recently deployed other releases in `/opt/thiscord/releases`, and deletes
+older ones. A release directory from an attempt that failed before activation is
+removed, so it never takes a backup slot. A release activated manually for a rollback still counts as active.
+Directories that do not follow the `COMMIT12-UTCSTAMP.RANDOM` naming are left
+alone. To roll back by hand, check migrations first, then point
+`/opt/thiscord/current` at one of the retained releases and restart `thiscord`.
 
 ## Migration evidence
 
