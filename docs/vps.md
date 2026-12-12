@@ -180,7 +180,10 @@ the admin, web app and welcome bundles. It publishes them as
 `ghcr.io/bugraeryilmaz/thiscord-backend:sha-<full commit>`, also tagged with the
 release tag. The image is only a transport for these files (`FROM scratch`); the
 backend still runs under systemd. To deploy a commit between releases, run the
-workflow manually on that branch or tag first.
+workflow manually on that branch or tag (`gh workflow run backend-image.yml --ref
+main`), then pass that commit explicitly: `thiscord-deploy COMMIT`. Tags created
+before this workflow existed (up to `client-v0.1.70`) have no image, so the
+no-argument command fails until the next release tag publishes one.
 
 The deploy script fetches Git only to resolve the selected revision (default: the
 newest `client-v*` tag) to a commit. It then pulls that commit's image, extracts the
@@ -227,7 +230,8 @@ The command does not update OS packages, coturn, secrets, or its own installed c
 
 Once origin readiness passes, the script keeps the active release and the three
 most recently deployed other releases in `/opt/thiscord/releases`, and deletes
-older ones. A release activated manually for a rollback still counts as active.
+older ones. A release directory from an attempt that failed before activation is
+removed, so it never takes a backup slot. A release activated manually for a rollback still counts as active.
 Directories that do not follow the `COMMIT12-UTCSTAMP.RANDOM` naming are left
 alone. To roll back by hand, check migrations first, then point
 `/opt/thiscord/current` at one of the retained releases and restart `thiscord`.

@@ -55,6 +55,10 @@ cleanup() {
             echo 'Inspect sudo journalctl -u thiscord. Do not roll back the binary without checking migrations.' >&2
         fi
     fi
+    # A release that never became active must not take one of the retained backup slots.
+    if [[ $result -ne 0 && $activated == false && -n $release ]]; then
+        sudo -n rm -rf -- "$release" || true
+    fi
     if [[ -n $container ]]; then sudo -n docker rm "$container" >/dev/null 2>&1 || true; fi
     # The release directory keeps the files; do not keep a second copy in Docker storage.
     if [[ $pulled == true ]]; then sudo -n docker image rm "$image" >/dev/null 2>&1 || true; fi
@@ -66,7 +70,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 prune_releases() {
     local current name kept=0
-    current=$(sudo -n readlink -f /opt/thiscord/current)
+    current=$(sudo -n readlink -f /opt/thiscord/current) && [[ -n $current ]] || return 1
     # Release names are COMMIT12-UTCSTAMP.RANDOM: newest deployment first.
     # Directories named any other way are never removed.
     while IFS= read -r name; do
@@ -174,5 +178,7 @@ if ! curl --silent --show-error --fail --max-time 20 https://thiscord.com.tr/adm
     echo 'Public admin check failed; healthy origin left running. Check Cloudflare routing.' >&2
     exit 1
 fi
-echo
-echo "Previous release retained: $previous"
+if [[ -d $previous ]]; then
+    echo
+    echo "Previous release retained: $previous"
+fi
