@@ -15,9 +15,9 @@ STUN/TURN must use a separate `turn.thiscord.com.tr` hostname with the same A/AA
 addresses and **DNS-only** records. Cloudflare's ordinary HTTP proxy does not
 forward TURN UDP traffic. This exposes the VPS address; media traffic relies on
 the hosting provider's network protection, not Cloudflare's HTTP protection.
-HTTPS binds `[::]:443` with dual-stack sockets;
-coturn listens and relays on both public address families. PostgreSQL 18 listens
-only on loopback.
+Public TCP 443 belongs to nginx (dual-stack), not to the backend; see
+[shared HTTPS front](#shared-https-front). Coturn listens and relays on both
+public address families. PostgreSQL 18 listens only on loopback.
 
 ## Layout and services
 
@@ -38,10 +38,31 @@ only on loopback.
 - `/var/lib/thiscord`: private writable state for the `thiscord` service account.
 - `/opt/thiscord/compose.yml` and `/etc/thiscord/coturn.conf`: Docker coturn setup.
   The latter contains a secret; never commit it or print it in diagnostics.
+- `/etc/nginx/streams-enabled/sni.conf`: the shared TCP 443 front (below).
+
+## Shared HTTPS front
+
+The VPS also hosts an unrelated application, torflix, at `torflix.thiscord.com.tr`.
+Since 2026-12-14 nginx owns TCP 443 on both address families and routes
+connections by TLS SNI without decrypting them (`stream` with `ssl_preread`):
+`torflix.thiscord.com.tr` goes to torflix's own nginx TLS server on
+`127.0.0.1:8444`, every other name (and no SNI) to the backend at
+`BACKEND_BIND=127.0.0.1:8443`. The backend still terminates TLS with its own
+certificate, so certificate reloads, WebSockets and the `Secure` cookie work as
+before. nginx accepts 443 only from Cloudflare's ranges and loopback; direct
+connections to either origin address are refused, so the deploy script's origin
+checks use `--resolve thiscord.com.tr:443:127.0.0.1`. Keep that allow-list in step
+with `TRUSTED_PROXY_CIDRS` when Cloudflare changes its ranges.
+
+Each proxied client holds two nginx connections, so `/etc/nginx/nginx.conf` sets
+`worker_connections 4096` and `worker_rlimit_nofile 16384`. The Debian default of
+768 would cap the host at a few hundred concurrent clients, below the backend's
+socket limits ([admission limits](load-benchmarks.md#admission-limits)). The
+stream `proxy_timeout 1h` is an idle limit; client sockets ping well within it.
 
 `infra/vps/thiscord.service` runs the backend as an unprivileged system account,
-with only the capability to bind HTTPS port 443. Startup applies embedded Diesel
-migrations. systemd restarts failures and starts the service on reboot. Stops send
+with only the capability to bind privileged ports (unused while nginx fronts it).
+Startup applies embedded Diesel migrations. systemd restarts failures and starts the service on reboot. Stops send
 SIGTERM and allow 30 s (`KillSignal`, `TimeoutStopSec`): the backend drains voice
 and sockets for planned restarts in about 13 s at most (see [restarts.md](restarts.md)).
 Install an updated unit with `sudo install -m 0644 infra/vps/thiscord.service
@@ -73,26 +94,28 @@ If the kernel ephemeral port range changes, review the media firewall rules.
 
 Account, verification and reset rate limits, huddle changes and unauthenticated
 real-time upgrades ([admission limits](load-benchmarks.md#admission-limits))
-count per client address ([accounts.md](accounts.md)). Proxied clients arrive from Cloudflare addresses,
-so set Cloudflare's published ranges (https://www.cloudflare.com/ips/,
-checked 2026-11-18) in `/etc/thiscord/backend.env` and restart the backend:
+count per client address ([accounts.md](accounts.md)). Clients arrive through
+Cloudflare and then the nginx front, so the backend's peer is `127.0.0.1`. Set
+Cloudflare's published ranges (https://www.cloudflare.com/ips/, checked
+2026-11-18) and `127.0.0.1/32` in `/etc/thiscord/backend.env` and restart the backend:
 
 ```dotenv
-TRUSTED_PROXY_CIDRS=173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32
+TRUSTED_PROXY_CIDRS=173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32,127.0.0.1/32
 ```
 
-Without it, every client behind one Cloudflare egress address shares one budget,
-and a few clients can exhaust sign-in and session restore for the rest. Both
-families are needed because Cloudflare may reach either origin address. Update
+Trusting loopback is safe only because nginx admits nothing but Cloudflare and
+loopback, and Cloudflare overwrites `CF-Connecting-IP`; local processes can
+still set the header. Without `127.0.0.1/32` every client shares one loopback
+budget, and a few clients can exhaust sign-in and session restore for the rest.
+The Cloudflare ranges keep the backend correct if it is again exposed without
+nginx; both families are listed because Cloudflare may reach either origin. Update
 the list when Cloudflare changes its ranges. Leave Cloudflare's Pseudo IPv4
 setting off so the header carries the client's real address.
 
-Recommended, not yet applied: limit TCP 443 in UFW to Cloudflare's ranges, at
-least for IPv6. Both origin addresses are public, and direct connections bypass
-Cloudflare; they are counted per IPv4 address or IPv6 /64 but avoid its
-protection, and an IPv6 host can rotate through many /64s more cheaply than
-through IPv4 addresses. Keep port 80 reachable for ACME (below) and the TURN
-ports unchanged. Cloudflare ranges are shared by all its customers; only
+UFW still allows TCP 443 from anywhere, but nginx's allow-list (above) refuses
+connections from outside Cloudflare's ranges, so direct connections can no longer
+bypass Cloudflare's protection. Keep port 80 reachable for ACME (below) and the
+TURN ports unchanged. Cloudflare ranges are shared by all its customers; only
 zone-level or per-hostname Authenticated Origin Pulls with a custom certificate,
 enforced by the origin, would restrict trusted peers to this zone's proxy.
 
