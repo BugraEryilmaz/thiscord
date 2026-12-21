@@ -264,6 +264,13 @@ pub(super) async fn remove(ui: Ui, account_id: thiscord_shared::AccountId) -> Re
     }
 }
 pub(super) fn action(ui: Ui, command: Request) {
+    // The call joins after the server replies; prime its join sound in this click.
+    if matches!(
+        command,
+        Request::StartCall { .. } | Request::AcceptCall { .. }
+    ) {
+        super::notifications::prime_sound();
+    }
     // Answering or declining from anywhere stops this device's ring at once,
     // before the server confirms the call left the ringing state.
     if let Request::AcceptCall { call_id } | Request::EndCall { call_id } = command {
