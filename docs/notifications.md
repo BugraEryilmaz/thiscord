@@ -46,7 +46,10 @@ Escape returns to the parent menu. It opens to the left near the window edge.
 Banners include the same snooze choices. A source override applies to every event
 from that source; **Use event defaults** restores separate message/call/voice defaults. Snoozing does
 not change the underlying settings or remove message history. Own messages and
-own voice transitions do not alert. A direct, group or server message (mentions
+own voice transitions do not alert other devices. Joining a voice channel or call
+plays the voice-join sound on the joining device only, resolved locally from the
+same preference (source mute, override, Do Not Disturb and deafen included) once
+the notification socket has delivered it. A direct, group or server message (mentions
 included) for the conversation or channel you have open plays no sound and shows
 no banner while the app window is focused and visible (desktop window focus; in
 a browser, the tab is visible and focused); calls still ring. This is decided on

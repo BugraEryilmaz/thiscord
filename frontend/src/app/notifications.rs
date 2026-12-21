@@ -158,15 +158,7 @@ fn sound(ui: Ui, kind: Kind, volume: u8) {
         // gesture enables sound without persisting any account data in the browser.
         BROWSER_AUDIO.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.is_none() {
-                *slot = web_sys::AudioContext::new()
-                    .ok()
-                    .map(|context| BrowserAudio {
-                        context,
-                        active: None,
-                    });
-            }
-            if let Some(audio) = slot.as_mut() {
+            if let Some(audio) = browser_audio(&mut slot) {
                 let context = &audio.context;
                 let _ = context.resume();
                 let samples = thiscord_frontend::notification_sound::render(
@@ -218,6 +210,27 @@ fn sound(ui: Ui, kind: Kind, volume: u8) {
                 }
             }
         });
+    }
+}
+/// Your own voice join plays the voice-join sound when the preference others'
+/// joins use for that channel or call has sound on: Do Not Disturb, mutes and
+/// overrides apply, and deafen silences it. Waits for the server's preferences,
+/// which also deliver others' join sounds.
+pub(super) fn own_voice_join(ui: Ui, target: Target) {
+    if !ui.notifications.connected.get_untracked() {
+        return;
+    }
+    let Some(now) = thiscord_shared::Timestamp::from_timestamp_millis(js_sys::Date::now() as i64)
+    else {
+        return;
+    };
+    if let Some(delivery) = ui
+        .notifications
+        .preferences
+        .with_untracked(|p| p.delivery(target, Kind::VoiceJoin, now))
+        .filter(|d| d.sound && d.accepts(false))
+    {
+        sound(ui, Kind::VoiceJoin, delivery.volume);
     }
 }
 /// Cuts off a ring cue that is still playing (the call stopped ringing).
@@ -308,6 +321,28 @@ pub(super) fn silence(ui: Ui, call: thiscord_shared::ids::CallId) {
 struct BrowserAudio {
     context: web_sys::AudioContext,
     active: Option<(Kind, web_sys::AudioBufferSourceNode)>,
+}
+fn browser_audio(slot: &mut Option<BrowserAudio>) -> Option<&mut BrowserAudio> {
+    if slot.is_none() {
+        *slot = web_sys::AudioContext::new()
+            .ok()
+            .map(|context| BrowserAudio {
+                context,
+                active: None,
+            });
+    }
+    slot.as_mut()
+}
+/// Creates or resumes the browser's notification context inside a click, so
+/// mobile autoplay rules allow a sound played after that click's awaits.
+pub(super) fn prime_sound() {
+    if !client::desktop() {
+        BROWSER_AUDIO.with(|slot| {
+            if let Some(audio) = browser_audio(&mut slot.borrow_mut()) {
+                let _ = audio.context.resume();
+            }
+        });
+    }
 }
 thread_local! { static BROWSER_AUDIO: std::cell::RefCell<Option<BrowserAudio>> = const { std::cell::RefCell::new(None) }; }
 /// The server channel or conversation on screen, if any.
