@@ -295,9 +295,10 @@ command replies omit it; the main window keeps the last report while audio runs.
 
 Short local rising/falling tones announce other participants joining/leaving the
 connected room through server notification subscriptions. Your own join to a
-server voice channel plays the same rising tone locally once the join started in
-this window connects (`voice_cues::SelfJoin`), with that channel's voice-join
-preference. Your leaves, calls and connection replacements/resumptions/restart
+voice channel or call plays the same rising tone locally once the join started
+in this window connects (`voice_cues::SelfJoin`), with that channel's or
+conversation's voice-join preference, after the notification socket delivered
+preferences. Your leaves and connection replacements/resumptions/restart
 rejoins stay silent. Event/source notification
 preferences can disable sound or enable a banner; see [notifications.md](notifications.md).
 Bursts coalesce into bounded cues. During voice, sounds follow the selected output device, master

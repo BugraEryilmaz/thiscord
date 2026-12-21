@@ -102,14 +102,23 @@ pub(super) fn join_location(ui: Ui, location: VoiceLocation) {
         // Mobile browsers allow playback only inside the click that joins.
         crate::browser_voice::prime();
     }
-    // Armed before the join so a quick connect is never missed. Server voice
-    // only: calls have no join sounds for anyone, and relayed admin control
-    // has no local listener.
-    if location.volume_scope.is_none() && !ui.audio_control.is_remote() {
-        SELF_JOIN.with(|join| {
-            join.borrow_mut()
-                .joining(location.guild_id, location.channel_id)
-        });
+    // Armed before the join so a quick connect is never missed. Relayed admin
+    // control has no local listener. Calls use their conversation's preference,
+    // as their join alerts for others do.
+    if !ui.audio_control.is_remote() {
+        use thiscord_shared::notifications::Target;
+        let target = match location.volume_scope {
+            Some(scope) => Target::Conversation {
+                conversation_id: thiscord_shared::ids::ConversationId::from_uuid(scope.as_uuid()),
+            },
+            None => Target::Channel {
+                guild_id: location.guild_id,
+                channel_id: location.channel_id,
+            },
+        };
+        SELF_JOIN.with(|join| join.borrow_mut().joining(target, location.channel_id));
+        // Inside the join click, so mobile browsers allow the cue after connecting.
+        super::notifications::prime_sound();
     }
     ui.voice_joining.set(true);
     let settings = ui.audio.get_untracked();
@@ -145,11 +154,11 @@ thread_local! {
 }
 /// Plays your own join sound once the join this window started connects.
 fn announce_own_join(ui: Ui) {
-    if let Some((guild_id, channel_id)) = ui
+    if let Some(target) = ui
         .voice
         .with(|status| SELF_JOIN.with(|join| join.borrow_mut().connected(status)))
     {
-        super::notifications::own_voice_join(ui, guild_id, channel_id);
+        super::notifications::own_voice_join(ui, target);
     }
 }
 
@@ -300,6 +309,7 @@ fn browser_key(ui: Ui, e: &web_sys::KeyboardEvent, down: bool) {
     }
 }
 pub(super) fn leave(ui: Ui) {
+    SELF_JOIN.with(|join| join.borrow_mut().cancel());
     super::friends::end_call(ui);
     leptos::task::spawn_local(async move {
         if let Err(error) = ui
