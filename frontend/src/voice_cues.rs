@@ -1,6 +1,7 @@
-//! Local confirmation cues for your own mute and deafen toggles (docs/audio.md).
+//! Local confirmation cues for your own mute, deafen and voice joins (docs/audio.md).
 //! The WebView renders a cue when it plays it; nothing here runs in an audio callback.
 use serde::{Deserialize, Serialize};
+use thiscord_shared::{ChannelId, GuildId, voice::VoiceStatus};
 
 /// Native event telling the main window your own controls changed (button,
 /// global shortcut, overlay), so it plays one cue per toggle.
@@ -127,6 +128,32 @@ impl SelfCue {
             }
         }
         samples
+    }
+}
+
+/// Your own voice-join sound: armed by a join this window starts, played once
+/// when that channel first reports connected. Reconnects, restarts and calls
+/// already running when the window loads stay silent, like the server's join
+/// notifications for others.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelfJoin {
+    pending: Option<(GuildId, ChannelId)>,
+}
+impl SelfJoin {
+    /// Arms the cue for `channel`, replacing any join that never connected.
+    pub fn joining(&mut self, guild: GuildId, channel: ChannelId) {
+        self.pending = Some((guild, channel));
+    }
+    /// The join failed: nothing to announce.
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+    /// Whether this status completes the armed join; disarms when it does.
+    pub fn connected(&mut self, status: &VoiceStatus) -> Option<(GuildId, ChannelId)> {
+        let (_, channel) = self.pending?;
+        (status.connected && !status.reconnecting && status.channel_id == Some(channel))
+            .then(|| self.pending.take())
+            .flatten()
     }
 }
 
@@ -281,6 +308,40 @@ mod tests {
                 assert_ne!(a.render(rate as u32), b.render(rate as u32));
             }
         }
+    }
+
+    #[test]
+    fn self_join_plays_once_when_the_joined_channel_connects() {
+        let a: ChannelId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+        let b: ChannelId = "00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let guild: GuildId = "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        let status =
+            |channel: Option<ChannelId>, connected: bool, reconnecting: bool| VoiceStatus {
+                channel_id: channel,
+                connected,
+                reconnecting,
+                ..Default::default()
+            };
+        let mut join = SelfJoin::default();
+        // A call already running when the window loads is not announced.
+        assert_eq!(join.connected(&status(Some(a), true, false)), None);
+        // Switching from A to B: A's status is still current while B connects.
+        join.joining(guild, b);
+        assert_eq!(join.connected(&status(Some(a), true, false)), None);
+        assert_eq!(join.connected(&status(None, false, false)), None);
+        assert_eq!(join.connected(&status(Some(b), false, false)), None);
+        assert_eq!(
+            join.connected(&status(Some(b), true, false)),
+            Some((guild, b))
+        );
+        // Reconnects and restarts in the same call stay silent.
+        assert_eq!(join.connected(&status(Some(b), false, true)), None);
+        assert_eq!(join.connected(&status(Some(b), true, true)), None);
+        assert_eq!(join.connected(&status(Some(b), true, false)), None);
+        // A failed join never sounds later.
+        join.joining(guild, a);
+        join.cancel();
+        assert_eq!(join.connected(&status(Some(a), true, false)), None);
     }
 
     #[test]

@@ -102,11 +102,23 @@ pub(super) fn join_location(ui: Ui, location: VoiceLocation) {
         // Mobile browsers allow playback only inside the click that joins.
         crate::browser_voice::prime();
     }
+    // Armed before the join so a quick connect is never missed. Server voice
+    // only: calls have no join sounds for anyone, and relayed admin control
+    // has no local listener.
+    if location.volume_scope.is_none() && !ui.audio_control.is_remote() {
+        SELF_JOIN.with(|join| {
+            join.borrow_mut()
+                .joining(location.guild_id, location.channel_id)
+        });
+    }
     ui.voice_joining.set(true);
     let settings = ui.audio.get_untracked();
     leptos::task::spawn_local(async move {
         let result = ui.audio_control.invoke::<()>("voice_join", json!({"token":token,"guildId":location.guild_id,"channelId":location.channel_id,"settings":settings,"volumeScope":location.volume_scope})).await;
         ui.voice_joining.set(false);
+        if result.is_err() {
+            SELF_JOIN.with(|join| join.borrow_mut().cancel());
+        }
         if ui.token.get_untracked().as_deref() != Some(&token) {
             return;
         }
@@ -124,6 +136,21 @@ pub(super) fn join_location(ui: Ui, location: VoiceLocation) {
             Err(error) => ui.status.set(error),
         }
     });
+}
+
+thread_local! {
+    /// The join this window started, waiting to connect for its join sound.
+    static SELF_JOIN: std::cell::RefCell<thiscord_frontend::voice_cues::SelfJoin> =
+        std::cell::RefCell::default();
+}
+/// Plays your own join sound once the join this window started connects.
+fn announce_own_join(ui: Ui) {
+    if let Some((guild_id, channel_id)) = ui
+        .voice
+        .with(|status| SELF_JOIN.with(|join| join.borrow_mut().connected(status)))
+    {
+        super::notifications::own_voice_join(ui, guild_id, channel_id);
+    }
 }
 
 pub(super) fn save(ui: Ui) {
@@ -288,6 +315,7 @@ pub(super) fn leave(ui: Ui) {
 pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
     let (abort, registration) = futures_util::future::AbortHandle::new_pair();
     let local = desktop() || browser_voice(ui);
+    Effect::new(move |_| announce_own_join(ui));
     if browser_voice(ui) {
         // Browsers deliver keys only while this page has focus; there are no
         // global shortcuts. Push-to-talk uses the key from Settings → Shortcuts.

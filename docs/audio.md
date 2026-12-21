@@ -294,8 +294,11 @@ which merges every stream's histograms on the audio worker. Keepalives and other
 command replies omit it; the main window keeps the last report while audio runs.
 
 Short local rising/falling tones announce other participants joining/leaving the
-connected room through server notification subscriptions. Own joins and
-connection replacements/resumptions stay silent. Event/source notification
+connected room through server notification subscriptions. Your own join to a
+server voice channel plays the same rising tone locally once the join started in
+this window connects (`voice_cues::SelfJoin`), with that channel's voice-join
+preference. Your leaves, calls and connection replacements/resumptions/restart
+rejoins stay silent. Event/source notification
 preferences can disable sound or enable a banner; see [notifications.md](notifications.md).
 Bursts coalesce into bounded cues. During voice, sounds follow the selected output device, master
 volume and deafen, and are included in the echo reference/debug speaker track.

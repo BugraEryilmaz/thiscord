@@ -220,6 +220,31 @@ fn sound(ui: Ui, kind: Kind, volume: u8) {
         });
     }
 }
+/// Your own join to a server voice channel plays the voice-join sound when the
+/// preference others' joins use there has sound on: Do Not Disturb, the
+/// channel's mute and its overrides apply, and deafen silences it.
+pub(super) fn own_voice_join(
+    ui: Ui,
+    guild_id: thiscord_shared::GuildId,
+    channel_id: thiscord_shared::ChannelId,
+) {
+    let Some(now) = thiscord_shared::Timestamp::from_timestamp_millis(js_sys::Date::now() as i64)
+    else {
+        return;
+    };
+    let target = Target::Channel {
+        guild_id,
+        channel_id,
+    };
+    if let Some(delivery) = ui
+        .notifications
+        .preferences
+        .with_untracked(|p| p.delivery(target, Kind::VoiceJoin, now))
+        .filter(|d| d.sound && d.accepts(false))
+    {
+        sound(ui, Kind::VoiceJoin, delivery.volume);
+    }
+}
 /// Cuts off a ring cue that is still playing (the call stopped ringing).
 fn stop_ring_sound() {
     if client::desktop() {
