@@ -480,7 +480,7 @@ pub async fn voice_join(
     let (stop, stopped) = oneshot::channel();
     let current_channel = Arc::new(Mutex::new(channel_id));
     let task_channel = current_channel.clone();
-    let task = tokio::spawn(async move {
+    let task = thiscord_frontend::audio::media_runtime::voice().spawn(async move {
         let mut runtime = Runtime {
             join_id,
             app: app.clone(),

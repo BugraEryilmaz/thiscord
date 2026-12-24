@@ -42,7 +42,10 @@ Technical values only (`shared/src/diagnostics.rs`, `Report`):
   on a plain thread and on the async runtime that drives the media transport,
   and on Windows the machine's CPU, the app's CPU share and memory load. On
   Windows the runtime's timers normally wake 10–15 ms late outside a call; only
-  250 ms or more is a finding.
+  250 ms or more is a finding. From 0.1.72 that runtime has the audio worker's
+  raised priority, so a late plain thread with an on-time runtime means the PC was
+  busy but voice kept running; both late suggests the whole app was stopped. Before,
+  both were normal-priority threads and were late together.
 - **Activity marks**: the matched display label of a detected game or launcher
   (for example `League of Legends`), only when the user allows activity
   detection, and never for a game the user hid. For a game the user added
