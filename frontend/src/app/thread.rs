@@ -8,8 +8,9 @@ use crate::app::{
     Draft, Ui,
     friends::Direct,
     icons::{Glyph, Icon},
+    wake::set_changed,
 };
-use leptos::prelude::*;
+use leptos::{either::Either, prelude::*};
 use std::cell::Cell;
 use thiscord_frontend::attachments::{Length, PendingSend as Pending, can_send, length};
 use thiscord_shared::{
@@ -288,7 +289,7 @@ impl Room {
     /// The composer's text changed: refresh this account's typing state.
     fn typed(self, text: &str) {
         match self {
-            Self::Channel(chat) => chat.typing.set(true),
+            Self::Channel(chat) => set_changed(chat.typing, true),
             Self::Direct(direct) => {
                 direct
                     .thread
@@ -1007,50 +1008,88 @@ pub(in crate::app) fn PendingRows(
     }
 }
 
-/// Avatar, author, time and grouping around one message's content.
+/// Lets the channel list track the row it renders (see `Row::near`).
+fn watch_row(row: web_sys::Element, chat: Option<Chat>) {
+    if let Some(chat) = chat {
+        chat.watch_row(&row);
+    }
+}
+
+/// Avatar, author, time and grouping around one message's content. Up to
+/// `RESIDENT_LIMIT` of these exist at once, so whatever cannot change is plain
+/// text: lists put the language in their row keys.
 #[component]
 pub(in crate::app) fn MessageFrame(
     id: MessageId,
     #[prop(into)] divider: Signal<bool>,
-    #[prop(into)] grouped: Signal<bool>,
+    /// Must only notify when it changes (a memo), as must `divider`.
+    #[prop(into)]
+    grouped: Signal<bool>,
     #[prop(into)] name: Signal<String>,
     #[prop(into)] color: Signal<Option<String>>,
     #[prop(into)] avatar: Signal<Option<thiscord_shared::AvatarId>>,
     /// Account ID for the profile context menu.
     #[prop(into)]
     author: Signal<Option<String>>,
-    #[prop(into)] created_at: Signal<Timestamp>,
+    created_at: Timestamp,
     #[prop(into)] mentioned: Signal<bool>,
     #[prop(into)] highlighted: Signal<bool>,
     #[prop(into)] editing: Signal<bool>,
+    #[prop(optional, into)] watch: Option<Chat>,
     children: Children,
 ) -> impl IntoView {
-    let full_time = move || crate::i18n::datetime(created_at.get());
-    let stamp = move || created_at.get().to_rfc3339();
+    let stamp = created_at.to_rfc3339();
+    let full_time = untrack(|| crate::i18n::datetime(created_at));
+    let label = {
+        let full_time = full_time.clone();
+        move || format!("{}, {full_time}", name.get())
+    };
+    let gutter = {
+        let (stamp, full_time) = (stamp.clone(), full_time.clone());
+        move || {
+            if grouped.get() {
+                Either::Left(view! {
+                    <time class="message-hover-time" datetime=stamp.clone() title=full_time.clone()>{untrack(|| crate::i18n::clock(created_at))}</time>
+                })
+            } else {
+                Either::Right(view! {
+                    <span class="block" aria-hidden="true" data-context-user=author data-context-name=name>
+                        <crate::avatar::Avatar class="size-10 text-sm" name avatar_id=avatar/>
+                    </span>
+                })
+            }
+        }
+    };
+    let header = move || {
+        (!grouped.get()).then(|| view! {
+            <div class="flex flex-wrap items-baseline gap-x-2">
+                <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get()>{name}</button>
+                <time class="message-time" datetime=stamp.clone() title=full_time.clone()>{untrack(|| crate::i18n::message_time(created_at))}</time>
+            </div>
+        })
+    };
+    let class = move || {
+        let mut class = String::from("message-body");
+        for (on, name) in [
+            (mentioned.get(), " message-mentioned"),
+            (highlighted.get(), " ring-2 ring-brand"),
+            (editing.get(), " message-editing"),
+        ] {
+            if on {
+                class.push_str(name);
+            }
+        }
+        class
+    };
     view! {
-        <li class="message-row" class:message-grouped=move || grouped.get() data-message-id=id.to_string()>
-            <Show when=move || divider.get()>
-                <div class="unread-divider" role="separator"><span>{move || crate::i18n::t("New messages")}</span></div>
-            </Show>
-            <article tabindex="-1" aria-label=move || format!("{}, {}", name.get(), full_time())
-                class=move || if mentioned.get() { "message-body message-mentioned" } else { "message-body" }
-                class:ring-2=move || highlighted.get() class:ring-brand=move || highlighted.get() class:message-editing=move || editing.get()>
-                <div class="message-gutter">
-                    <Show when=move || !grouped.get() fallback=move || view! {
-                        <time class="message-hover-time" datetime=stamp title=full_time>{move || crate::i18n::clock(created_at.get())}</time>
-                    }>
-                        <span class="block" aria-hidden="true" data-context-user=author data-context-name=name>
-                            <crate::avatar::Avatar class="size-10 text-sm" name avatar_id=avatar/>
-                        </span>
-                    </Show>
-                </div>
+        <li use:watch_row=watch class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
+            {move || divider.get().then(|| view! {
+                <div class="unread-divider" role="separator"><span>{crate::i18n::fixed("New messages")}</span></div>
+            })}
+            <article tabindex="-1" aria-label=label class=class>
+                <div class="message-gutter">{gutter}</div>
                 <div class="min-w-0 flex-1">
-                    <Show when=move || !grouped.get()>
-                        <div class="flex flex-wrap items-baseline gap-x-2">
-                            <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get()>{name}</button>
-                            <time class="message-time" datetime=stamp title=full_time>{move || crate::i18n::message_time(created_at.get())}</time>
-                        </div>
-                    </Show>
+                    {header}
                     {children()}
                 </div>
             </article>
@@ -1066,16 +1105,19 @@ pub(in crate::app) fn MessageText(
     #[prop(into)] content: Signal<String>,
     #[prop(into)] deleted: Signal<bool>,
     #[prop(into)] edited_at: Signal<Option<Timestamp>>,
-    #[prop(into)] created_at: Signal<Timestamp>,
+    created_at: Timestamp,
 ) -> impl IntoView {
     let edited = move || edited_at.with(Option::is_some) && !deleted.get();
+    // `None` once deleted. Reactions and pins also update the message; they must
+    // not render the text again, which would hide revealed spoilers.
+    let text = Memo::new(move |_| (!deleted.get()).then(|| content.get()));
     view! {
         <div class="message-text whitespace-pre-wrap break-words">
-            {move || if deleted.get() {
-                crate::app::message_content::render(crate::i18n::t("Message deleted"), thread.ui, thread.target.guild())
-            } else {
-                content.with(|text| crate::app::message_content::render(text, thread.ui, thread.target.guild()))
-            }}
+            {move || text.with(|text| crate::app::message_content::render(
+                text.as_deref().unwrap_or_else(|| crate::i18n::fixed("Message deleted")),
+                thread.ui,
+                thread.target.guild(),
+            ))}
             <Show when=edited><crate::app::edit_history::Edited ui=thread.ui scope=thread.target.edit_scope() message=id edited_at created_at content/></Show>
         </div>
     }

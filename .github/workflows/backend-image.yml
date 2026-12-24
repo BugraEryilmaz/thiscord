@@ -47,6 +47,8 @@ jobs:
           for bundle in dist-admin dist-app dist-welcome; do
             [[ -s $bundle/index.html ]] || { echo "$bundle/index.html is missing." >&2; exit 1; }
           done
+      - name: Compress the web client and check its size budget
+        run: cargo run -p thiscord-frontend --example compress_assets --features release-tools --release --locked -- frontend/dist-app
       - uses: actions/upload-artifact@v4
         with:
           name: backend-web-bundles

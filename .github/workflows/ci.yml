@@ -165,6 +165,10 @@ jobs:
         env:
           BINARYEN_CORES: "1"
         run: trunk build --release --locked --public-url /app/ --dist dist-app
+      - name: Compress the web client and check its size budget
+        run: |
+          cargo clippy -p thiscord-frontend --example compress_assets --features release-tools --release --locked -- -D warnings
+          cargo run -p thiscord-frontend --example compress_assets --features release-tools --release --locked -- frontend/dist-app
       - uses: actions/upload-artifact@v4
         with:
           name: web-app-assets

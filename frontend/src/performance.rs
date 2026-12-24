@@ -42,6 +42,10 @@ impl Drop for Timer {
 pub fn install() {
     use std::{cell::Cell, rc::Rc};
     use wasm_bindgen::{JsCast, closure::Closure};
+    // Only the desktop app reports these counters.
+    if !crate::account_client::desktop() {
+        return;
+    }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };

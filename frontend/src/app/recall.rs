@@ -156,6 +156,17 @@ fn untouched(ui: Ui, start: Selection) -> bool {
         && ui.page.get_untracked() == "servers"
 }
 
+/// The server this launch will reopen if it is still listed.
+pub(super) fn opening_server(ui: Ui) -> Option<GuildId> {
+    let Phase::Servers(start) = PHASE.get() else {
+        return None;
+    };
+    match read(ui).last {
+        Some(Place::Server { guild }) if untouched(ui, start) => Some(guild),
+        _ => None,
+    }
+}
+
 /// The session's server list loaded: reopen the last server, or wait for the
 /// conversation list. A server that can no longer be opened falls back to
 /// Home without an error.

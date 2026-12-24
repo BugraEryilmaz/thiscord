@@ -16,6 +16,12 @@ pub fn t(source: &str) -> &str {
     localization::translate(language(), source)
 }
 
+/// [`t`] without tracking the language, for rows whose key contains
+/// [`language`]: they remount when it changes, so a label needs no effect.
+pub fn fixed(source: &str) -> &str {
+    localization::translate(LANGUAGE.with(|language| language.get_untracked()), source)
+}
+
 pub fn message(source: String) -> String {
     t(&source).to_owned()
 }
@@ -38,40 +44,53 @@ fn local_date(timestamp: thiscord_shared::Timestamp) -> js_sys::Date {
     ))
 }
 
-fn format_local(
-    date: &js_sys::Date,
-    date_style: Option<js_sys::Intl::DateTimeStyle>,
-    time_style: Option<js_sys::Intl::DateTimeStyle>,
-) -> String {
-    let options = js_sys::Intl::DateTimeFormatOptions::new();
-    if let Some(style) = date_style {
-        options.set_date_style(style);
+/// Date and time, or the time alone. `Intl` formatters are costly to create and
+/// every message row needs several strings, so both are kept per language. They
+/// are rebuilt when the device's UTC offset changes (travel, daylight saving).
+fn format_local(date: &js_sys::Date, with_date: bool) -> String {
+    use js_sys::Intl::{DateTimeFormat, DateTimeFormatOptions, DateTimeStyle};
+    type Formatters = (Language, f64, [js_sys::Function; 2]);
+    thread_local! {
+        static FORMATTERS: std::cell::RefCell<Option<Formatters>> =
+            const { std::cell::RefCell::new(None) };
     }
-    if let Some(style) = time_style {
-        options.set_time_style(style);
-    }
-    date.to_locale_string(language().code(), options.as_ref())
-        .into()
+    let language = language();
+    let offset = js_sys::Date::new_0().get_timezone_offset();
+    let format = FORMATTERS.with_borrow_mut(|cached| {
+        if cached
+            .as_ref()
+            .is_none_or(|(l, o, _)| *l != language || *o != offset)
+        {
+            let locales = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(language.code()));
+            let build = |with_date: bool| {
+                let options = DateTimeFormatOptions::new();
+                if with_date {
+                    options.set_date_style(DateTimeStyle::Medium);
+                }
+                options.set_time_style(DateTimeStyle::Short);
+                DateTimeFormat::new(&locales, options.as_ref()).format()
+            };
+            *cached = Some((language, offset, [build(false), build(true)]));
+        }
+        cached
+            .as_ref()
+            .map(|(_, _, formats)| formats[usize::from(with_date)].clone())
+    });
+    format
+        .and_then(|format| format.call1(&wasm_bindgen::JsValue::UNDEFINED, date).ok())
+        .and_then(|text| text.as_string())
+        .unwrap_or_default()
 }
 
 /// Display dates in the chosen locale and this device's time zone.
 /// The wire timestamp remains UTC.
 pub fn datetime(timestamp: thiscord_shared::Timestamp) -> String {
-    use js_sys::Intl::DateTimeStyle;
-    format_local(
-        &local_date(timestamp),
-        Some(DateTimeStyle::Medium),
-        Some(DateTimeStyle::Short),
-    )
+    format_local(&local_date(timestamp), true)
 }
 
 /// Local hour and minute, used beside grouped follow-up messages.
 pub fn clock(timestamp: thiscord_shared::Timestamp) -> String {
-    format_local(
-        &local_date(timestamp),
-        None,
-        Some(js_sys::Intl::DateTimeStyle::Short),
-    )
+    format_local(&local_date(timestamp), false)
 }
 
 /// Message header time: "Today at 14:05", "Yesterday at 14:05", or a full date.

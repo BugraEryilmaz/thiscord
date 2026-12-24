@@ -908,6 +908,12 @@ pub(super) fn HuddleControls(ui: Ui) -> impl IntoView {
     </Show>}
 }
 
+/// Whether the dock shows [`HuddleStatus`]; the shell reserves its row.
+pub(super) fn status_shown(ui: Ui) -> bool {
+    let members = participants(ui);
+    own(ui).is_some_and(|me| logic::companions(&members, me).is_some())
+}
+
 /// Tells everyone in a split call which huddle they are in, who hears them and
 /// who last changed that. Real changes (split, regroup, being moved while
 /// split) play a distinct cue, so someone in a full-screen game hears them, and

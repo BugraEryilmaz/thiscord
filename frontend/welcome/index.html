@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="welcome-window">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#edf3ff" />
     <meta name="description" content="A place for your people. Text, talk, and share your screen with Thiscord. Download the latest app for Windows, macOS, or Linux." />
     <title>Thiscord — A place for your people</title>
-    <link data-trunk rel="rust" href="../Cargo.toml" data-bin="thiscord-ui" data-cargo-no-default-features data-cargo-features="welcome" />
+    <link data-trunk rel="rust" href="../Cargo.toml" data-bin="thiscord-ui" data-cargo-no-default-features data-cargo-profile-release="web" data-wasm-opt="z" data-cargo-features="welcome" />
     <link data-trunk rel="tailwind-css" href="../style.css" />
     <link data-trunk rel="copy-dir" href="assets" data-target-path="welcome-assets" />
     <link data-trunk rel="copy-dir" href="../assets/brand" data-target-path="brand-assets" />

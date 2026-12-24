@@ -3,6 +3,7 @@
 use super::{
     Ui,
     icons::{Glyph, Icon},
+    wake::set_changed,
 };
 use leptos::prelude::*;
 use thiscord_frontend::{
@@ -28,8 +29,8 @@ const DRAWER_BELOW: f64 = 1024.0;
 pub(super) struct State {
     /// The latest authorized list for `guild`, as delivered by the socket.
     list: RwSignal<Vec<GuildMember>>,
-    /// Guild names and colours from `list`; unchanged by presence updates.
-    directory: Memo<Directory>,
+    /// Guild names and colours from `list`; presence updates do not touch it.
+    directory: RwSignal<Directory>,
     guild: RwSignal<Option<GuildId>>,
     /// Member whose nickname dialog is open (see `nickname::Host`).
     pub(super) nickname: RwSignal<Option<(GuildId, AccountId)>>,
@@ -60,10 +61,9 @@ impl State {
         let panel = storage()
             .and_then(|s| s.get_item(PANEL_KEY).ok().flatten())
             .is_none_or(|value| value != "0");
-        let list = RwSignal::new(vec![]);
         Self {
-            list,
-            directory: Memo::new(move |_| list.with(|l| Directory::new(l))),
+            list: RwSignal::new(vec![]),
+            directory: RwSignal::new(Directory::default()),
             guild: RwSignal::new(None),
             nickname: RwSignal::new(None),
             panel: RwSignal::new(panel),
@@ -78,16 +78,20 @@ impl State {
     }
     /// Drops the list on guild changes, disconnects and access loss.
     pub(super) fn clear(self) {
-        self.guild.set(None);
-        self.list.set(vec![]);
+        set_changed(self.guild, None);
+        self.list(vec![]);
     }
     pub(super) fn replace(self, guild: Option<GuildId>, members: Vec<GuildMember>) {
-        self.guild.set(guild);
-        self.list.set(members);
+        set_changed(self.guild, guild);
+        self.list(members);
+    }
+    fn list(self, members: Vec<GuildMember>) {
+        set_changed(self.directory, Directory::new(&members));
+        set_changed(self.list, members);
     }
     pub(super) fn presence(self, online: &[AccountId], activities: &[MemberActivity]) {
         self.list
-            .update(|list| apply_presence(list, online, activities));
+            .maybe_update(|list| apply_presence(list, online, activities));
     }
     /// Current status line of a listed member, for tooltips elsewhere.
     pub(super) fn status(self, guild: GuildId, id: AccountId) -> Option<String> {

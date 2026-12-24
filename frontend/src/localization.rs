@@ -1,7 +1,7 @@
 //! Portable presentation-only translations. Never translate protocol values,
 //! message bodies, names, paths, or other user-provided content.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Language {
     #[default]
     English,

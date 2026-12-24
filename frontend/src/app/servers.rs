@@ -89,7 +89,55 @@ async fn read(ui: Ui, command: PermissionRequest) -> Result<PermissionResponse, 
     }
 }
 
+/// The launch's request for the server it will reopen.
+struct Early {
+    guild: GuildId,
+    token: Option<String>,
+    /// `Date.now()` when it was sent.
+    at: f64,
+    answer: futures_util::future::Shared<
+        futures_util::future::LocalBoxFuture<'static, Result<PermissionResponse, String>>,
+    >,
+}
+thread_local! {
+    static EARLY: std::cell::RefCell<Option<Early>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Asks for the server a launch will reopen while the server list is still on
+/// its way: one round trip less until the first messages.
+fn prefetch(ui: Ui, id: GuildId) {
+    use futures_util::FutureExt;
+    let answer = read(ui, PermissionRequest::ViewGuild { guild_id: id })
+        .boxed_local()
+        .shared();
+    EARLY.set(Some(Early {
+        guild: id,
+        token: ui.token.get_untracked(),
+        at: js_sys::Date::now(),
+        answer: answer.clone(),
+    }));
+    leptos::task::spawn_local(async move {
+        let _ = answer.await;
+    });
+}
+
+/// `ViewGuild`, or the answer [`prefetch`] asked for moments ago.
+async fn view(ui: Ui, id: GuildId) -> Result<PermissionResponse, String> {
+    if let Some(early) = EARLY.take()
+        && early.guild == id
+        && early.token == ui.token.get_untracked()
+        && js_sys::Date::now() - early.at < 10_000.0
+        && let Ok(home) = early.answer.await
+    {
+        return Ok(home);
+    }
+    read(ui, PermissionRequest::ViewGuild { guild_id: id }).await
+}
+
 pub(super) async fn refresh(ui: Ui) {
+    if let Some(id) = super::recall::opening_server(ui) {
+        prefetch(ui, id);
+    }
     let selection = ui.navigation.get_untracked().current();
     let token = ui.token.get_untracked();
     ui.server_refresh
@@ -179,7 +227,7 @@ pub(super) fn select(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, S
         if !current(ui, selection) || ui.token.get_untracked() != token {
             return Ok(false);
         }
-        let result = read(ui, PermissionRequest::ViewGuild { guild_id: id }).await;
+        let result = view(ui, id).await;
         if !current(ui, selection) || ui.token.get_untracked() != token {
             return Ok(false);
         }
@@ -394,9 +442,11 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
             && super::huddles::movable(guild, id)
     };
     let drop_here = RwSignal::new(false);
-    // Load who may be moved as soon as the server view shows this roster.
+    // Load who may be moved as soon as this roster shows someone to move. The
+    // answer covers every member, so empty rooms must not ask for it.
+    let occupied = Memo::new(move |_| members.with(|m| !m.is_empty()));
     Effect::new(move |_| {
-        if can_move() {
+        if occupied.get() && can_move() {
             super::huddles::refresh_movable(ui, guild);
         }
     });

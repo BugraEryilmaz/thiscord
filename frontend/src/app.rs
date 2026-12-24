@@ -50,6 +50,7 @@ mod updates;
 mod verify;
 mod voice_bots;
 mod voice_message;
+mod wake;
 mod window;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -888,7 +889,10 @@ pub fn App() -> impl IntoView {
             e.prevent_default();
             if let Some(main) = document().get_element_by_id("app-content").and_then(|m| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(m).ok()) { let _ = main.focus(); }
         }>{move || crate::i18n::t("Skip to content")}</a>
-        <div class="app-shell" class:in-voice=move ||ui.voice.get().channel_id.is_some() class:mobile-content=move ||mobile_content(ui)>
+        <div class="app-shell" class:in-voice=move ||ui.voice.with(|v| v.channel_id.is_some())
+            class:in-huddle=move || huddles::status_shown(ui)
+            class:recording-audio=move || ui.audio_status.with(|s| s.as_ref().and_then(|s| s.recording.as_ref()).is_some_and(|r| r.active))
+            class:mobile-content=move ||mobile_content(ui)>
         <h1 class="sr-only">"Thiscord"</h1>
         <keyboard::Host ui=ui/>
         <servers::ServerRail ui=ui/>

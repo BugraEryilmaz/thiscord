@@ -55,6 +55,8 @@ media compatibility spike can happen before chat to expose platform constraints.
 - [ ] Accept the `/app` web client and browser voice interactively in desktop and mobile Chrome, Safari and Firefox.
 - [x] Prioritized performance audit with bounded backend timings and automatic desktop UI counters accessible through `/admin` (docs/performance-audit.md).
 - [x] Follow-up performance changes: friends history reuse, configurable pool size, shorter SFU locked fan-out, capped unread counts, indexed friend rows and lighter admin room names (docs/performance-audit.md).
+- [x] UI load, switching, live-update, idle and memory costs with a browser benchmark, budgets and behaviour checks (docs/client-performance.md).
+- [ ] Measure the UI benchmark in Safari, Firefox and the macOS/Linux WebViews.
 - [ ] Measure the 2026-11-03 performance follow-ups under production load (friends, pool checkout, SFU fan-out, unread, UI lookup counters) and record results.
 - [ ] Deploy the admin bundle to the VPS and verify production password/Google login and real-client telemetry.
 

@@ -1,5 +1,5 @@
 //! Browser-independent member list and custom status helpers.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiscord_shared::{
     AccountId,
     account::{CustomStatus, MAX_STATUS_SECONDS},
@@ -104,19 +104,32 @@ impl Directory {
     }
 }
 
-/// Applies a complete `member_presence` set to the last full list.
+/// Applies a complete `member_presence` set to the last full list in one pass.
+/// Returns whether anything changed.
 pub fn apply_presence(
     members: &mut [GuildMember],
     online: &[AccountId],
     activities: &[MemberActivity],
-) {
+) -> bool {
+    let online: HashSet<_> = online.iter().collect();
+    let activities: HashMap<_, _> = activities
+        .iter()
+        .map(|a| (a.account_id, &a.activity))
+        .collect();
+    let mut changed = false;
     for member in members {
-        member.online = online.contains(&member.account_id);
-        member.activity = activities
-            .iter()
-            .find(|a| a.account_id == member.account_id && member.online)
-            .map(|a| a.activity.clone());
+        let is_online = online.contains(&member.account_id);
+        let activity = activities
+            .get(&member.account_id)
+            .copied()
+            .filter(|_| is_online);
+        if member.online != is_online || member.activity.as_ref() != activity {
+            member.online = is_online;
+            member.activity = activity.cloned();
+            changed = true;
+        }
     }
+    changed
 }
 
 /// Single-line plain text for a status ("🎮 Raiding"); never markup.
@@ -311,7 +324,9 @@ mod tests {
             // Activities never show on offline members.
             [(true, true), (false, false), (true, false)]
         );
-        apply_presence(&mut members, &[], &[]);
+        // The same presence again must not redraw the list.
+        assert!(!apply_presence(&mut members, &ids, &activities));
+        assert!(apply_presence(&mut members, &[], &[]));
         assert!(members.iter().all(|m| !m.online && m.activity.is_none()));
     }
 

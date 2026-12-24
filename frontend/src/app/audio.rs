@@ -1,14 +1,17 @@
 use super::Ui;
 use super::icons::{Glyph, Icon};
 use super::shortcuts::ShortcutSettings;
+use super::wake::Wake;
 use crate::account_client::{desktop, native};
 use leptos::prelude::*;
 use serde_json::json;
 use thiscord_frontend::voice_cues::SelfCue;
 use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 
-/// 500 ms polls skipped between idle audio-status reads (one read per 2 s).
-const IDLE_STATUS_POLL_SKIPS: u8 = 3;
+/// Status poll interval during a call or device test, and otherwise. A change
+/// between the two ends an idle wait at once.
+const ACTIVE_POLL_MS: f64 = 500.0;
+const IDLE_POLL_MS: f64 = 2000.0;
 /// Every Nth status poll (2 s at the active 500 ms cadence) requests the full
 /// quality report for the connection tooltip and diagnostics; the others fetch
 /// only live levels, speaking state and volumes.
@@ -367,6 +370,26 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
         }
     });
     if local {
+        let in_call =
+            Memo::new(move |_| ui.voice.with(|v| v.channel_id.is_some()) || ui.voice_joining.get());
+        let audio_active = Memo::new(move |_| {
+            ui.voice.with(|v| v.channel_id.is_some())
+                || ui
+                    .audio_status
+                    .with(|s| s.as_ref().is_some_and(|s| s.running))
+        });
+        let poll_ms = |active: bool| if active { ACTIVE_POLL_MS } else { IDLE_POLL_MS };
+        let (voice_wake, audio_wake) = (Wake::default(), Wake::default());
+        for (active, wake) in [
+            (in_call, voice_wake.clone()),
+            (audio_active, audio_wake.clone()),
+        ] {
+            Effect::new(move |_| {
+                if active.get() {
+                    wake.notify();
+                }
+            });
+        }
         leptos::task::spawn_local(async move {
             let _ = futures_util::future::Abortable::new(
                 async move {
@@ -412,12 +435,7 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                                     ui.voice.set(status);
                                 }
                             }
-                            // Without a call (joining fetches its own status) poll every
-                            // 2 s, like the audio-status loop; 500 ms while in a call.
-                            let idle = ui.voice.with_untracked(|v| v.channel_id.is_none())
-                                && !ui.voice_joining.get_untracked();
-                            gloo_timers::future::TimeoutFuture::new(if idle { 2000 } else { 500 })
-                                .await;
+                            voice_wake.wait(poll_ms(in_call.get_untracked())).await;
                         }
                     };
                     let audio = async move {
@@ -436,49 +454,38 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                             Ok(_) => {}
                             Err(error) => ui.status.set(error),
                         }
-                        // Without voice or a device test nothing here changes quickly;
-                        // poll every 2 s instead of 500 ms. Joining or starting a test
-                        // updates these signals directly, restoring the fast cadence.
-                        let mut skipped = 0;
                         let mut polls: u8 = 0;
                         loop {
-                            let active = ui.voice.with_untracked(|v| v.channel_id.is_some())
-                                || ui
-                                    .audio_status
-                                    .with_untracked(|s| s.as_ref().is_some_and(|s| s.running));
-                            if active || skipped >= IDLE_STATUS_POLL_SKIPS {
-                                skipped = 0;
-                                let detailed = polls == 0;
-                                polls = (polls + 1) % QUALITY_POLL_INTERVAL;
-                                // The remote relay accepts no arguments and always
-                                // returns the full report.
-                                let args = if ui.audio_control.is_remote() {
-                                    json!({})
-                                } else {
-                                    json!({"quality": detailed})
-                                };
-                                if let Ok(status) = ui
-                                    .audio_control
-                                    .invoke::<AudioStatus>("audio_status", args)
-                                    .await
-                                {
-                                    set_audio_status(ui, status);
-                                }
-                                let revision = ui.audio_revision.get_untracked();
-                                if let Ok(settings) = ui
-                                    .audio_control
-                                    .invoke::<AudioSettings>("audio_current", json!({}))
-                                    .await
-                                    && !ui.audio_saving.get_untracked()
-                                    && ui.audio_revision.get_untracked() == revision
-                                    && ui.audio.with_untracked(|current| *current != settings)
-                                {
-                                    ui.audio.set(settings);
-                                }
+                            let detailed = polls == 0;
+                            polls = (polls + 1) % QUALITY_POLL_INTERVAL;
+                            // The remote relay accepts no arguments and always
+                            // returns the full report.
+                            let args = if ui.audio_control.is_remote() {
+                                json!({})
                             } else {
-                                skipped += 1;
+                                json!({"quality": detailed})
+                            };
+                            if let Ok(status) = ui
+                                .audio_control
+                                .invoke::<AudioStatus>("audio_status", args)
+                                .await
+                            {
+                                set_audio_status(ui, status);
                             }
-                            gloo_timers::future::TimeoutFuture::new(500).await;
+                            let revision = ui.audio_revision.get_untracked();
+                            if let Ok(settings) = ui
+                                .audio_control
+                                .invoke::<AudioSettings>("audio_current", json!({}))
+                                .await
+                                && !ui.audio_saving.get_untracked()
+                                && ui.audio_revision.get_untracked() == revision
+                                && ui.audio.with_untracked(|current| *current != settings)
+                            {
+                                ui.audio.set(settings);
+                            }
+                            // Without voice or a device test nothing here changes
+                            // quickly. Joining or starting a test wakes this loop.
+                            audio_wake.wait(poll_ms(audio_active.get_untracked())).await;
                         }
                     };
                     futures_util::future::join(voice, audio).await;

@@ -30,6 +30,7 @@ pub mod message_links;
 pub mod navigation;
 pub mod notification_queue;
 pub mod notification_sound;
+pub mod outbox;
 pub mod recall;
 pub mod rich_chat;
 pub mod safety;
@@ -49,6 +50,9 @@ pub mod web_notifications;
 pub mod web_shortcuts;
 pub mod window_geometry;
 pub mod zoom;
+
+#[cfg(test)]
+mod style_tests;
 
 pub mod audio_quality;
 pub mod media_layout;

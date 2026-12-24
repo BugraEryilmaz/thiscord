@@ -5,6 +5,7 @@ use super::chat::{
 use super::{
     Field, Ui,
     icons::{Glyph, Icon},
+    wake::{Wake, now, on_attention},
 };
 use crate::account_client;
 use futures_util::{
@@ -13,6 +14,7 @@ use futures_util::{
 };
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
+use thiscord_frontend::outbox::{FriendsFrame, FriendsOutbox, Step};
 use thiscord_shared::{
     MessageId,
     friends::*,
@@ -333,6 +335,15 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
             a.abort();
         }
     });
+    // The writer sleeps until something it sends, or window focus, changes.
+    let wake = StoredValue::new_local(Wake::default());
+    Effect::new(move |_| {
+        track_selection(ui);
+        ui.friends.typing_at.track();
+        ui.activity.track();
+        wake.with_value(Wake::notify);
+    });
+    on_attention(move || wake.with_value(Wake::notify));
     Effect::new(move |_| {
         let token = ui.token.get();
         if let Some(a) = abort.get_value() {
@@ -352,13 +363,14 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         };
         let (handle, registration) = AbortHandle::new_pair();
         abort.set_value(Some(handle));
+        let wake = wake.get_value();
         leptos::task::spawn_local(async move {
             let _ = Abortable::new(
                 async move {
                     let mut delay = 1000;
                     loop {
                         let started = js_sys::Date::now();
-                        let _ = connected(ui, &token).await;
+                        let _ = connected(ui, &token, &wake).await;
                         ui.friends.connected.set(false);
                         ui.friends.typing_at.set(0.0);
                         ui.friends.snapshot.update(|s| {
@@ -450,7 +462,21 @@ fn join_room(ui: Ui, id: CallId, conversation: ConversationId) {
         },
     );
 }
-async fn connected(ui: Ui, token: &str) -> Result<(), ()> {
+/// How long one keystroke counts as typing.
+const TYPING_LASTS_MS: f64 = 2500.0;
+
+/// The conversation and history page this socket should follow (tracked).
+fn track_selection(
+    ui: Ui,
+) -> (
+    Option<ConversationId>,
+    Option<thiscord_shared::pagination::PageCursor>,
+) {
+    let home = ui.server.with(Option::is_none);
+    let selected = ui.friends.selected.get().filter(|_| home);
+    (selected, ui.friends.before.get())
+}
+async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
     let base = account_client::socket_base();
     // Older servers ignore the query and keep sending history in every snapshot.
     let (mut sink, mut stream) = WebSocket::open(&format!(
@@ -492,7 +518,11 @@ async fn connected(ui: Ui, token: &str) -> Result<(), ()> {
                 ServerEvent::Snapshot { snapshot } => {
                     let mut snapshot = *snapshot;
                     ui.friends.connected.set(true);
-                    accepts_activity.set(snapshot.accepts_activity);
+                    if accepts_activity.replace(snapshot.accepts_activity)
+                        != snapshot.accepts_activity
+                    {
+                        wake.notify();
+                    }
                     thiscord_frontend::direct_history::retain(&mut snapshot, &mut received);
                     // A late selection response must never appear in another DM.
                     if snapshot.conversation_id != ui.friends.selected.get_untracked() {
@@ -549,61 +579,53 @@ async fn connected(ui: Ui, token: &str) -> Result<(), ()> {
         }
     };
     let writer = async {
-        let mut selected = None;
         // What this socket last shared; a new socket starts with nothing.
         let mut shared_activity = None;
-        let mut ticks = 0u32;
-        let mut sent_typing = false;
-        let mut typing_tick = 0u32;
+        let mut outbox = FriendsOutbox::new(now());
         loop {
-            gloo_timers::future::TimeoutFuture::new(100).await;
-            ticks = ticks.wrapping_add(1);
-            let desired = if ui.server.get_untracked().is_none() {
-                ui.friends.selected.get_untracked()
-            } else {
-                None
-            };
-            let before = ui.friends.before.get_untracked();
-            let active = desired.is_some()
+            let wanted = untrack(|| track_selection(ui));
+            let typing_left = if wanted.0.is_some()
                 && !document().hidden()
                 && document().has_focus().unwrap_or(false)
-                && js_sys::Date::now() - ui.friends.typing_at.get_untracked() < 2500.0;
-            let event = if selected != Some((desired, before.clone())) {
-                selected = Some((desired, before.clone()));
-                sent_typing = false;
-                Some(ClientEvent::Select {
-                    conversation_id: desired,
-                    before,
-                })
-            } else if sent_typing != active || (active && ticks.wrapping_sub(typing_tick) >= 20) {
-                sent_typing = active;
-                typing_tick = ticks;
-                Some(ClientEvent::Typing { active })
-            } else if accepts_activity.get()
+            {
+                TYPING_LASTS_MS - (js_sys::Date::now() - ui.friends.typing_at.get_untracked())
+            } else {
+                0.0
+            };
+            let activity = accepts_activity.get()
                 && ui
                     .activity
-                    .with_untracked(|s| s.activity != shared_activity)
-            {
-                shared_activity = ui.activity.with_untracked(|s| s.activity.clone());
-                Some(ClientEvent::Activity {
-                    activity: shared_activity.clone(),
-                })
-            } else if ticks.is_multiple_of(100) {
-                Some(ClientEvent::Ping {})
-            } else {
-                None
+                    .with_untracked(|s| s.activity != shared_activity);
+            let frame = match outbox.next(now(), wanted.clone(), typing_left, activity) {
+                Step::Send(frame) => frame,
+                Step::Wait(ms) => {
+                    wake.wait(ms).await;
+                    continue;
+                }
             };
-            if let Some(event) = event {
-                sink.send(Message::Text(
-                    serde_json::to_string(&ClientFrame {
-                        version: VERSION,
-                        event,
-                    })
-                    .map_err(|_| ())?,
-                ))
-                .await
-                .map_err(|_| ())?;
-            }
+            let event = match frame {
+                FriendsFrame::Select => ClientEvent::Select {
+                    conversation_id: wanted.0,
+                    before: wanted.1,
+                },
+                FriendsFrame::Typing(active) => ClientEvent::Typing { active },
+                FriendsFrame::Activity => {
+                    shared_activity = ui.activity.with_untracked(|s| s.activity.clone());
+                    ClientEvent::Activity {
+                        activity: shared_activity.clone(),
+                    }
+                }
+                FriendsFrame::Ping => ClientEvent::Ping {},
+            };
+            sink.send(Message::Text(
+                serde_json::to_string(&ClientFrame {
+                    version: VERSION,
+                    event,
+                })
+                .map_err(|_| ())?,
+            ))
+            .await
+            .map_err(|_| ())?;
         }
     };
     match select(Box::pin(reader), Box::pin(writer)).await {
@@ -1020,12 +1042,11 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     });
     let acknowledged = StoredValue::new(None);
     let reading = StoredValue::new(false);
+    let recheck = RwSignal::new(0_u32);
     let session = ui.token.get_untracked();
-    // Poll focus as well as content: returning to a visible conversation must
-    // acknowledge it even if its latest snapshot has not changed.
-    let read_timer = gloo_timers::callback::Interval::new(1000, move || {
+    let acknowledge = move || {
         if search.active.get_untracked()
-            || reading.get_value()
+            || reading.try_get_value() != Some(false)
             || !bottom.get_untracked()
             || past.get_untracked()
             || !ui.friends.connected.get_untracked()
@@ -1069,10 +1090,28 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             if result.is_ok() {
                 acknowledged.set_value(Some(through));
             }
+            // A failed read is repeated; messages may also have arrived meanwhile.
+            gloo_timers::future::TimeoutFuture::new(1000).await;
+            if !reading.is_disposed() {
+                recheck.update(|n| *n += 1);
+            }
         });
+    };
+    // Whatever can make the newest message read: content, position, visibility.
+    on_attention(acknowledge.clone());
+    Effect::new(move |_| {
+        search.active.track();
+        bottom.track();
+        past.track();
+        messages.track();
+        recheck.track();
+        ui.friends.connected.track();
+        ui.friends.snapshot.track();
+        ui.friends.selected.track();
+        ui.navigation.track();
+        ui.page.track();
+        acknowledge();
     });
-    // The owner drops this browser-local timer when the conversation unmounts.
-    StoredValue::new_local(read_timer);
     let is_group = move || group.with(Option::is_some);
     let group_title = move || {
         group.with(|g| {
@@ -1260,7 +1299,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                     <p>{move ||if is_group(){if group.with(|g|g.as_ref().is_some_and(|g|g.name.trim().is_empty())){thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your group with {}.", group_title())}else{thiscord_frontend::localized_format!(crate::i18n::language(), "Welcome to {}. This is the beginning of the group.", group_title())}}else{thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your private conversation with {}.", friend.get().map(|f|f.person.display_name).unwrap_or_default())}}</p>
                 </div>
             </Show>
-            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||messages.get() key=|m|m.id children=move |m|view!{<DirectRow direct composer message=m people=people.into()/>}/></ol>
+            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().map(|m|(language,m.clone())).collect::<Vec<_>>())} key=|(language,m)|(*language,m.id) children=move |(_,m)|view!{<DirectRow direct composer message=m people=people.into()/>}/></ol>
             <PendingRows room/>
         </div>
         <ComposerBox room composer typing hidden=search.active
@@ -1292,7 +1331,7 @@ fn DirectRow(
     let ui = thread.ui;
     let message_id = message.id;
     let initial = StoredValue::new(message);
-    let message = Signal::derive(move || {
+    let message = Memo::new(move |_| {
         messages
             .with(|rows| rows.iter().find(|m| m.id == message_id).cloned())
             .unwrap_or_else(|| initial.get_value())
@@ -1303,7 +1342,7 @@ fn DirectRow(
         .is_some_and(|a| a.id == initial.with_value(|m| m.author_id));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
-    let divider = Signal::derive(move || direct.first_unread.get() == Some(message_id));
+    let divider = Memo::new(move |_| direct.first_unread.get() == Some(message_id));
     let grouped = Memo::new(move |_| {
         !divider.get()
             && messages
@@ -1382,7 +1421,7 @@ fn DirectRow(
     view! {
         <MessageFrame id=message_id divider grouped name color={None::<String>} avatar
             author=Signal::derive(move || Some(message.with(|m| m.author_id.to_string())))
-            created_at=Signal::derive(move || message.with(|m| m.created_at))
+            created_at=initial.with_value(|m| m.created_at)
             mentioned=false
             highlighted=Signal::derive(move || direct.highlight.get() == Some(message_id))
             editing=Signal::derive(move || composer.editing.get() == Some(message_id))>
@@ -1390,13 +1429,13 @@ fn DirectRow(
                 content=Signal::derive(move || message.with(|m| m.content.clone()))
                 deleted=Signal::derive(move || message.with(|m| m.deleted))
                 edited_at=Signal::derive(move || message.with(|m| m.edited_at))
-                created_at=Signal::derive(move || message.with(|m| m.created_at))/>
+                created_at=initial.with_value(|m| m.created_at)/>
             <Show when=move ||!message.with(|m| m.deleted)>
                 <Attachments thread message=message_id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
-                <div class="direct-actions" role="group" aria-label=move ||crate::i18n::t("Message actions")><Show when=move ||own><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Edit message") data-tip=move ||crate::i18n::t("Edit") disabled=move ||busy.get() on:click=move |_| {
+                <div class="direct-actions" role="group" aria-label=crate::i18n::fixed("Message actions")><Show when=move ||own><button type="button" class="icon-button" aria-label=crate::i18n::fixed("Edit message") data-tip=crate::i18n::fixed("Edit") disabled=move ||busy.get() on:click=move |_| {
                     let (revision, content) = message.with_untracked(|m| (m.revision, m.content.clone()));
                     composer.begin_edit(message_id, revision, content);
-                }><Icon kind=Glyph::Edit/></button><button type="button" class="icon-button" aria-label=move ||crate::i18n::t("Delete message") data-tip=move ||format!("{}\n{}",crate::i18n::t("Delete"),crate::i18n::t("Shift-click to delete without confirming")) disabled=move ||busy.get() on:click=move |ev:leptos::ev::MouseEvent|{
+                }><Icon kind=Glyph::Edit/></button><button type="button" class="icon-button" aria-label=crate::i18n::fixed("Delete message") data-tip=format!("{}\n{}",crate::i18n::fixed("Delete"),crate::i18n::fixed("Shift-click to delete without confirming")) disabled=move ||busy.get() on:click=move |ev:leptos::ev::MouseEvent|{
                     if ev.shift_key() { delete(); return; }
                     super::dialog::confirm(ui,super::dialog::Confirmation::new(crate::i18n::t("Delete this message?"),if ui.friends.group(id).is_some(){crate::i18n::t("The message and its attachments are deleted for everyone in the group. This cannot be undone.")}else{crate::i18n::t("The private message and its attachments are deleted for both of you. This cannot be undone.")},crate::i18n::t("Delete"),super::dialog::Action::tracked(delete,busy,error)));
                 }><Icon kind=Glyph::Trash/></button></Show>

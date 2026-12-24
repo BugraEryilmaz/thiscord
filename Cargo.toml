@@ -38,6 +38,13 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# The browser UI (frontend/index.html): every visitor downloads and compiles it,
+# and its hot paths are DOM calls, so size matters more than loop speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+
 # Functional audio checks need optimized inference, but not production link-time
 # optimization. Installers and performance benchmarks still use release.
 [profile.ci]

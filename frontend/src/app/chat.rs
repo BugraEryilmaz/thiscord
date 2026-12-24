@@ -1,5 +1,6 @@
 use super::Ui;
 use super::icons::{Glyph, Icon};
+use super::wake::{Wake, now, on_attention, set_changed};
 use futures_util::{
     SinkExt, StreamExt,
     future::{AbortHandle, Abortable},
@@ -8,6 +9,7 @@ use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use std::collections::HashSet;
 use thiscord_frontend::chat_history::{Merge, MessageCache};
+use thiscord_frontend::outbox::{ChatFrame, ChatOutbox, PING_MS, Step};
 use thiscord_frontend::rich_chat::{RichChat, SnapshotStatus};
 use thiscord_shared::{
     ChannelId, GuildId, MessageId,
@@ -31,6 +33,37 @@ pub(super) use thread::{
     Target, Thread,
 };
 
+/// A resident message and what its row derives from the list around it.
+#[derive(Clone)]
+struct Row {
+    message: ArcRwSignal<ChatMessage>,
+    /// Shares the author header of the row above it.
+    follows: ArcRwSignal<bool>,
+    /// In or close to the visible part of the list, so its actions exist.
+    near: ArcRwSignal<bool>,
+}
+impl Row {
+    fn new(message: ChatMessage) -> Self {
+        Self {
+            message: ArcRwSignal::new(message),
+            follows: ArcRwSignal::new(false),
+            near: ArcRwSignal::new(false),
+        }
+    }
+}
+impl std::ops::Deref for Row {
+    type Target = ArcRwSignal<ChatMessage>;
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+/// The observer behind [`Row::near`] and the callback it borrows.
+type RowObserver = (
+    web_sys::IntersectionObserver,
+    Closure<dyn FnMut(js_sys::Array)>,
+);
+
 /// A message row and its offset from the top of the visible list.
 #[derive(Clone, PartialEq)]
 struct Keep {
@@ -45,10 +78,11 @@ pub(super) struct Chat {
     epoch: u64,
     guild: GuildId,
     channel: ChannelId,
-    messages: RwSignal<MessageCache<ArcRwSignal<ChatMessage>>>,
+    messages: RwSignal<MessageCache<Row>>,
     online: RwSignal<Vec<OnlineMember>>,
     permissions: RwSignal<Permissions>,
     rows: NodeRef<leptos::html::Ul>,
+    row_observer: StoredValue<Option<RowObserver>, LocalStorage>,
     /// The last scroll offset the app wrote, to tell its writes from the user's.
     programmatic_top: RwSignal<Option<i32>>,
     /// The row being read, kept in place while content above it changes.
@@ -166,6 +200,55 @@ impl Chat {
             offset: row.get_bounding_client_rect().top() - top,
         })
     }
+    /// Tracks whether `row` is near the visible part of the list. Rows further
+    /// away have no action buttons; half a screen of margin keeps the rows that
+    /// Tab, Shift+Tab or a screen reader reaches next complete.
+    fn watch_row(self, row: &web_sys::Element) {
+        self.row_observer.update_value(|observer| {
+            if observer.is_none() {
+                *observer = self.observe_rows();
+            }
+            if let Some((observer, _)) = observer {
+                observer.observe(row);
+            }
+        });
+    }
+    fn observe_rows(self) -> Option<RowObserver> {
+        let changed = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            if !self.alive() {
+                return;
+            }
+            let focused = document().active_element();
+            for entry in entries.iter() {
+                let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
+                let (row, near) = (entry.target(), entry.is_intersecting());
+                // Buttons in use keep their focus when their row scrolls away.
+                if !row.is_connected()
+                    || (!near && focused.as_ref().is_some_and(|f| row.contains(Some(f))))
+                {
+                    continue;
+                }
+                let state = row
+                    .get_attribute("data-message-id")
+                    .and_then(|id| id.parse::<MessageId>().ok())
+                    .and_then(|id| {
+                        self.messages
+                            .with_untracked(|cache| cache.get(id).map(|row| row.near.clone()))
+                    });
+                if let Some(state) = state
+                    && state.get_untracked() != near
+                {
+                    state.set(near);
+                }
+            }
+        });
+        let options = web_sys::IntersectionObserverInit::new();
+        options.set_root(self.list.get_untracked().as_ref().map(AsRef::as_ref));
+        options.set_root_margin("50% 0px");
+        web_sys::IntersectionObserver::new_with_options(changed.as_ref().unchecked_ref(), &options)
+            .ok()
+            .map(|observer| (observer, changed))
+    }
     /// Remembers the row being read before content above it can change.
     fn remember(self) {
         if !self.bottom.get_untracked() && !self.searching.get_untracked() {
@@ -218,13 +301,15 @@ impl Chat {
             && self.programmatic_top.get_untracked() != Some(node.scroll_top())
         {
             // The user scrolled: the browser anchors from here.
-            self.programmatic_top.set(None);
-            self.keep.set(None);
-            self.reveal.set(None);
+            set_changed(self.programmatic_top, None);
+            set_changed(self.keep, None);
+            set_changed(self.reveal, None);
             // Allow pixel rounding, but do not pull a deliberate small scroll
             // back to the live edge when rows or the composer resize.
-            self.bottom
-                .set(node.scroll_height() - node.scroll_top() - node.client_height() <= 2);
+            set_changed(
+                self.bottom,
+                node.scroll_height() - node.scroll_top() - node.client_height() <= 2,
+            );
             self.read();
         }
     }
@@ -263,9 +348,18 @@ impl Chat {
                 // A context window must never acknowledge the live edge as read.
                 cache.newer = true;
             }
-            cache.merge(messages.clone(), mode, ArcRwSignal::new, |row, message| {
+            cache.merge(messages.clone(), mode, Row::new, |row, message| {
                 row.set(message)
             });
+            // Only rows whose neighbour changed are told about it.
+            cache.regroup(
+                |row| row.with_untracked(|m| (m.author_id, m.created_at)),
+                |row, follows| {
+                    if row.follows.get_untracked() != follows {
+                        row.follows.set(follows);
+                    }
+                },
+            );
             for row in cache.values() {
                 // MessageCache updates bodies only on revision advances; target
                 // previews carry their own independently compared revision.
@@ -448,6 +542,10 @@ impl Chat {
                 && self.alive()
             {
                 self.last_read.set(0);
+                gloo_timers::future::TimeoutFuture::new(READ_RETRY_MS).await;
+                if self.alive() {
+                    self.read();
+                }
             }
         });
     }
@@ -479,23 +577,48 @@ struct Subscription {
     refresh: u64,
 }
 fn desired(ui: Ui) -> Subscription {
-    let guild = ui.server.with_untracked(|s| s.as_ref().map(|s| s.guild.id));
+    untrack(|| track_desired(ui))
+}
+/// [`desired`], tracking every signal it depends on.
+fn track_desired(ui: Ui) -> Subscription {
+    ui.chat_epoch.track();
+    let guild = ui.server.with(|s| s.as_ref().map(|s| s.guild.id));
     let chat = ui
         .active_chat
-        .get_untracked()
+        .get()
         .filter(|c| c.alive() && Some(c.guild) == guild);
     Subscription {
         guild,
         channel: chat.map(|c| c.channel),
         epoch: chat.map_or(0, |c| c.epoch),
-        refresh: chat.map_or(0, |c| c.refresh.get_untracked()),
+        refresh: chat.map_or(0, |c| c.refresh.get()),
     }
+}
+/// Whether an unsent keystroke waits in the open channel (tracked).
+fn track_typing(ui: Ui) -> bool {
+    ui.active_chat
+        .get()
+        .is_some_and(|c| c.alive() && c.typing.get())
 }
 
 #[component]
 pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
     let abort = StoredValue::new(None::<AbortHandle>);
     let mouse = thread::track_mouse();
+    // The writer sleeps until a selection, a keystroke or a browser event.
+    let wake = StoredValue::new_local(Wake::default());
+    Effect::new(move |_| {
+        track_desired(ui);
+        track_typing(ui);
+        wake.with_value(Wake::notify);
+    });
+    on_attention(move || {
+        // Returning to a visible conversation acknowledges what arrived.
+        if let Some(chat) = ui.active_chat.get_untracked().filter(|c| c.alive()) {
+            chat.read();
+        }
+        wake.with_value(Wake::notify);
+    });
     on_cleanup(move || {
         mouse.remove();
         if let Some(abort) = abort.get_value() {
@@ -516,6 +639,7 @@ pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
         };
         let (handle, registration) = AbortHandle::new_pair();
         abort.set_value(Some(handle));
+        let wake = wake.get_value();
         leptos::task::spawn_local(async move {
             let _ = Abortable::new(
                 async move {
@@ -531,7 +655,7 @@ pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
                         ui.socket_status.set(ConnectionStatus::Connecting);
                         let started = js_sys::Date::now();
                         let restart = std::cell::Cell::new(None::<u64>);
-                        let error = connected(ui, &token, &restart)
+                        let error = connected(ui, &token, &restart, &wake)
                             .await
                             .err()
                             .unwrap_or_else(|| "Disconnected".into());
@@ -590,6 +714,7 @@ async fn connected(
     ui: Ui,
     token: &str,
     restart: &std::cell::Cell<Option<u64>>,
+    wake: &Wake,
 ) -> Result<(), String> {
     use std::{cell::Cell, rc::Rc};
     let base = crate::account_client::socket_base();
@@ -631,6 +756,7 @@ async fn connected(
             match frame.event {
                 ServerEvent::Authenticated {} => {
                     authenticated.set(true);
+                    wake.notify();
                     ui.socket_status.set(ConnectionStatus::Connected);
                 }
                 ServerEvent::Pong {} => {}
@@ -745,67 +871,67 @@ async fn connected(
         }
     };
     let writer = async {
-        let mut count = 0_u32;
+        let mut outbox = ChatOutbox::new(now());
         let mut serial = 0;
         loop {
-            // Local scheduling only: no network request unless a subscription,
-            // typing state, read position or heartbeat actually needs sending.
-            gloo_timers::future::TimeoutFuture::new(100).await;
             if !window().navigator().on_line() {
                 return Err("Offline".to_string());
             }
             if !authenticated.get() {
+                wake.wait(PING_MS).await;
                 continue;
             }
-            count = count.wrapping_add(1);
             let wanted = desired(ui);
-            let event = if sent.get().is_none_or(|(_, sub)| sub != wanted) {
-                serial += 1;
-                sent.set(Some((serial, wanted)));
-                ui.unread.set(vec![]);
-                ui.voice_roster.set(vec![]);
-                // The list is guild-wide: keep it while switching channels in a guild.
-                if ui.members.guild() != wanted.guild {
-                    ui.members.clear();
+            let typing = untrack(|| track_typing(ui)) && wanted.channel.is_some();
+            let frame = match outbox.next(now(), wanted, wanted.guild.is_none(), typing) {
+                Step::Send(frame) => frame,
+                Step::Wait(ms) => {
+                    wake.wait(ms).await;
+                    continue;
                 }
-                Some(ClientEvent::Subscribe {
-                    subscription: serial,
-                    guild_id: wanted.guild,
-                    channel_id: wanted.channel,
-                    voice_roster: true,
-                    members: wanted.guild.is_some(),
-                })
-            } else if count.is_multiple_of(100) {
-                Some(ClientEvent::Ping {})
-            } else if count.is_multiple_of(10)
-                && ui
-                    .active_chat
-                    .get_untracked()
-                    .is_some_and(|c| Some(c.channel) == wanted.channel && c.typing.get_untracked())
-            {
-                if let Some(chat) = ui.active_chat.get_untracked() {
-                    chat.typing.set(false);
-                }
-                Some(ClientEvent::Typing { active: true })
-            } else {
-                None
             };
-            if count.is_multiple_of(10)
-                && let Some(chat) = ui.active_chat.get_untracked()
-            {
-                chat.read();
-            }
-            if let Some(event) = event
-                && sink
-                    .send(Message::Text(
-                        serde_json::to_string(&ClientFrame {
-                            version: SOCKET_VERSION,
-                            event,
-                        })
-                        .map_err(|_| crate::i18n::t("Invalid socket request"))?,
-                    ))
-                    .await
-                    .is_err()
+            let event = match frame {
+                ChatFrame::Subscribe => {
+                    serial += 1;
+                    sent.set(Some((serial, wanted)));
+                    ui.unread.set(vec![]);
+                    ui.voice_roster.set(vec![]);
+                    // The list is guild-wide: keep it while switching channels in a guild.
+                    if ui.members.guild() != wanted.guild {
+                        ui.members.clear();
+                    }
+                    ClientEvent::Subscribe {
+                        subscription: serial,
+                        guild_id: wanted.guild,
+                        channel_id: wanted.channel,
+                        voice_roster: true,
+                        members: wanted.guild.is_some(),
+                    }
+                }
+                ChatFrame::Typing => {
+                    if let Some(chat) = ui.active_chat.get_untracked() {
+                        chat.typing.set(false);
+                    }
+                    ClientEvent::Typing { active: true }
+                }
+                ChatFrame::Ping => {
+                    // Focus events normally cover this; never miss it for long.
+                    if let Some(chat) = ui.active_chat.get_untracked() {
+                        chat.read();
+                    }
+                    ClientEvent::Ping {}
+                }
+            };
+            if sink
+                .send(Message::Text(
+                    serde_json::to_string(&ClientFrame {
+                        version: SOCKET_VERSION,
+                        event,
+                    })
+                    .map_err(|_| crate::i18n::t("Invalid socket request"))?,
+                ))
+                .await
+                .is_err()
             {
                 return Err("Connection interrupted".to_string());
             }
@@ -868,6 +994,9 @@ fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a failed read acknowledgement waits before it is sent again.
+const READ_RETRY_MS: u32 = 1000;
+
 /// Observers and callbacks are disposed with the keyed row/effect that owns them.
 fn observe_size(element: &web_sys::Element, callback: impl FnMut() + 'static) {
     let callback = Closure::<dyn FnMut()>::new(callback);
@@ -879,39 +1008,19 @@ fn observe_size(element: &web_sys::Element, callback: impl FnMut() + 'static) {
 }
 
 #[component]
-fn MessageRow(
-    chat: Chat,
-    id: MessageId,
-    message: ArcRwSignal<ChatMessage>,
-    composer: Composer,
-) -> impl IntoView {
-    // This arena handle belongs to the keyed row, not the chat panel. The cache
-    // retains only the Arc; evicted rows release their state.
+fn MessageRow(chat: Chat, id: MessageId, row: Row, composer: Composer) -> impl IntoView {
+    // These arena handles belong to the keyed row, not the chat panel. The cache
+    // retains only the Arcs; evicted rows release their state.
+    let Row {
+        message,
+        follows,
+        near,
+    } = row;
     let message = RwSignal::from(message);
-    let divider = Signal::derive(move || chat.first_unread.get() == Some(id));
-    // Follow-ups from the same author share the previous row's header. The
-    // cache lookup is O(log n).
-    let grouped = Memo::new(move |_| {
-        if divider.get() || message.with(|m| m.reply.is_some()) {
-            return false;
-        }
-        let Some(previous) = chat
-            .messages
-            .with(|cache| cache.previous(id).map(|(_, row)| row.clone()))
-        else {
-            return false;
-        };
-        previous.with(|p| {
-            message.with(|m| {
-                thiscord_frontend::chat_history::groups_with(
-                    p.author_id,
-                    p.created_at,
-                    m.author_id,
-                    m.created_at,
-                )
-            })
-        })
-    });
+    let divider = Memo::new(move |_| chat.first_unread.get() == Some(id));
+    // Follow-ups from the same author share the previous row's header.
+    let grouped =
+        Memo::new(move |_| follows.get() && !divider.get() && message.with(|m| m.reply.is_none()));
     // The member list keeps names and colours current (nicknames, role edits)
     // without reloading history; messages carry the name at delivery time.
     let identity = Memo::new(move |_| {
@@ -936,20 +1045,23 @@ fn MessageRow(
             color=Signal::derive(move || identity.with(|i| i.as_ref().and_then(|i| super::members::name_color(i.color))))
             avatar=Signal::derive(move || message.with(|m| m.author_avatar_id))
             author=Signal::derive(move || message.with(|m| m.author_id.map(|id| id.to_string())))
-            created_at=Signal::derive(move || message.with(|m| m.created_at))
-            mentioned
+            created_at=message.with_untracked(|m| m.created_at)
+            mentioned watch=chat
             highlighted=Signal::derive(move || chat.highlight.get() == Some(id))
             editing=Signal::derive(move || composer.editing.get() == Some(id))>
-            <rich::Reply chat message/>
+            // A message never becomes a reply, or gains attachments, later.
+            {message.with_untracked(|m| m.reply.is_some()).then(|| view! {<rich::Reply chat message/>})}
             <MessageText thread=chat.thread id
                 content=Signal::derive(move || message.with(|m| m.content.clone()))
                 deleted=Signal::derive(move || message.with(|m| m.deleted))
                 edited_at=Signal::derive(move || message.with(|m| m.edited_at))
-                created_at=Signal::derive(move || message.with(|m| m.created_at))/>
-            <Show when=move || message.with(|m| !m.deleted)>
-                <Attachments thread=chat.thread message=id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
-                <rich::Actions chat message composer/>
-            </Show>
+                created_at=message.with_untracked(|m| m.created_at)/>
+            {message.with_untracked(|m| !m.attachments.is_empty()).then(|| view! {
+                <Show when=move || message.with(|m| !m.deleted)>
+                    <Attachments thread=chat.thread message=id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
+                </Show>
+            })}
+            <rich::Actions chat message composer near/>
         </MessageFrame>
     }
 }
@@ -1037,6 +1149,7 @@ pub(super) fn ChatPanel(
         online: RwSignal::new(vec![]),
         permissions,
         rows: NodeRef::new(),
+        row_observer: StoredValue::new_local(None),
         programmatic_top: RwSignal::new(None),
         keep: RwSignal::new(None),
         reveal: RwSignal::new(None),
@@ -1078,7 +1191,10 @@ pub(super) fn ChatPanel(
         } else if !searching && was_searching == Some(true) {
             list_hidden.set(false);
             // Settle once the list is displayed again.
-            request_animation_frame(move || chat.settle());
+            request_animation_frame(move || {
+                chat.settle();
+                chat.read();
+            });
         }
         searching
     });
@@ -1103,6 +1219,11 @@ pub(super) fn ChatPanel(
             }
         });
     }
+    on_cleanup(move || {
+        if let Some((observer, _)) = chat.row_observer.try_update_value(Option::take).flatten() {
+            observer.disconnect();
+        }
+    });
     ui.active_chat.set(Some(chat));
     Effect::new(move |_| {
         if chat.ready.get()
@@ -1181,11 +1302,12 @@ pub(super) fn ChatPanel(
                 <ul node_ref=chat.rows aria-label=move || crate::i18n::t("Message history")>
                     <For
                         each=move || {
-                            let generation = chat.rows_generation.get();
+                            // Row labels are fixed text: a new language remounts them.
+                            let generation = (chat.rows_generation.get(), crate::i18n::language());
                             chat.messages.with(|cache| cache.ordered().map(|(id, row)| (generation, id, row.clone())).collect::<Vec<_>>())
                         }
                         key=|(generation, id, _)| (*generation, *id)
-                        children=move |(_, id, message)| view! { <MessageRow chat id message composer/> }
+                        children=move |(_, id, row)| view! { <MessageRow chat id row composer/> }
                     />
                 </ul>
                 <PendingRows room=Room::Channel(chat) node=pending_rows/>

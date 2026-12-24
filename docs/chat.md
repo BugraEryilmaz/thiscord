@@ -71,9 +71,11 @@ cache, and the list renders all of them as keyed reactive rows. It is not
 virtualized. A virtual window (spacers, height estimates, measured rows and
 custom anchors) was removed after repeated scroll bugs. In the desktop WebView
 with 500 resident messages, a full list scrolled as smoothly as the window
-(p95 frame 10 ms either way), at a memory cost (about 29,000 DOM nodes and
-58 MB WASM memory versus 1,200 and 15–23 MB) that only paging back nine times
-reaches. Scroll anchoring is the browser's (`overflow-anchor`): the message being
+(p95 frame 10 ms either way), at a memory cost that only paging back nine times
+reaches ([client performance](client-performance.md) has current numbers). Each
+row holds only what it shows: its action toolbar mounts when an
+IntersectionObserver reports the row within half a list height of the view and
+unmounts when it leaves, and a menu's panel exists only while it is open. Scroll anchoring is the browser's (`overflow-anchor`): the message being
 read stays in place when content above it changes. The app adds three rules,
 applied synchronously from ResizeObservers on the list and its rows, so they
 land in the same frame as the layout change: follow the live edge while at the
@@ -94,7 +96,9 @@ content below it, so anything wrapping row content, such as the spoiler cover,
 must keep the reserved box: chat cards give their cover the card's width.
 Jump to latest overlays the list instead of resizing it.
 Edits update existing row state.
-Following live chat evicts the oldest rows and preserves a cursor to reload them.
+Following live chat evicts the oldest rows, 50 at a time once 500 are resident (a
+removal at the top makes the browser lay out the list again, so not once per
+message), and preserves a cursor to reload them.
 Paging back evicts the newest rows; when a full window is being read, newer live
 messages also wait outside that window. Jump to latest obtains a fresh socket
 snapshot before acknowledging reads. Reconnect snapshots cancel stale history
@@ -423,6 +427,10 @@ also wake presence delivery; unchanged snapshots are not resent. Initial history
 and its event cursor are read under a shared channel lock that excludes channel writes. Reconnect subscribes again
 and reloads a fresh snapshot, recovering missed sends, edits and deletions.
 
+The client's writer sleeps until the selection, typing state or a deadline needs a
+frame (`frontend/src/outbox.rs`); it does not poll. A budget (8 frames at once, then
+one per 550 ms) keeps very fast channel switching below the server's limit of 30
+frames in ten seconds and always sends the last selection.
 Heartbeats use the socket every ten seconds; clients abandon silent connections
 after 25 seconds and reconnect with exponential backoff plus jitter (1-30 seconds).
 A planned server restart closes every chat socket with code 1012; sockets opened
