@@ -1,16 +1,61 @@
-//! Bounded UDP burst capacity for native media. Windows' default receive buffer
-//! can lose a 4K video batch on loopback before the WebRTC driver is scheduled.
+//! The runtime that drives the voice connection, and bounded UDP burst capacity
+//! for native media. Windows' default receive buffer can lose a 4K video batch
+//! on loopback before the WebRTC driver is scheduled.
 use std::{
     future::Future,
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use webrtc::runtime::{
     AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, Runtime,
 };
+
+const VOICE_WORKERS: usize = 2;
+
+/// Runs the voice connection: tasks spawned here, and everything WebRTC spawns
+/// from them, receive and send packets on workers in the audio worker's
+/// scheduling class. On the application's shared normal-priority runtime a game
+/// loading could hold back received speech until it was too late to play, while
+/// the audio worker itself kept running.
+pub fn voice() -> &'static tokio::runtime::Runtime {
+    static VOICE: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        let threads = AtomicUsize::new(0);
+        let (promoted, workers) = mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(VOICE_WORKERS)
+            .thread_name("thiscord-voice-media")
+            .on_thread_start(move || {
+                // Also called for `spawn_blocking` threads, which keep the
+                // normal class. The workers are the first threads: nothing can
+                // be spawned until the wait below has seen all of them.
+                if threads.fetch_add(1, Ordering::Relaxed) < VOICE_WORKERS {
+                    super::diagnostics::event(
+                        "voice_runtime_priority",
+                        match super::priority::promote_worker() {
+                            Ok(class) => serde_json::json!({"class":class}),
+                            Err(error) => serde_json::json!({"error":error}),
+                        },
+                    );
+                    let _ = promoted.send(());
+                }
+            })
+            .enable_all()
+            .build()
+            .expect("voice media runtime");
+        for _ in 0..VOICE_WORKERS {
+            let _ = workers.recv();
+        }
+        runtime
+    });
+    &VOICE
+}
 
 #[derive(Debug)]
 pub struct MediaRuntime(Arc<dyn Runtime>);
@@ -99,5 +144,84 @@ mod tests {
             received[usize::from(packet[0])] = true;
         }
         assert!(received.into_iter().all(|seen| seen));
+    }
+
+    fn priority() -> i32 {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: the pseudo handle always names the calling thread.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+    #[test]
+    fn voice_tasks_run_above_normal_priority_and_blocking_work_does_not() {
+        let (task, nested, blocking) = voice()
+            .block_on(voice().spawn(async {
+                (
+                    priority(),
+                    tokio::spawn(async { priority() }).await.unwrap(),
+                    tokio::task::spawn_blocking(priority).await.unwrap(),
+                )
+            }))
+            .unwrap();
+        assert!(task > 0 && nested > 0, "{task} {nested}");
+        assert_eq!(blocking, 0);
+    }
+
+    /// Worst lateness of 20 ms sleeps on `runtime`, as the report probe measures it.
+    fn worst_lateness(runtime: &tokio::runtime::Runtime, length: Duration) -> Duration {
+        let task = runtime.spawn(async move {
+            let started = std::time::Instant::now();
+            let mut worst = Duration::ZERO;
+            while started.elapsed() < length {
+                let before = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                worst = worst.max(before.elapsed() - Duration::from_millis(20));
+            }
+            worst
+        });
+        runtime.block_on(task).unwrap()
+    }
+    /// The reported fault: something busier than normal priority, such as a game
+    /// loading, holds the processor. Pins this whole process to one processor,
+    /// so it runs alone: `cargo test ... busy_processor -- --ignored`.
+    #[test]
+    #[ignore = "pins the test process to one processor"]
+    fn busy_processor_does_not_delay_the_voice_runtime() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, SetProcessAffinityMask, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        const BUSY: Duration = Duration::from_millis(400);
+        let shared = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(VOICE_WORKERS)
+            .enable_all()
+            .build()
+            .unwrap();
+        voice();
+        // SAFETY: pseudo handles of this process and thread; mask of processor 0.
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), 1) }.unwrap();
+        let load = std::thread::spawn(|| {
+            // SAFETY: only changes the calling thread's priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }.unwrap();
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                let started = std::time::Instant::now();
+                while started.elapsed() < BUSY {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let length = Duration::from_millis(2000);
+        let before = worst_lateness(&shared, length);
+        let after = worst_lateness(voice(), length);
+        load.join().unwrap();
+        eprintln!("worst lateness: shared runtime {before:?}, voice runtime {after:?}");
+        assert!(
+            before > Duration::from_millis(100),
+            "no starvation: {before:?}"
+        );
+        assert!(
+            after < Duration::from_millis(60),
+            "voice was delayed: {after:?}"
+        );
     }
 }

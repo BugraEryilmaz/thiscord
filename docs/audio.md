@@ -411,6 +411,16 @@ ends, and every packet of the batch shares one arrival-age clock read. The worke
 and user-interactive QoS on macOS; it is deliberately not realtime because it also
 opens devices and prepares models. `worker_priority` in diagnostics records the result.
 
+The voice connection (signaling, WebRTC transport, packet receive and send) runs on
+its own two-worker runtime, `audio::media_runtime::voice()`, whose workers join the
+same class; `voice_runtime_priority` records the result. On the application's shared
+normal-priority runtime, a game loading could hold packets for several hundred
+milliseconds, so received speech passed its 200 ms age limit although the audio
+worker kept running. Its `spawn_blocking` threads keep normal priority. This does not
+help when the whole process is stopped, for example while Windows pages memory.
+The ignored Windows test `busy_processor_does_not_delay_the_voice_runtime`
+reproduces the delay on one processor and must run alone.
+
 Native audio startup wakes immediately when the media connection becomes ready;
 it does not wait for the next 500 ms maintenance tick. The WebView polls voice
 state independently of audio-worker status/settings, so slow audio initialization

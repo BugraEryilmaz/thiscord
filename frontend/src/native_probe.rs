@@ -133,7 +133,7 @@ pub fn start(stun: Option<String>) -> Probe {
     );
     // The runtime that drives the WebRTC transport: its timers are the point.
     let runtime = shared.clone();
-    tauri::async_runtime::spawn(async move {
+    thiscord_frontend::audio::media_runtime::voice().spawn(async move {
         while !runtime.stopped() {
             let before = Instant::now();
             tokio::time::sleep(SLEEP).await;
