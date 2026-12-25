@@ -21,7 +21,7 @@ scripts/client-bench-backend.sh frontend/dist-app
 python scripts/client-bench.py http://localhost:3910 --out results
 ```
 
-It takes about nine minutes, prints every metric with its budget and exits 1 when a
+It takes six to ten minutes, prints every metric with its budget and exits 1 when a
 budget is exceeded or a behaviour check fails. `--groups live,idle` limits it and
 `--table DIR DIR` compares saved runs. Backends listen on four ports, each with its own
 copy of the fixture, so groups that write do not disturb the others; restarting the
@@ -93,51 +93,60 @@ What CI does enforce:
 ## Results
 
 Chrome, i7-13700K, no throttling unless noted; Before is client 0.1.71,
-Now the median of three complete runs. Both columns were measured with the processor at
-its base clock (`calibration_ms` about 440); boosted, times are roughly half.
+Now the median of four complete runs of 0.1.73. Both columns were measured
+with the same script while the computer was in use (`others_percent` up to 61 %).
+Three of the four runs kept every limit. In the busiest one the p95 of server switches
+was 242 ms in each of its three measurements; two hundred further switches took 19 to
+86 ms. A server switch also waits for the server's permissions, whose lateness is not
+left out.
 
 | | Before | Now |
 | --- | ---: | ---: |
-| First visit: transferred, sockets included | 20,523 KB | 2,123 KB |
-| First visit: messages painted | 396 ms | 178 ms |
-| First visit, slow: first paint | 8,128 ms | 226 ms |
-| First visit, slow: messages painted | 9,509 ms | 1,647 ms |
+| First visit: transferred, sockets included | 20,523 KB | 2,133 KB |
+| First visit: messages painted | 294 ms | 140 ms |
+| First visit, slow: first paint | 8,064 ms | 248 ms |
+| First visit, slow: messages painted | 9,660 ms | 2,060 ms |
 | Repeat visit: transferred, sockets included | 367 KB | 40 KB |
-| Repeat visit: messages painted | 334 ms | 148 ms |
-| Repeat visit, slow: messages painted | 4,139 ms | 920 ms |
-| Channel switch, median | 189 ms | 46 ms |
-| Channel switch, p95 | 240 ms | 56 ms |
-| Back to a recent channel, median | 193 ms | 30 ms |
-| Back to a recent channel, slow link | 173 ms | 30 ms |
-| Server switch, median | 179 ms | 48 ms |
-| Conversation switch, median | 88 ms | 43 ms |
-| Older page, median | 185 ms | 63 ms |
-| Incoming message in a full list: task | 132 ms | 11 ms |
-| Incoming message in a full list: script | 22.9 ms | 2.7 ms |
-| Private message: task | 43 ms | 11 ms |
-| Private message: received | 58.0 KB | 1.7 KB |
-| Presence change: task | 47 ms | 13 ms |
-| Keystroke to paint, p95 | 12 ms | 12 ms |
-| Scroll frame, p95 (full list) | 25.1 ms | 16.7 ms |
-| Scroll script per frame | 8.5 ms | 0.2 ms |
-| DOM nodes, newly opened channel | 13,758 | 8,579 |
-| DOM nodes, 500 rows | 69,378 | 25,504 |
-| Event listeners, 500 rows | 14,586 | 1,470 |
-| WASM memory, 500 rows | 82 MB | 34 MB |
+| Repeat visit: messages painted | 258 ms | 112 ms |
+| Repeat visit, slow: messages painted | 2,092 ms | 1,258 ms |
+| Channel switch, median | 81 ms | 32 ms |
+| Channel switch, p95 | 140 ms | 42 ms |
+| Browsing three channels a second, p95 | 139 ms | 37 ms |
+| Back to a recent channel, median | 78 ms | 11 ms |
+| Back to a recent channel, slow link | 190 ms | 11 ms |
+| Server switch, median | 183 ms | 28 ms |
+| Conversation switch, median | 87 ms | 31 ms |
+| Older page, median | 92 ms | 42 ms |
+| Incoming message in a full list: task | 65 ms | 6 ms |
+| Incoming message in a full list: script | 12.7 ms | 1.8 ms |
+| Private message: task | 21 ms | 7 ms |
+| Private message: received | 56.5 KB | 1.4 KB |
+| Presence change: task | 23 ms | 7 ms |
+| Keystroke to paint, median | 5.8 ms | 3.0 ms |
+| Keystroke to paint, p95 beyond an empty field's | 1.7 ms | 0.8 ms |
+| Scroll frame: main thread, p95 | 10.7 ms | 2.9 ms |
+| Scroll script per frame | 4.1 ms | 0.1 ms |
+| DOM nodes, newly opened channel | 13,758 | 5,805 |
+| DOM nodes in closed dialogs | 1,647 | 523 |
+| DOM nodes, 500 rows | 69,378 | 22,730 |
+| Event listeners, 500 rows | 14,589 | 1,115 |
+| WASM memory, 500 rows | 82 MB | 32 MB |
 | DOM nodes left by 24 more switches | 0 | 0 |
-| WASM memory growth over 24 more switches | 4.1 MB | 0.2 MB |
-| Idle: timer callbacks per second | 24.6 | 0.2 |
-| Idle: main thread per second | 4.4 ms | 0.8 ms |
-| Hidden: main thread per second | 1.8 ms | 0.1 ms |
+| WASM memory growth over 24 more switches | 4.2 MB | 0.4 MB |
+| Idle: timer callbacks per second | 24.4 | 0.2 |
+| Idle: main thread per second | 1.8 ms | 0.5 ms |
+| Hidden: main thread per second | 1.3 ms | 0.1 ms |
 | Idle private conversation: received per minute | 147.4 KB | 0.6 KB |
-| Voice, quiet: delay, median / worst | 81 / 91 ms | 81 / 81 ms |
+| Voice, quiet: delay, median / worst | 80 / 80 ms | 80 / 80 ms |
 | Voice, page stalled before each word: speech heard | 0 % | 100 % |
-| Voice, page stalled before each word: delay, median / worst | — | 81 / 81 ms |
-| Voice, page stalled most of the time: speech heard | 67 % | 100 % |
-| Voice, page stalled most of the time: delay, median / worst | 94 / 178 ms | 70 / 71 ms |
-| Voice, listener stalled, messages pouring in: delay, median / worst | 80 / 89 ms | 80 / 81 ms |
+| Voice, page stalled before each word: delay, median / worst | — | 80 / 80 ms |
+| Voice, page stalled most of the time: speech heard | 80 % | 100 % |
+| Voice, page stalled most of the time: delay, median / worst | 76 / 230 ms | 70 / 72 ms |
+| Voice, listener stalled, messages pouring in: delay, median / worst | 71 / 81 ms | 70 / 71 ms |
+| Voice, after both connections were interrupted: speech heard | 0 % | 100 % |
+| Voice, after both connections were interrupted: delay, median / worst | — | 40 / 40 ms |
 | Voice, busy processors: speech heard | 100 % | 100 % |
-| Voice, busy processors: delay, median / worst | 68 / 98 ms | 72 / 81 ms |
+| Voice, busy processors: delay, median / worst | 81 / 171 ms | 75 / 105 ms |
 
 Task, script and
 style times are Chrome's main-thread totals divided by the number of actions. The WASM
