@@ -103,7 +103,13 @@ impl Intake {
             // sender's clock stood still, as shared sound does while there is none.
             // This also absorbs clocks that run at slightly different speeds.
             if spacing < WAITED.as_micros() as i64 {
-                clock.waited -= clock.waited / 16;
+                // Slower while much waited: a faltering queue must not be forgotten.
+                let share = if clock.waited > WAITED.as_micros() as i64 {
+                    32
+                } else {
+                    16
+                };
+                clock.waited -= clock.waited / share;
             }
             clock.even = if spacing < spoken * 2 {
                 clock.even.saturating_add(1)
@@ -181,7 +187,7 @@ mod tests {
     #[test]
     fn a_queue_that_empties_unevenly_is_still_left_out() {
         // The connection returns, falters for 100 ms and then delivers the rest.
-        for (seconds, first, rest) in [(8, 50, 340), (3, 0, 140)] {
+        for (seconds, first, rest) in [(8, 50, 340), (8, 0, 390), (3, 0, 140)] {
             let mut sender = Sender::new(MediaKind::Microphone);
             sender.send(200, 20);
             sender.now += Duration::from_secs(seconds);
