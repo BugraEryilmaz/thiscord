@@ -201,7 +201,7 @@ pub(super) fn RoleBadge(role: MemberRole) -> impl IntoView {
     view! {
         <span class="member-badge member-role-badge" title=title>
             {role.color.map(|color| view! {<span class="role-dot" style:background-color=color.hex() aria-hidden="true"></span>})}
-            <span class="truncate">{role.name}</span>
+            <span class="truncate" prop:textContent=role.name></span>
         </span>
     }
 }
@@ -311,12 +311,15 @@ fn Row(
                 </span>
                 <span class="min-w-0 flex-1">
                     <span class="flex min-w-0 items-center gap-1">
-                        <span class="truncate text-sm font-medium" style:color=move || name_color(color)>{name}</span>
-                        {badge.map(|role| view! {<RoleBadge role/>})}
-                        {member.owner.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Owner")}</span>})}
-                        {member.bot.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Bot")}</span>})}
+                        <span class="truncate text-sm font-medium" style:color=move || name_color(color) prop:textContent=name></span>
+                        // One list: every absent item of a view leaves a marker in the page.
+                        {[
+                            badge.map(|role| view! {<RoleBadge role/>}.into_any()),
+                            member.owner.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Owner")}</span>}.into_any()),
+                            member.bot.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Bot")}</span>}.into_any()),
+                        ].into_iter().flatten().collect_view()}
                     </span>
-                    {status.map(|status| view! {<span class="block truncate text-xs text-white/60">{status}</span>})}
+                    {status.map(|status| view! {<span class="block truncate text-xs text-white/60" prop:textContent=status></span>})}
                 </span>
             </button>
         </li>
@@ -362,16 +365,23 @@ fn Group(
 /// narrow ones show it as an overlay drawer with a backdrop.
 #[component]
 pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
-    // Rows exist down to two window heights below the top of the view; blank space
-    // of their size stands for the rest, so the scrollbar is right.
+    // Rows exist down to one window height below the view, blank space of their size
+    // stands for the rest so that the scrollbar is right, and scrolling back up
+    // removes them again.
     let budget = RwSignal::new(FIRST_ROWS);
     let scroller = NodeRef::<leptos::html::Div>::new();
     let grow = move || {
         if let Some(view) = scroller.get_untracked() {
             let reach = f64::from(view.scroll_top()) + 2.0 * f64::from(view.client_height());
             let needed = (reach / ROW_HEIGHT).ceil() as usize;
-            if needed > budget.get_untracked() {
-                budget.set(needed);
+            let rows = budget.get_untracked();
+            // Never the row in use, nor for a few pixels back and forth.
+            let shrink = needed.max(FIRST_ROWS) + FIRST_ROWS < rows
+                && document()
+                    .active_element()
+                    .is_none_or(|focused| !view.contains(Some(&focused)));
+            if needed > rows || shrink {
+                budget.set(needed.max(FIRST_ROWS));
             }
         }
     };

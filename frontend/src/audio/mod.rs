@@ -44,6 +44,7 @@ pub mod reconnect;
 mod recording;
 mod recovery;
 mod selection;
+pub mod statistics;
 pub mod transmit;
 pub mod transport;
 pub mod voice_control;

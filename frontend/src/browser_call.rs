@@ -522,6 +522,12 @@ pub fn gate_step() -> Vec<f32> {
 pub fn gate_sense(threshold: f32) -> f32 {
     0.5 / threshold.clamp(0.001, 1.0)
 }
+/// Low-pass filter between the gate's decision and its gain: 90% open after 3 ms and
+/// closed as softly. The resonance (in decibels, as the filter takes it) is critically
+/// damped, so the gain never overshoots.
+pub const GATE_RAMP_HZ: f32 = 200.0;
+pub const GATE_RAMP_Q_DB: f32 = -6.0206;
+
 /// Delays, in samples, of the ladder that holds the gate open: every rung adds a
 /// copy of its input delayed by no more than the input's own length, so one loud
 /// sample grows into `ACTIVATION_HOLD_MS` without a gap.
@@ -930,6 +936,29 @@ mod tests {
         };
         assert_ne!(volume_key(&target), volume_key(&shared));
         assert!(volume_key(&shared).ends_with(":1"));
+    }
+
+    #[test]
+    fn the_gate_opens_and_closes_in_a_few_milliseconds_without_a_jump() {
+        // The lowpass biquad every browser computes (Web Audio, 1.13).
+        let w0 = std::f64::consts::TAU * f64::from(GATE_RAMP_HZ) / 48_000.0;
+        let alpha = w0.sin() / 2.0 / 10_f64.powf(f64::from(GATE_RAMP_Q_DB) / 20.0);
+        let a0 = 1.0 + alpha;
+        let (b0, b1) = ((1.0 - w0.cos()) / 2.0 / a0, (1.0 - w0.cos()) / a0);
+        let (a1, a2) = (-2.0 * w0.cos() / a0, (1.0 - alpha) / a0);
+        let decision = |i: usize| f64::from(u8::from((480..4_800).contains(&i)));
+        let mut gain = vec![0.0_f64; 9_600];
+        for i in 2..gain.len() {
+            gain[i] = b0 * (decision(i) + decision(i - 2)) + b1 * decision(i - 1)
+                - a1 * gain[i - 1]
+                - a2 * gain[i - 2];
+        }
+        assert!(gain[480 + 144] >= 0.85, "open 3 ms later: {}", gain[624]);
+        assert!(gain[480 + 288] >= 0.99);
+        assert!(gain[4_800 + 288] <= 0.01);
+        assert!(gain.iter().all(|gain| (-0.001..=1.001).contains(gain)));
+        let steepest = gain.windows(2).map(|w| (w[1] - w[0]).abs());
+        assert!(steepest.fold(0.0, f64::max) < 0.02);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use std::collections::HashSet;
 use thiscord_frontend::chat_history::{Merge, MessageCache};
+use thiscord_frontend::live_edge::Mover;
 use thiscord_frontend::outbox::{ChatFrame, ChatOutbox, Step};
 use thiscord_frontend::recent::Recent;
 use thiscord_frontend::rich_chat::{RichChat, SnapshotStatus};
@@ -31,8 +32,8 @@ mod thread;
 pub(super) use attachments::DownloadHost;
 pub(super) use attachments::{Permit as AttachmentPermit, transfer as attachment_transfer};
 pub(super) use thread::{
-    Attachments, Composer, ComposerBox, FirstRows, MessageFrame, MessageText, PendingRows, Room,
-    RowWatch, StatusPill, Target, Thread,
+    Attachments, Composer, ComposerBox, FirstRows, Left, MessageFrame, MessageText, PendingRows,
+    Room, RowWatch, StatusPill, Target, Thread,
 };
 
 /// What a channel showed when it closed: its newest messages and the page before.
@@ -83,8 +84,8 @@ pub(super) struct Chat {
     permissions: RwSignal<Permissions>,
     rows: NodeRef<leptos::html::Ul>,
     watch: RowWatch,
-    /// The last scroll offset the app wrote, to tell its writes from the user's.
-    programmatic_top: RwSignal<Option<i32>>,
+    /// Where the app left the list, to tell its and the browser's moves from the user's.
+    left: Left,
     /// The row being read, kept in place while content above it changes.
     keep: RwSignal<Option<Keep>>,
     /// A message to center once its row is in the list (jumps).
@@ -97,6 +98,8 @@ pub(super) struct Chat {
     /// the same IDs remount with the new row signals. Part of the row keys.
     rows_generation: RwSignal<u64>,
     history_loading: RwSignal<bool>,
+    /// The last older page did not arrive: wait for the button, not the scroll.
+    older_failed: RwSignal<bool>,
     ready: RwSignal<bool>,
     /// Showing the rows from the last visit until the server sends the current page.
     remembered: RwSignal<bool>,
@@ -172,7 +175,10 @@ impl Chat {
     // and center a jump target.
     fn write_top(self, node: &web_sys::HtmlElement, top: f64) {
         node.set_scroll_top(top.round() as i32);
-        self.programmatic_top.set(Some(node.scroll_top()));
+        self.left.here(node, self.row_list());
+    }
+    fn row_list(self) -> Option<web_sys::Element> {
+        self.rows.get_untracked().map(JsCast::unchecked_into)
     }
     fn row(self, id: &str) -> Option<web_sys::Element> {
         self.rows
@@ -239,7 +245,7 @@ impl Chat {
                 // The browser may have moved here itself, anchoring to a row while
                 // others appeared above. Its scroll event comes later, perhaps after
                 // a new message: that is not the user leaving the live edge.
-                self.programmatic_top.set(Some(node.scroll_top()));
+                self.left.here(&node, self.row_list());
             }
         } else if let Some(keep) = self.keep.get_untracked()
             && let Some(row) = self.row(&keep.id)
@@ -252,23 +258,44 @@ impl Chat {
     }
     fn scrolled(self) {
         self.scrolls.update(|n| *n += 1);
+        self.watch.moved();
         if self.searching.get_untracked() {
             return;
         }
+        let Some(node) = self.list.get_untracked() else {
+            return;
+        };
+        match self.left.mover(&node, self.bottom.get_untracked()) {
+            Mover::App => {}
+            // More may have been added since it moved the list.
+            Mover::Browser => self.settle(),
+            Mover::User => {
+                // The browser anchors from here. Allow pixel rounding, but do not
+                // pull a deliberate small scroll back to the live edge when rows or
+                // the composer resize.
+                let bottom = node.scroll_height() - node.scroll_top() - node.client_height() <= 2;
+                if bottom {
+                    self.left.here(&node, self.row_list());
+                } else {
+                    self.left.forget();
+                }
+                set_changed(self.keep, None);
+                set_changed(self.reveal, None);
+                set_changed(self.bottom, bottom);
+                self.read();
+                self.read_back();
+            }
+        }
+    }
+    /// Reading back continues without a stop at each page: requests the next one
+    /// before the oldest message is reached.
+    fn read_back(self) {
         if let Some(node) = self.list.get_untracked()
-            && self.programmatic_top.get_untracked() != Some(node.scroll_top())
+            && node.scroll_top() < node.client_height()
+            && !self.bottom.get_untracked()
+            && !self.older_failed.get_untracked()
         {
-            // The user scrolled: the browser anchors from here.
-            set_changed(self.programmatic_top, None);
-            set_changed(self.keep, None);
-            set_changed(self.reveal, None);
-            // Allow pixel rounding, but do not pull a deliberate small scroll
-            // back to the live edge when rows or the composer resize.
-            set_changed(
-                self.bottom,
-                node.scroll_height() - node.scroll_top() - node.client_height() <= 2,
-            );
-            self.read();
+            self.load_older();
         }
     }
     fn merge_batch(self, messages: Vec<ChatMessage>, mode: Merge) {
@@ -426,6 +453,7 @@ impl Chat {
         self.history_generation
             .update(|generation| *generation += 1);
         self.history_loading.set(false);
+        self.older_failed.set(false);
         self.ready.set(false);
         self.remembered.set(false);
         self.messages.set(MessageCache::default());
@@ -482,6 +510,7 @@ impl Chat {
             .try_update(RichChat::begin_response)
             .expect("live chat state");
         self.history_loading.set(true);
+        self.older_failed.set(false);
         self.bottom.set(false);
         leptos::task::spawn_local(async move {
             let result = self
@@ -513,7 +542,10 @@ impl Chat {
                     self.messages.update_untracked(|m| m.older = history.older);
                     self.merge_batch(history.messages, Merge::Older);
                 }
-                Err(error) => self.fail(error),
+                Err(error) => {
+                    self.older_failed.set(true);
+                    self.fail(error);
+                }
                 _ => {}
             }
         });
@@ -993,6 +1025,12 @@ fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
                 chat.merge_batch(history.messages, Merge::Older);
             }
             chat.ready.set(true);
+            // Remembered messages can be scrolled before the server's arrive.
+            request_animation_frame(move || {
+                if chat.alive() {
+                    chat.read_back();
+                }
+            });
             chat.mark_first_unread();
             chat.load_pins();
             chat.set_status("Connected");
@@ -1044,7 +1082,7 @@ fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
 const READ_RETRY_MS: u32 = 1000;
 
 /// Observers and callbacks are disposed with the keyed row/effect that owns them.
-fn observe_size(element: &web_sys::Element, callback: impl FnMut() + 'static) {
+pub(super) fn observe_size(element: &web_sys::Element, callback: impl FnMut() + 'static) {
     let callback = Closure::<dyn FnMut()>::new(callback);
     if let Ok(observer) = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) {
         observer.observe(element);
@@ -1193,7 +1231,7 @@ pub(super) fn ChatPanel(
         permissions,
         rows: NodeRef::new(),
         watch: RowWatch::new(thread.list),
-        programmatic_top: RwSignal::new(None),
+        left: Left::new(thread.list),
         keep: RwSignal::new(None),
         reveal: RwSignal::new(None),
         scrolls: RwSignal::new(0),
@@ -1201,6 +1239,7 @@ pub(super) fn ChatPanel(
         history_generation: RwSignal::new(0),
         rows_generation: RwSignal::new(0),
         history_loading: RwSignal::new(false),
+        older_failed: RwSignal::new(false),
         ready: RwSignal::new(false),
         remembered: RwSignal::new(false),
         bottom: RwSignal::new(true),
@@ -1353,7 +1392,7 @@ pub(super) fn ChatPanel(
                 on:pointerover=move |e|chat.watch.reached(&e) on:focusin=move |e|chat.watch.reached(&e) on:focusout=move |e|chat.watch.focus_left(&e)>
                 <div class="h-10">
                     <Show when=move || chat.messages.with(|m| m.older.is_some())>
-                        <button class="text-sm text-brand underline" disabled=move || chat.history_loading.get()
+                        <button class="text-sm text-brand underline" disabled=move || chat.history_loading.get() || !chat.ready.get()
                             on:click=move |_| chat.load_older()>{move || crate::i18n::t("Load older messages")}</button>
                     </Show>
                 </div>

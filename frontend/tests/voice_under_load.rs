@@ -1,7 +1,9 @@
 //! A whole desktop call while other programs use every processor: virtual device
 //! callbacks, the audio worker (processing, Opus, jitter buffer, mixing) and the
-//! call's threads with two real encrypted peers. Windows only: the other systems
-//! offer no way to confine a process to busy processors here.
+//! call's threads with two real encrypted peers, together with what regularly shares
+//! state with them: connection statistics, the UI asking for status, roster changes.
+//! Windows only: the other systems offer no way to confine a process to busy
+//! processors here.
 #![cfg(all(target_os = "windows", feature = "voice-bot"))]
 
 use std::{
@@ -58,6 +60,14 @@ async fn carry(
 ) {
     let mut link = transport::loopback(1).await.unwrap();
     connected.send(()).unwrap();
+    for mut statistics in link.statistics(&connection) {
+        // The desktop shows them from an ordinary thread.
+        std::thread::spawn(move || {
+            while let Some(report) = statistics.reports.blocking_recv() {
+                std::hint::black_box(format!("{report:?}"));
+            }
+        });
+    }
     let mut clock = outgoing::RtpClock::default();
     let mut sent = HashMap::new();
     loop {
@@ -109,6 +119,7 @@ fn a_call_loses_nothing_while_other_programs_use_every_processor() {
     });
     let engine = AudioEngine::new();
     let connection = Connection::default();
+    let call = connection.clone();
     let control = engine.outgoing_control();
     control.disable_receive_protection();
     control.server_restrictions(false, false, true);
@@ -138,22 +149,34 @@ fn a_call_loses_nothing_while_other_programs_use_every_processor() {
         "muted":false,"deafened":false,"can_speak":true
     }))
     .unwrap();
-    engine
-        .notify_control(Command::Roster {
-            connection: connection.clone(),
-            members: vec![other],
-        })
-        .unwrap();
+    let roster = move |muted| Command::Roster {
+        connection: connection.clone(),
+        members: vec![Participant {
+            muted,
+            ..other.clone()
+        }],
+    };
+    engine.notify_control(roster(false)).unwrap();
 
     std::thread::sleep(Duration::from_secs(3));
     let before = metrics(&engine);
     delays.lock().unwrap().clear();
     let load = Load::start();
-    std::thread::sleep(Duration::from_secs(8));
+    let started = Instant::now();
+    for asked in 0.. {
+        if started.elapsed() >= Duration::from_secs(8) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        engine.command(Command::Peek).unwrap();
+        if asked % 10 == 0 {
+            engine.notify_control(roster(asked % 20 == 0)).unwrap();
+        }
+    }
     let during = metrics(&engine);
     drop(load);
     let mut delays = std::mem::take(&mut *delays.lock().unwrap());
-    connection.close();
+    call.close();
     engine.notify(Command::Stop);
 
     delays.sort();

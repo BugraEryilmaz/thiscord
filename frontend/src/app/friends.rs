@@ -1,6 +1,6 @@
 use super::chat::{
-    Attachments, Composer, ComposerBox, FirstRows, MessageFrame, MessageText, PendingRows, Room,
-    RowWatch, StatusPill, Target, Thread,
+    Attachments, Composer, ComposerBox, FirstRows, Left, MessageFrame, MessageText, PendingRows,
+    Room, RowWatch, StatusPill, Target, Thread,
 };
 use super::{
     Field, Ui,
@@ -14,6 +14,7 @@ use futures_util::{
 };
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
+use thiscord_frontend::live_edge::Mover;
 use thiscord_frontend::{
     outbox::{FriendsFrame, FriendsOutbox, Step},
     recent::Recent,
@@ -28,7 +29,10 @@ use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy)]
 pub(super) struct State {
+    /// Without history, so that a message notifies only the open conversation.
     pub snapshot: RwSignal<Snapshot>,
+    /// The selected conversation's page, as last delivered.
+    history: RwSignal<Page>,
     /// Friends by conversation, without history. Rows read this index instead of
     /// cloning and searching the whole snapshot.
     pub by_id: Memo<std::collections::HashMap<ConversationId, Friend>>,
@@ -58,11 +62,18 @@ pub(super) struct State {
     /// Whether the server still counts unread messages in `reading`.
     unconfirmed: StoredValue<bool>,
 }
+/// Which conversation and page a history belongs to.
+type Page = Option<(
+    ConversationId,
+    Option<thiscord_shared::pagination::PageCursor>,
+    History,
+)>;
 impl State {
     pub fn new() -> Self {
         let snapshot = RwSignal::<Snapshot>::new(Default::default());
         Self {
             snapshot,
+            history: RwSignal::new(None),
             by_id: Memo::new(move |_| {
                 snapshot.with(|s| {
                     s.friends
@@ -366,6 +377,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         }
         ui.friends.recent.update_value(Recent::clear);
         ui.friends.snapshot.set(Default::default());
+        ui.friends.history.set(None);
         ui.friends.before.set(None);
         ui.friends.typing_at.set(0.0);
         ui.friends.report_target.set(None);
@@ -537,8 +549,15 @@ fn show(ui: Ui, mut snapshot: Snapshot) {
     state.unconfirmed.set_value(unconfirmed);
     // The account's own status, set on this or another device.
     super::status::apply(ui, snapshot.own_status.clone());
-    // Servers without `CHANGES_QUERY` repeat unchanged snapshots.
+    let page = snapshot
+        .history
+        .take()
+        .zip(snapshot.conversation_id)
+        .map(|(history, id)| (id, snapshot.before.clone(), history));
+    // Most changes concern only one of the two, and servers without
+    // `CHANGES_QUERY` repeat unchanged snapshots.
     super::wake::set_changed(state.snapshot, snapshot);
+    super::wake::set_changed(state.history, page);
     follow_call(ui);
 }
 /// Joins the call this device started or accepted once the server lists it, and
@@ -711,7 +730,7 @@ pub(super) fn Home(ui: Ui) -> impl IntoView {
             <nav class="dm-sidebar hidden w-[var(--sidebar-width)] shrink-0 flex-col bg-sidebar lg:flex" aria-label=move || crate::i18n::t("Direct messages")
                 data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>
                 <div class="pane-header"><h2 class="pane-title flex-1">{move || crate::i18n::t("Home")}</h2></div>
-                <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-[var(--dock-height)] pt-3">
+                <div class="relative min-h-0 flex-1 overflow-y-auto px-3 pb-[var(--dock-height)] pt-3">
                 <button class="channel-item gap-3" class:channel-selected=move ||ui.friends.selected.get().is_none() aria-current=move ||ui.friends.selected.get().is_none().then_some("page") on:click=move |_|ui.friends.selected.set(None)><span class="channel-glyph"><Icon kind=Glyph::Friends/></span><span class="min-w-0 flex-1 truncate">{move || crate::i18n::t("Friends")}</span><CountBubble count=Signal::derive(move ||ui.friends.pending_count()) label="incoming requests"/></button>
                 <h3 class="sidebar-section-title flex items-center gap-2 px-2 pb-1.5 pt-4"><span class="min-w-0 flex-1 truncate">{move || crate::i18n::t("Direct messages")}</span><CountBubble count=Signal::derive(move ||ui.friends.unread_count()) label="unread messages"/>
                     <button type="button" class="sidebar-section-action" aria-label=move || crate::i18n::t("New group") data-tip=move || crate::i18n::t("New group") disabled=move ||!ui.friends.connected.get() on:click=move |_|super::groups::open_picker(ui,super::groups::Picker::Create {preselected:vec![]})><Icon kind=Glyph::Plus/></button></h3>
@@ -844,7 +863,7 @@ fn FriendList(ui: Ui, filter: RwSignal<&'static str>) -> impl IntoView {
                 .snapshot
                 .with(|s| !s.guild_invitations.is_empty())
     });
-    view! {<div class="friend-list h-full overflow-y-auto p-6" data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>
+    view! {<div class="friend-list relative h-full overflow-y-auto p-6" data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>
         <Show when=move ||filter.get()=="pending"><super::invites::PendingServers ui=ui/></Show>
         <Show when=move ||!groups.with(Vec::is_empty)>
             <p class="sidebar-section-title mb-3">{move ||format!("{} — {}",crate::i18n::t("Groups"),groups.with(Vec::len))}</p>
@@ -956,6 +975,9 @@ pub(super) struct Direct {
     /// In order; notifies only when a message joins or leaves the window.
     pub(super) messages: RwSignal<Vec<DirectEntry>>,
     rows: RowWatch,
+    /// Where the app left the list, to tell the browser's moves from the user's.
+    left: Left,
+    shown: NodeRef<leptos::html::Ol>,
     highlight: RwSignal<Option<MessageId>>,
     pending_jump: RwSignal<Option<MessageId>>,
     first_unread: RwSignal<Option<MessageId>>,
@@ -1018,9 +1040,49 @@ impl Direct {
         let list = self.thread.list;
         request_animation_frame(move || {
             if let Some(node) = list.get_untracked() {
-                node.set_scroll_top(node.scroll_height());
+                self.to_newest(&node);
             }
         });
+    }
+    fn to_newest(self, list: &web_sys::Element) {
+        if list.scroll_height() - list.client_height() - list.scroll_top() > 1 {
+            list.set_scroll_top(list.scroll_height());
+        }
+        self.left.here(list, self.row_list());
+    }
+    fn row_list(self) -> Option<web_sys::Element> {
+        self.shown.get_untracked().map(JsCast::unchecked_into)
+    }
+    fn following(self) -> bool {
+        self.bottom.get_untracked() && !self.past.get_untracked()
+    }
+    /// The list or its rows have another size. Runs before that is painted.
+    fn resized(self) {
+        // Not a list the user left a little above its end, nor one that search hides.
+        if self.following()
+            && self.left.known()
+            && let Some(node) = self.thread.list.get_untracked()
+            && node.client_height() > 0
+        {
+            self.to_newest(&node);
+        }
+    }
+    fn scrolled(self, list: &web_sys::HtmlDivElement) {
+        self.rows.moved();
+        match self.left.mover(list, self.following()) {
+            Mover::App => {}
+            // More may have been added since it moved the list.
+            Mover::Browser => self.to_newest(list),
+            Mover::User => {
+                let below = list.scroll_height() - list.scroll_top() - list.client_height();
+                if below <= 2 {
+                    self.left.here(list, self.row_list());
+                } else {
+                    self.left.forget();
+                }
+                super::wake::set_changed(self.bottom, below < 80);
+            }
+        }
     }
     /// Makes the window show `messages`. Messages that stay keep their rows, and
     /// their revision when an answer that arrives late carries an older one.
@@ -1113,6 +1175,8 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         id,
         messages: RwSignal::new(vec![]),
         rows: RowWatch::new(thread.list),
+        left: Left::new(thread.list),
+        shown: NodeRef::new(),
         highlight: RwSignal::new(None),
         pending_jump: RwSignal::new(None),
         first_unread: RwSignal::new(None),
@@ -1298,6 +1362,17 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             }
         },
     );
+    let pending_rows = NodeRef::<leptos::html::Ul>::new();
+    Effect::new(move |_| {
+        let nodes: [Option<web_sys::Element>; 3] = [
+            list.get().map(|node| node.unchecked_into()),
+            direct.shown.get().map(|node| node.unchecked_into()),
+            pending_rows.get().map(|node| node.unchecked_into()),
+        ];
+        for node in nodes.into_iter().flatten() {
+            super::chat::observe_size(&node, move || direct.resized());
+        }
+    });
     let is_group = move || group.with(Option::is_some);
     let group_title = move || {
         group.with(|g| {
@@ -1328,10 +1403,10 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     Effect::new(move |_| {
         let before = ui.friends.before.get();
         // Clone only this conversation's history, never the friends list.
-        let history = ui.friends.snapshot.with(|s| {
-            (s.conversation_id == Some(id) && s.before == before)
-                .then(|| s.history.clone())
-                .flatten()
+        let history = ui.friends.history.with(|page| {
+            page.as_ref()
+                .filter(|(conversation, at, _)| *conversation == id && *at == before)
+                .map(|(_, _, history)| history.clone())
         });
         if let Some(history) = history {
             loading.set(false);
@@ -1461,7 +1536,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         <For each=move ||{let (connected,channel)=ui.voice.with(|v|(v.connected,v.channel_id));ui.friends.snapshot.with(|s|s.calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id).chain(s.group_calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id)).filter(|c|connected && channel.is_some_and(|ch|ch.as_uuid()==c.as_uuid())).collect::<Vec<_>>())} key=|c|*c children=move |call|view!{
             <div class="private-call-media"><super::screen::ScreenViewer ui=ui guild=thiscord_shared::GuildId::from_uuid(call.as_uuid()) channel=thiscord_shared::ChannelId::from_uuid(call.as_uuid()) compact=true/></div>
         }/>
-        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());super::wake::set_changed(bottom,node.scroll_height()-node.scroll_top()-node.client_height()<80);} on:pointerover=move |e|direct.rows.reached(&e) on:focusin=move |e|direct.rows.reached(&e) on:focusout=move |e|direct.rows.focus_left(&e)>
+        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());direct.scrolled(&node);} on:pointerover=move |e|direct.rows.reached(&e) on:focusin=move |e|direct.rows.reached(&e) on:focusout=move |e|direct.rows.focus_left(&e)>
             <Show when=move ||older.get().is_some()><button class="mb-4 text-sm text-brand disabled:opacity-50" disabled=move ||loading.get() on:click=move |_| {
                 let before=older.get_untracked();if loading.get_untracked(){return;}pending_jump.set(None);highlight.set(None);loading.set(true);past.set(true);ui.friends.before.set(before.clone());
 
@@ -1479,8 +1554,8 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                     <p>{move ||if is_group(){if group.with(|g|g.as_ref().is_some_and(|g|g.name.trim().is_empty())){thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your group with {}.", group_title())}else{thiscord_frontend::localized_format!(crate::i18n::language(), "Welcome to {}. This is the beginning of the group.", group_title())}}else{thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your private conversation with {}.", friend.get().map(|f|f.person.display_name).unwrap_or_default())}}</p>
                 </div>
             </Show>
-            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().skip(first_rows.missing(rows.len())).map(|row|(language,row.clone())).collect::<Vec<_>>())} key=|(language,row)|(*language,row.id) children=move |(_,row)|view!{<DirectRow direct composer row people=people.into()/>}/></ol>
-            <PendingRows room/>
+            <ol node_ref=direct.shown aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().skip(first_rows.missing(rows.len())).map(|row|(language,row.clone())).collect::<Vec<_>>())} key=|(language,row)|(*language,row.id) children=move |(_,row)|view!{<DirectRow direct composer row people=people.into()/>}/></ol>
+            <PendingRows room node=pending_rows/>
         </div>
         <ComposerBox room composer typing hidden=search.active
             placeholder=Signal::derive(move ||if is_group(){crate::i18n::t("Message the group…").to_owned()}else{crate::i18n::t("Message your friend…").to_owned()})/>

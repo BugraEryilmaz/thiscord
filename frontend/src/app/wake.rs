@@ -25,17 +25,32 @@ impl Wake {
             waker.wake();
         }
     }
-    /// Resolves at the next notification, or after `ms`.
-    pub(super) async fn wait(&self, ms: f64) {
-        let notified = poll_fn(|context| {
+    /// Resolves at the next notification.
+    pub(super) async fn notified(&self) {
+        poll_fn(|context| {
             if self.0.set.replace(false) {
                 return Poll::Ready(());
             }
             self.0.waker.replace(Some(context.waker().clone()));
             Poll::Pending
-        });
-        let timer = gloo_timers::future::TimeoutFuture::new(ms.ceil().max(0.0) as u32);
-        futures_util::future::select(notified, timer).await;
+        })
+        .await;
+    }
+    /// Resolves at the next notification, or after `ms`.
+    pub(super) async fn wait(&self, ms: f64) {
+        let notified = std::pin::pin!(self.notified());
+        let ms = ms.ceil().max(0.0);
+        let due = now() + ms;
+        let hidden = document().hidden();
+        let timer = gloo_timers::future::TimeoutFuture::new(ms as u32);
+        let woken = futures_util::future::select(notified, timer).await;
+        // Hidden pages run timers late on purpose; becoming visible notifies.
+        if matches!(woken, futures_util::future::Either::Right(_))
+            && !hidden
+            && !document().hidden()
+        {
+            crate::performance::timer_ran(now() - due);
+        }
     }
 }
 

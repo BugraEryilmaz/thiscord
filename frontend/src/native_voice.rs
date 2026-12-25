@@ -1129,29 +1129,21 @@ async fn run(
             .map_err(|_| Failure::temporary("Cannot initialize voice media connection"))?,
     );
     attempt.peer = Some(pc.clone());
-    let diagnostics_peer = pc.clone();
+    let statistics =
+        thiscord_frontend::audio::statistics::start(pc.clone(), attempt.connection.clone());
+    let latest_report = statistics.latest;
+    let mut reports = statistics.reports;
     let diagnostics_connection = attempt.connection.clone();
     let diagnostics_screen = app
         .state::<crate::native_screen::ScreenState>()
         .inner()
         .clone();
     tauri::async_runtime::spawn(async move {
-        while diagnostics_connection.active() {
-            if let Ok(report) = tokio::time::timeout(
-                Duration::from_millis(100),
-                diagnostics_peer.get_stats(Instant::now(), rtc::statistics::StatsSelector::None),
-            )
-            .await
-            {
-                diagnostics_connection
-                    .metrics
-                    .set_network(thiscord_frontend::audio::quality::network(&report));
-                diagnostics_screen.network_diagnostics(
-                    &diagnostics_connection,
-                    thiscord_frontend::screen::metrics::network(&report),
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        while let Some(report) = reports.recv().await {
+            diagnostics_screen.network_diagnostics(
+                &diagnostics_connection,
+                thiscord_frontend::screen::metrics::network(&report),
+            );
         }
     });
     let offer: RTCSessionDescription = serde_json::from_str(&sdp).map_err(|_| "Invalid SDP")?;
@@ -1614,8 +1606,7 @@ async fn run(
                     let can_signal = !signaling.recovering();
                     let mut action = ice.tick(media_state.connected.load(Ordering::Acquire), can_signal, now);
                     if action == ice::Action::Wait && can_signal && ice.refresh_due(now) {
-                        let report = tokio::time::timeout(Duration::from_millis(200), pc.get_stats(Instant::now(), rtc::statistics::StatsSelector::None)).await;
-                        action = ice.relay_checked(report.ok().as_ref().and_then(ice::relayed), now);
+                        action = ice.relay_checked(latest_report.borrow().as_deref().and_then(ice::relayed), now);
                     }
                     match action {
                         ice::Action::Request(reason) => {

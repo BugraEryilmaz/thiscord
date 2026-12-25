@@ -244,8 +244,10 @@ pub struct Snapshot {
 /// and groups are the same conversations in the same order.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
-    /// Every other field of the new snapshot; its friends, groups and history are empty.
-    pub rest: Snapshot,
+    /// Every other field of the new snapshot (its friends, groups and history are
+    /// empty), if one of them changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<Snapshot>,
     /// Rows that replace the ones of the same conversations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friends: Vec<Friend>,
@@ -322,24 +324,29 @@ impl Snapshot {
             .as_ref()
             .filter(|new| held != Some(*new))
             .map(|new| HistoryChange::between(held, new));
+        let rest = self.rest();
         Some(Changes {
-            rest: Snapshot {
-                friends: vec![],
-                groups: vec![],
-                history: None,
-                calls: self.calls.clone(),
-                conversation_id: self.conversation_id,
-                before: self.before.clone(),
-                typing: self.typing.clone(),
-                own_status: self.own_status.clone(),
-                accepts_activity: self.accepts_activity,
-                group_calls: self.group_calls.clone(),
-                guild_invitations: self.guild_invitations.clone(),
-            },
+            rest: (rest != old.rest()).then_some(rest),
             friends,
             groups,
             history,
         })
+    }
+    /// This snapshot without its friends, groups and history.
+    fn rest(&self) -> Snapshot {
+        Snapshot {
+            friends: vec![],
+            groups: vec![],
+            history: None,
+            calls: self.calls.clone(),
+            conversation_id: self.conversation_id,
+            before: self.before.clone(),
+            typing: self.typing.clone(),
+            own_status: self.own_status.clone(),
+            accepts_activity: self.accepts_activity,
+            group_calls: self.group_calls.clone(),
+            guild_invitations: self.guild_invitations.clone(),
+        }
     }
     /// The snapshot `changes` was computed for, given the one before it.
     pub fn apply(&mut self, changes: Changes) {
@@ -349,6 +356,7 @@ impl Snapshot {
             groups,
             history,
         } = changes;
+        let rest = rest.unwrap_or_else(|| self.rest());
         let page = (rest.conversation_id, &rest.before);
         let held = (page == (self.conversation_id, &self.before))
             .then(|| self.history.take())

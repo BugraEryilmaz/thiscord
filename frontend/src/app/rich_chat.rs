@@ -180,11 +180,21 @@ fn ActionPopover(
         if !open.get() {
             return;
         }
-        // Scrolling the list or losing access closes the panel.
+        // Losing access closes the panel, and so does scrolling its button away. A
+        // scroll event may still be under way from before the panel opened.
+        let anchored = StoredValue::new(None::<f64>);
         Effect::new(move |watching: Option<()>| {
-            chat.scrolls.track();
             chat.access_generation.track();
             if watching.is_some() {
+                open.set(false);
+            }
+        });
+        Effect::new(move |watching: Option<()>| {
+            chat.scrolls.track();
+            if watching.is_some()
+                && let (Some(top), Some(button)) = (anchored.get_value(), trigger.get_untracked())
+                && (button.get_bounding_client_rect().top() - top).abs() >= 1.0
+            {
                 open.set(false);
             }
         });
@@ -194,6 +204,7 @@ fn ActionPopover(
                 return;
             };
             let anchor = button.get_bounding_client_rect();
+            anchored.set_value(Some(anchor.top()));
             let size = panel.get_bounding_client_rect();
             let w = window()
                 .inner_width()

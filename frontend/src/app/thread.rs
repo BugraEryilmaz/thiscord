@@ -12,8 +12,12 @@ use crate::app::{
     wake::set_changed,
 };
 use leptos::{either::Either, prelude::*};
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 use thiscord_frontend::attachments::{Length, PendingSend as Pending, can_send, length};
+use thiscord_frontend::live_edge::{self, Mover, Place};
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId, MessageId, Timestamp,
     chat::{ChatMessage, ChatRequest, ChatResponse},
@@ -1011,21 +1015,18 @@ pub(in crate::app) fn PendingRows(
     }
 }
 
-type RowObserver = (
-    web_sys::IntersectionObserver,
-    Closure<dyn FnMut(js_sys::Array)>,
-);
 /// Row buttons follow the visible part of the list once it has been still this long.
 /// Opening, scrolling and arriving messages never wait for them; a row that is
 /// pointed at, tapped, focused or about to be reached by key gets them at once.
-const BUTTONS_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+const BUTTONS_DELAY_MS: f64 = 600.0;
 
 #[derive(Default)]
 struct WatchedRows {
-    observer: Option<RowObserver>,
     near: HashMap<MessageId, RwSignal<bool>>,
-    /// What the observer reported since the buttons last followed.
-    seen: HashMap<MessageId, bool>,
+    /// The rows that have their buttons.
+    shown: HashSet<MessageId>,
+    /// When the list last moved, unless the buttons have followed since.
+    moved: Option<f64>,
     settle: Option<TimeoutHandle>,
     /// A row that scrolled away while one of its buttons was in use.
     in_use: Option<MessageId>,
@@ -1080,6 +1081,105 @@ impl FirstRows {
     }
 }
 
+/// Where the app left a message list, to tell its own and the browser's moves from
+/// the user's (`live_edge`).
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Left {
+    at: StoredValue<Option<LeftAt>, LocalStorage>,
+    /// When the user last did something on the list that can scroll it.
+    touched: StoredValue<f64>,
+}
+/// How long after that a scroll event may still be its result. A longer movement
+/// is known to be the user's from its first event on.
+const TOUCHED_MS: f64 = 300.0;
+const TOUCHES: [&str; 5] = ["wheel", "touchmove", "pointerdown", "keydown", "focusin"];
+#[derive(Clone)]
+struct LeftAt {
+    place: Place,
+    /// The newest message's row and how far below the list's top edge it was.
+    newest: Option<(web_sys::Element, f64)>,
+}
+fn below_top(list: &web_sys::Element, row: &web_sys::Element) -> f64 {
+    row.get_bounding_client_rect().top() - list.get_bounding_client_rect().top()
+}
+fn place(list: &web_sys::Element) -> Place {
+    Place {
+        top: list.scroll_top(),
+        height: list.scroll_height(),
+        view: list.client_height(),
+    }
+}
+impl Left {
+    pub(in crate::app) fn new(list: NodeRef<leptos::html::Div>) -> Self {
+        let touched = StoredValue::new(0.0);
+        Effect::new(move |_| {
+            let Some(list) = list.get() else {
+                return;
+            };
+            let touch = Closure::<dyn FnMut()>::new(move || {
+                touched.try_set_value(js_sys::Date::now());
+            });
+            // Passive: the browser does not wait for these before it scrolls.
+            let options = web_sys::AddEventListenerOptions::new();
+            options.set_passive(true);
+            for event in TOUCHES {
+                let _ = list.add_event_listener_with_callback_and_add_event_listener_options(
+                    event,
+                    touch.as_ref().unchecked_ref(),
+                    &options,
+                );
+            }
+            let resource = StoredValue::new_local((list, touch));
+            on_cleanup(move || {
+                resource.with_value(|(list, touch)| {
+                    for event in TOUCHES {
+                        let touch = touch.as_ref().unchecked_ref();
+                        let _ = list.remove_event_listener_with_callback(event, touch);
+                    }
+                });
+            });
+        });
+        Self {
+            at: StoredValue::new_local(None),
+            touched,
+        }
+    }
+    /// `list` is at its newest message, or where the app scrolled it. `rows` holds
+    /// its messages.
+    pub(in crate::app) fn here(self, list: &web_sys::Element, rows: Option<web_sys::Element>) {
+        let newest = rows
+            .and_then(|rows| rows.last_element_child())
+            .map(|row| (below_top(list, &row), row))
+            .map(|(top, row)| (row, top));
+        let place = place(list);
+        self.at.try_set_value(Some(LeftAt { place, newest }));
+    }
+    pub(in crate::app) fn forget(self) {
+        self.at.try_set_value(None);
+    }
+    pub(in crate::app) fn known(self) -> bool {
+        self.at.with_value(Option::is_some)
+    }
+    /// Who caused a scroll event of a list that was `following` its newest message.
+    pub(in crate::app) fn mover(self, list: &web_sys::Element, following: bool) -> Mover {
+        let left = self.at.get_value();
+        let touched = js_sys::Date::now() - self.touched.get_value() < TOUCHED_MS;
+        live_edge::mover(
+            left.as_ref().map(|left| left.place),
+            place(list),
+            following,
+            touched,
+            || {
+                left.as_ref()
+                    .and_then(|left| left.newest.as_ref())
+                    .is_some_and(|(row, top)| {
+                        !row.is_connected() || (below_top(list, row) - top).abs() < 1.0
+                    })
+            },
+        )
+    }
+}
+
 /// Tells the rows of one message list whether they are near its visible part.
 /// Rows further away have no action buttons; half a screen of margin keeps the
 /// rows that Tab, Shift+Tab or a screen reader reaches next complete.
@@ -1100,76 +1200,110 @@ impl RowWatch {
         });
         on_cleanup(move || {
             keys.remove();
-            if let Some(rows) = rows.try_update_value(std::mem::take) {
-                if let Some((observer, _)) = rows.observer {
-                    observer.disconnect();
-                }
-                if let Some(settle) = rows.settle {
-                    settle.clear();
-                }
+            if let Some(settle) = rows.try_update_value(|rows| rows.settle.take()).flatten() {
+                settle.clear();
             }
         });
         watch
     }
-    fn add(self, element: &web_sys::Element, id: MessageId, near: RwSignal<bool>) {
+    fn add(self, id: MessageId, near: RwSignal<bool>) {
         self.rows.update_value(|rows| {
-            if rows.observer.is_none() {
-                rows.observer = self.observe();
-            }
-            if let Some((observer, _)) = &rows.observer {
-                observer.observe(element);
-            }
             rows.near.insert(id, near);
         });
+        self.moved();
         on_cleanup(move || {
             self.rows.try_update_value(|rows| {
                 // The same message may have a new row already.
                 if rows.near.get(&id) == Some(&near) {
                     rows.near.remove(&id);
-                    rows.seen.remove(&id);
+                    rows.shown.remove(&id);
                 }
             });
         });
     }
-    fn observe(self) -> Option<RowObserver> {
-        let changed = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            self.rows.try_update_value(|rows| {
-                for entry in entries.iter() {
-                    let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
-                    let row = entry.target();
-                    if let Some(id) = message_id(&row)
-                        && row.is_connected()
-                    {
-                        rows.seen.insert(id, entry.is_intersecting());
-                    }
-                }
-                if let Some(settle) = rows.settle.take() {
-                    settle.clear();
-                }
-                rows.settle = set_timeout_with_handle(move || self.follow(), BUTTONS_DELAY).ok();
-            });
+    /// The list scrolled or has other rows. Looks at them only once it is still:
+    /// an observer would check every row in every frame.
+    pub(in crate::app) fn moved(self) {
+        self.rows.try_update_value(|rows| {
+            rows.moved = Some(js_sys::Date::now());
+            if rows.settle.is_none() {
+                rows.settle = self.settle(BUTTONS_DELAY_MS);
+            }
         });
-        let options = web_sys::IntersectionObserverInit::new();
-        options.set_root(self.list.get_untracked().as_ref().map(AsRef::as_ref));
-        options.set_root_margin("50% 0px");
-        web_sys::IntersectionObserver::new_with_options(changed.as_ref().unchecked_ref(), &options)
-            .ok()
-            .map(|observer| (observer, changed))
     }
-    /// Brings every row's buttons up to date with what the observer saw.
+    fn settle(self, delay: f64) -> Option<TimeoutHandle> {
+        let still = move || {
+            let still = self.rows.try_update_value(|rows| {
+                rows.settle = None;
+                let left = BUTTONS_DELAY_MS - (js_sys::Date::now() - rows.moved?);
+                if left > 0.0 {
+                    rows.settle = self.settle(left.min(BUTTONS_DELAY_MS));
+                    return None;
+                }
+                Some(())
+            });
+            if still.flatten().is_some() {
+                self.follow();
+            }
+        };
+        set_timeout_with_handle(still, std::time::Duration::from_millis(delay.ceil() as u64)).ok()
+    }
+    /// Gives the rows near the visible part their buttons, and takes others'.
     fn follow(self) {
-        let Some(seen) = self
-            .rows
-            .try_update_value(|rows| std::mem::take(&mut rows.seen))
-            .filter(|seen| !seen.is_empty())
-        else {
+        if !self.rows.with_value(|rows| rows.moved.is_some()) {
+            return;
+        }
+        // A hidden list has no visible part; ask again when it moves.
+        let Some(near) = self.near() else {
             return;
         };
+        let far = self.rows.try_update_value(|rows| {
+            rows.moved = None;
+            let far = rows.shown.iter().filter(|id| !near.contains(id));
+            far.copied().collect::<Vec<_>>()
+        });
         let focused = document().active_element().and_then(|e| row_of(&e));
-        for (id, near) in seen {
+        for id in far.into_iter().flatten() {
             // Buttons in use keep their focus when their row scrolls away.
-            self.show(id, near, !near && focused == Some(id));
+            self.show(id, false, focused == Some(id));
         }
+        for id in near {
+            self.show(id, true, false);
+        }
+    }
+    /// The rows in view and within half a view above and below it.
+    fn near(self) -> Option<HashSet<MessageId>> {
+        let list = self.list.get_untracked()?;
+        let view = list.get_bounding_client_rect();
+        if view.height() <= 0.0 {
+            return None;
+        }
+        let (top, bottom) = (
+            view.top() - view.height() / 2.0,
+            view.bottom() + view.height() / 2.0,
+        );
+        let row = list.query_selector("li[data-message-id]").ok().flatten()?;
+        let rows = row.parent_element()?.children();
+        let edges = |index: u32| {
+            let edges = rows.item(index)?.get_bounding_client_rect();
+            Some((edges.top(), edges.bottom()))
+        };
+        // Rows follow each other downwards.
+        let (mut first, mut end) = (0, rows.length());
+        while first < end {
+            let middle = first + (end - first) / 2;
+            if edges(middle)?.1 < top {
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        Some(
+            (first..rows.length())
+                .take_while(|index| edges(*index).is_some_and(|(start, _)| start <= bottom))
+                .filter_map(|index| message_id(&rows.item(index)?))
+                .collect(),
+        )
     }
     /// For the list's `pointerover` and `focusin`: the row about to be used.
     pub(in crate::app) fn reached(self, event: &web_sys::Event) {
@@ -1190,7 +1324,13 @@ impl RowWatch {
             if rows.in_use == Some(id) {
                 rows.in_use = None;
             }
-            rows.near.get(&id).copied()
+            let state = rows.near.get(&id).copied()?;
+            if near {
+                rows.shown.insert(id);
+            } else {
+                rows.shown.remove(&id);
+            }
+            Some(state)
         });
         if let Some(state) = state.flatten()
             && state.try_get_untracked() == Some(!near)
@@ -1219,9 +1359,6 @@ fn message_id(row: &web_sys::Element) -> Option<MessageId> {
 fn row_of(element: &web_sys::Element) -> Option<MessageId> {
     message_id(&element.closest("li[data-message-id]").ok().flatten()?)
 }
-fn watch_row(row: web_sys::Element, (rows, id, near): (RowWatch, MessageId, RwSignal<bool>)) {
-    rows.add(&row, id, near);
-}
 
 /// Avatar, author, time and grouping around one message's content. Up to
 /// `RESIDENT_LIMIT` of these exist at once, so whatever cannot change is plain
@@ -1248,6 +1385,7 @@ pub(in crate::app) fn MessageFrame(
     near: RwSignal<bool>,
     children: Children,
 ) -> impl IntoView {
+    rows.add(id, near);
     let stamp = created_at.to_rfc3339();
     let full_time = untrack(|| crate::i18n::datetime(created_at));
     let label = {
@@ -1292,7 +1430,7 @@ pub(in crate::app) fn MessageFrame(
         class
     };
     view! {
-        <li use:watch_row=(rows, id, near) class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
+        <li class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
             {move || divider.get().then(|| view! {
                 <div class="unread-divider" role="separator"><span>{crate::i18n::fixed("New messages")}</span></div>
             })}

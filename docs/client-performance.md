@@ -21,18 +21,33 @@ scripts/client-bench-backend.sh frontend/dist-app
 python scripts/client-bench.py http://localhost:3910 --out results
 ```
 
-It takes about seven minutes, prints every metric with its budget and exits 1 when a
+It takes about nine minutes, prints every metric with its budget and exits 1 when a
 budget is exceeded or a behaviour check fails. `--groups live,idle` limits it and
-`--table DIR DIR` compares saved runs. Backends listen on four ports, each with its
-own copy of the fixture, so groups that write do not disturb the others; restarting
-the script restores the fixture. Close other heavy programs: times are wall-clock. A
-group over a budget is measured once more, alone, since another program can only slow it
-down; a regression is over it both times.
-`calibration_ms` times a fixed loop in each browser; compare runs only where it is about
-the same, since a computer left alone can halve its clock.
+`--table DIR DIR` compares saved runs. Backends listen on four ports, each with its own
+copy of the fixture, so groups that write do not disturb the others; restarting the
+script restores the fixture. Work on the page (task, script, frame) is counted in
+processor time, which other programs cannot add to. Delays are wall-clock time, and
+`others_percent` shows how much of the computer other programs used meanwhile. They can
+only worsen a value, so one that misses its budget is measured up to twice more, alone;
+a regression misses it every time. Such values are printed as `later (first …)`. The
+browser draws without the graphics card: on the reference PC, pages drawn by it at times
+got no frame for seconds while others, drawn by the processor, ran smoothly beside them.
+A software compositor misses frames of its own, so scrolling is judged by the main
+thread's work per frame. Windows throttles programs without a window; the script
+switches that off for its browsers, since a window in use never runs like that.
+`calibration_ms` times a fixed loop in each browser: about 87 on the reference PC, 170
+when throttled.
+
+A switch lasts from the click until the first frame with the new messages is painted, and
+was checked against Chrome's own trace (equal within 0.5 ms). It includes the server's
+answer, about 15 ms here. What an answer takes longer than
+the usual one is the server's or its database's, so it is left out; `answer_ms` and
+`slowest_answer_ms` show it. Keystrokes are typed in turns into the composer and into an
+empty field that belongs to no code of ours: its slowest frames are the browser's, so the
+limit is on what the composer adds (`keystroke.added_p95_ms`).
 
 `slow` puts every connection, WebSockets included, through a local 20 Mbit/s, 40 ms
-link and runs the page at a quarter of the CPU speed. `voice` holds a call between
+link and runs the page at an eighth of the CPU speed. `voice` holds a call between
 two browsers on four processors; one speaks a quarter second every 1.2 s, so voice
 activation closes before each word. It compares when and how long each word sounds at
 both ends, measured on the browsers' audio threads:
@@ -42,9 +57,22 @@ both ends, measured on the browsers' audio threads:
 - `stalled`: it stalls for 400 of every 730 ms;
 - `flooded`: the listener's page does, while messages pour into the open channel;
 - `busy`: twelve endless loops compete for the processors and the speaker keeps
-  switching channels.
+  switching channels;
+- `reconnected`: five seconds after the speaker's connection was gone for three seconds
+  and then the listener's for five.
 
 Each phase is short; repeat it before reading much into a few milliseconds.
+
+The desktop app uses the same interface in WebView2. Its idle cost was measured in the
+real app by hand (own identifier, signed in to the same fixture, 40 s untouched):
+
+| | Open | Minimised |
+| --- | ---: | ---: |
+| Timer callbacks per second | 0.3 | 0.4 |
+| Main thread per second | 0.3 ms | 0.1 ms |
+| App process: CPU, share of one core | 0.04 % | 0.0 % |
+| App process: context switches per second | 2.2 | 2.7 |
+| WebView2 processes: CPU, share of one core | 0.04 % | 0.3 % |
 
 It is a local tool, not a CI job: shared runners cannot time a browser reliably.
 What CI does enforce:
@@ -147,12 +175,13 @@ bundle.
 - **Sockets and timers.** Writers sleep until something must be sent. Read
   acknowledgements follow focus, scrolling and new messages; hints about other servers'
   unread messages are pushed ([navigation](navigation.md)). What still runs in an idle
-  window: a heartbeat every ten seconds on each of the three event sockets. The desktop
-  adds a status check every minute and, while visible, a measurement of the main
-  thread's delay every two seconds for the admin diagnostics; its hidden voice overlay
-  waits for an event.
+  window: a heartbeat every ten seconds on each of the three event sockets, on the
+  desktop too. The main thread's delay, for the admin diagnostics, is read from how late
+  those heartbeats run, and the hidden voice overlay waits for an event.
 - **Voice.** Native call audio never waits for an ordinary thread, and browser voice
-  activation runs on the browser's audio thread ([audio](audio.md)).
+  activation runs on the browser's audio thread. After an interrupted connection the
+  server passes on only live audio and the browser replaces a buffer that stayed late
+  ([audio](audio.md)).
 - **Styles.** No `* + *` rules, and no `:has()` on `html`, `body` or the app shell:
   Chrome rechecks those for the whole subtree on every insertion. Set a class from
   Rust instead.
@@ -165,6 +194,15 @@ loaded computer adds no delay. With three times as many endless loops as process
 of about eighty words was lost and one cut short, both within the browser. Voice is
 measured between microphone and speakers in Chrome, and between virtual ones for the
 desktop app; real devices and networks add their own delay.
+
+The WASM is one file of 2.0 MB compressed, loaded once per release. Splitting it by
+screen (`#[lazy]` in Leptos) needs `cargo-leptos`' splitter; Trunk, which this project
+builds with, has none.
+
+Two gaps in a call remain. What was said while a connection was gone for more than about
+0.3 s is not played afterwards, since the call goes on live instead, and in the browser it
+takes about five seconds after a listener's own interruption until it does (longer in
+Safari and Firefox, which keep their own pace).
 
 Measured in Chrome on one Windows PC. WebView2 uses the same engine; Safari,
 Firefox, WebKitGTK and macOS WKWebView are not measured. The list still holds up to

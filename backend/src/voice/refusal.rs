@@ -27,11 +27,14 @@ pub(super) fn ingress_limit(
     } else {
         (AUDIO_PACKETS_PER_SECOND, AUDIO_BYTES_PER_SECOND)
     };
-    (packets > max_packets || bytes > max_bytes).then_some(if kind == MediaKind::Microphone {
+    (packets > max_packets || bytes > max_bytes).then_some(too_fast(kind))
+}
+pub(super) fn too_fast(kind: MediaKind) -> Reason {
+    if kind == MediaKind::Microphone {
         Reason::MicrophoneRate
     } else {
         Reason::MediaRate
-    })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -136,9 +136,18 @@ pub struct Loopback {
     ssrc: u32,
     track: Arc<TrackLocalStaticRTP>,
     pub received: mpsc::Receiver<rtp::Packet>,
-    _peers: [Arc<dyn PeerConnection>; 2],
+    peers: [Arc<dyn PeerConnection>; 2],
 }
 impl Loopback {
+    /// Reads both peers' statistics like a call does, until `connection` ends.
+    pub fn statistics(
+        &self,
+        connection: &super::connection::Connection,
+    ) -> [super::statistics::Statistics; 2] {
+        self.peers
+            .clone()
+            .map(|peer| super::statistics::start(peer, connection.clone()))
+    }
     pub async fn send(
         &self,
         sequence_number: u16,
@@ -173,7 +182,7 @@ pub async fn loopback(ssrc: u32) -> Result<Loopback, String> {
         ssrc,
         track,
         received,
-        _peers: [a, b],
+        peers: [a, b],
     };
     for sequence in 0..500 {
         link.send(sequence, 0, bytes::Bytes::from_static(&[0xf8]))

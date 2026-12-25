@@ -77,8 +77,6 @@ fn main() {
             theme::initialize();
             app::App()
         });
-        // mount_to_body initializes Leptos's local task executor.
-        performance::install();
     }
 }
 

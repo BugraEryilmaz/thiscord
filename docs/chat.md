@@ -74,10 +74,11 @@ with 500 resident messages, a full list scrolled as smoothly as the window
 (p95 frame 10 ms either way), at a memory cost that only paging back nine times
 reaches ([client performance](client-performance.md) has current numbers). Each
 row holds only what it shows: a menu's panel exists only while it is open, and only
-rows within half a list height of the view have an action toolbar. An
-IntersectionObserver reports those; their toolbars mount, and others unmount, once
-nothing has moved for 0.6 s, so opening, scrolling and arriving messages never wait for
-them. A row that is pointed at, tapped or focused gets its toolbar at once, and every
+rows within half a list height of the view have an action toolbar. The list looks for
+those (a binary search over the rows' positions), mounts their toolbars and unmounts
+others once nothing has moved for 0.6 s, so opening, scrolling and arriving messages never
+wait for them; an IntersectionObserver would check all 500 rows in every frame.
+A row that is pointed at, tapped or focused gets its toolbar at once, and every
 near row does before Tab or another navigation key acts. A toolbar whose button has the
 focus stays until the focus moves on. A conversation that opens at its newest message
 renders the rows that fit the window in the first frame and the ones above in the next. Message text is written as
@@ -89,8 +90,13 @@ land in the same frame as the layout change: follow the live edge while at the
 bottom, keep the row being read in place when older pages arrive (browsers do
 not anchor at scroll offset 0, exactly where the history button sits), and
 center a jump target. They write the scroll offset only when it must move, so
-they do not interrupt wheel scrolling. Image and video previews fetch when they
-come within 800 pixels of the visible list.
+they do not interrupt wheel scrolling. The browser's anchoring causes scroll events too.
+If the layout changed and the user has not just used the wheel, a finger, the scroll bar or
+a key on the list, the browser moved it (`frontend/src/live_edge.rs`), so a channel or
+private conversation opened while messages arrive keeps following them.
+Scrolling to within one view height of the oldest loaded message requests the next page,
+so reading back does not stop at each one; the button remains for a page that failed.
+Image and video previews fetch when they come within 800 pixels of the visible list.
 Image and video previews reserve their box while they load, so rows keep their
 height when they first render. The server reads each PNG, JPEG, GIF and WebP
 upload's displayed size from its header (EXIF orientation applied, pixels never
@@ -447,9 +453,9 @@ The client sends its first `subscribe` right after `connect`, without waiting fo
 reconnect costs one round trip less. A socket starts with nothing subscribed, so
 nothing is sent while no server is open.
 The client's writer sleeps until the selection, typing state or a deadline needs a
-frame (`frontend/src/outbox.rs`); it does not poll. A budget (8 frames at once, then
-one per 550 ms) keeps very fast channel switching below the server's limit of 30
-frames in ten seconds and always sends the last selection.
+frame (`frontend/src/outbox.rs`); it does not poll. Browsing about three channels a second
+never waits; a held key requests one every 300 ms, more slowly the closer it comes to the
+server's limit of 30 frames in ten seconds, and the selection it ends on within 0.4 s.
 
 A client that opens the chat or friends socket with `compressed=1`
 (`thiscord_shared::frames`) receives frames of 1,200 bytes or more as binary messages:

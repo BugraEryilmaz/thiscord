@@ -1,6 +1,13 @@
 //! One connection's sans-I/O core and the per-connection state that the webrtc
 //! mode keeps in `Handler`, its track reader tasks and its egress writers.
-use super::{super::refusal, forward::Egress, *};
+use super::{
+    super::{
+        intake::{Intake, Verdict},
+        refusal,
+    },
+    forward::Egress,
+    *,
+};
 use rtc::{
     ice::{candidate::CandidateConfig, mdns::MulticastDnsMode},
     peer_connection::{
@@ -21,9 +28,7 @@ struct Inbound {
     track_id: String,
     kind: MediaKind,
     ssrc: u32,
-    since: Instant,
-    count: usize,
-    bytes: usize,
+    intake: Intake,
 }
 
 pub(super) struct Connection {
@@ -278,9 +283,7 @@ impl Connection {
             track_id: init.track_id,
             kind,
             ssrc,
-            since: Instant::now(),
-            count: 0,
-            bytes: 0,
+            intake: Intake::new(kind, Instant::now()),
         });
     }
 
@@ -307,18 +310,16 @@ impl Connection {
                     .refuse(&self.context.active, refusal::Reason::MediaRate);
                 continue;
             }
-            if track.since.elapsed() > Duration::from_secs(1) {
-                track.since = Instant::now();
-                track.count = 0;
-                track.bytes = 0;
-            }
-            track.count += 1;
-            track.bytes += packet.payload.len();
-            if let Some(reason) =
-                refusal::ingress_limit(kind, track.count, track.bytes, packet.payload.len())
+            match track
+                .intake
+                .admit(message.now, packet.header.timestamp, packet.payload.len())
             {
-                self.context.refusal.refuse(&self.context.active, reason);
-                continue;
+                Verdict::Forward => {}
+                Verdict::Discard => continue,
+                Verdict::Refuse(reason) => {
+                    self.context.refusal.refuse(&self.context.active, reason);
+                    continue;
+                }
             }
             if kind.is_video() {
                 self.context.metrics[0].fetch_add(1, Ordering::Relaxed);

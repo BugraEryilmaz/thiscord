@@ -31,6 +31,7 @@ use thiscord_frontend::{
     browser_call::{
         self as call_rules, Capture, MicrophoneProblem as MicError, PLAYBACK_SLOTS, SendRoute,
     },
+    browser_lag::Buffer,
 };
 use thiscord_shared::{
     audio::{AudioDevice, AudioSettings, TransmitMode},
@@ -968,6 +969,13 @@ pub(super) async fn relayed(pc: &RtcPeerConnection) -> Option<bool> {
     })
 }
 
+/// Chrome, Edge and other Chromium browsers: only they have `userAgentData`.
+pub(super) fn chromium() -> bool {
+    web_sys::window()
+        .and_then(|w| Reflect::get(&w.navigator(), &"userAgentData".into()).ok())
+        .is_some_and(|data| data.is_object())
+}
+
 /// Browser Opus capabilities without RED or comfort noise, so the answer
 /// negotiates plain Opus in both directions (`packet_redundancy: false`).
 pub(super) fn opus_codecs() -> Option<Array> {
@@ -1005,6 +1013,7 @@ pub(super) type InboundLevel = (Option<String>, Option<String>, f32);
 /// One `getStats()` pass: remote speaking levels and connection diagnostics.
 pub(super) struct Stats {
     pub levels: Vec<InboundLevel>,
+    pub buffers: Vec<Buffer>,
     pub connection: ConnectionStats,
 }
 /// One `getStats()` call and one walk of its report, for audio/connection
@@ -1016,6 +1025,7 @@ pub(super) async fn stats(
 ) -> (Option<Stats>, Option<super::video::InboundVideo>) {
     let mut stats = Stats {
         levels: vec![],
+        buffers: vec![],
         connection: ConnectionStats::default(),
     };
     let mut inbound_video = Vec::new();
@@ -1061,6 +1071,23 @@ pub(super) async fn stats(
                         number(&stat, "packetsReceived"),
                         number(&stat, "packetsLost"),
                     );
+                    if let (Some(mid), Some(delay), Some(samples), Some(jitter)) = (
+                        text(&stat, "mid"),
+                        number(&stat, "jitterBufferDelay"),
+                        number(&stat, "jitterBufferEmittedCount").filter(|count| *count > 0.0),
+                        number(&stat, "jitter"),
+                    ) {
+                        stats.buffers.push(Buffer {
+                            mid,
+                            delay,
+                            wanted: number(&stat, "jitterBufferTargetDelay")
+                                .zip(number(&stat, "jitterBufferMinimumDelay"))
+                                .map_or(0.0, |(target, network)| target - network),
+                            samples,
+                            made_up: number(&stat, "concealedSamples").unwrap_or(0.0),
+                            jitter,
+                        });
+                    }
                     if let Some(level) = number(&stat, "audioLevel")
                         && stats.levels.len() < PLAYBACK_SLOTS * 2
                     {

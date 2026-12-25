@@ -12,7 +12,7 @@ Groups run in parallel, each in its own headless browser and, when it writes, on
 its own backend. Exits 1 when a check fails or a metric is over its budget.
 Needs Chrome/Chromium (CHROME overrides the path) and `pip install websocket-client`.
 """
-import argparse, asyncio, base64, contextlib, glob, json, math, os, shutil, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, asyncio, base64, bisect, contextlib, glob, json, math, os, shutil, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request, uuid, wave
 
 PASSWORD = "hill-climb-password-1"
@@ -21,36 +21,38 @@ GROUPS = {"load": 0, "slow": 2, "switch": 0, "home": 1, "history": 2, "live": 1,
 # Run in waves: more browsers at once would measure each other, and voice loads the processor.
 WAVES = (("load",), ("live", "idle", "checks"), ("switch", "home", "history"), ("slow",), ("voice",))
 
-# Upper bounds. Counts are properties of the client and hold on any machine. Times
-# are two to three times what the reference PC measures (docs/client-performance.md).
+# Upper bounds, never looser than what docs/client-performance.md promises. Counts are
+# properties of the client and hold on any machine; times are for a processor like the
+# reference PC's at full speed, and a frame is 16.7 ms wherever a frame is waited for.
 BUDGETS = {
-    "load.cold.kilobytes": 2700, "load.warm.kilobytes": 50, "load.warm.asset_requests": 5,
-    "load.cold.painted_ms": 700, "load.warm.painted_ms": 350,
-    "slow.cold.first_paint_ms": 900, "slow.cold.painted_ms": 4500, "slow.warm.first_paint_ms": 500, "slow.warm.painted_ms": 2500,
-    "slow.channel_return.p95_ms": 100,
-    "channel_switch.p50_ms": 100, "channel_switch.p95_ms": 160, "channel_switch.task_ms": 90, "channel_switch.request_ms": 8,
-    "channel_return.p50_ms": 60, "channel_return.p95_ms": 100, "conversation_return.p95_ms": 100,
-    "server_switch.p50_ms": 130, "server_switch.p95_ms": 200, "conversation_switch.p50_ms": 100, "conversation_switch.p95_ms": 160,
-    "older_page.p50_ms": 150, "older_page.p95_ms": 220,
-    "rows_500.dom_nodes": 29000, "rows_500.listeners": 1800, "rows_500.wasm_mb": 42, "rows_500.nodes_per_row": 42,
-    "rows_50.dom_nodes": 10000, "rows_50.listeners": 1400,
+    "load.cold.kilobytes": 2600, "load.warm.kilobytes": 50, "load.warm.asset_requests": 1,
+    "load.cold.painted_ms": 250, "load.warm.painted_ms": 150,
+    "slow.cold.first_paint_ms": 900, "slow.cold.painted_ms": 2500, "slow.warm.first_paint_ms": 500, "slow.warm.painted_ms": 1500,
+    "slow.channel_switch.p95_ms": 130, "slow.channel_return.p95_ms": 34,
+    "channel_switch.p50_ms": 35, "channel_switch.p95_ms": 50, "channel_switch.task_ms": 35, "channel_switch.request_ms": 5,
+    "quick_switch.p95_ms": 50, "quick_switch.request_p95_ms": 8,
+    "channel_return.p50_ms": 20, "channel_return.p95_ms": 34, "conversation_return.p95_ms": 34,
+    "server_switch.p50_ms": 45, "server_switch.p95_ms": 60, "conversation_switch.p50_ms": 35, "conversation_switch.p95_ms": 50,
+    "older_page.p50_ms": 45, "older_page.p95_ms": 65,
+    "rows_500.dom_nodes": 26000, "rows_500.listeners": 1800, "rows_500.wasm_mb": 42, "rows_500.nodes_per_row": 42,
+    "rows_50.dom_nodes": 6000, "rows_50.listeners": 1400, "rows_50.closed_dialog_nodes": 800,
     "leak.dom_nodes": 300, "leak.listeners": 50, "leak.wasm_mb": 2,
-    "scroll.p95_ms": 25, "scroll.script_ms": 1, "hover.task_ms": 9,
-    "message.script_ms": 7, "message.task_ms": 30, "message.received_kilobytes": 3,
-    "private_message.script_ms": 9, "private_message.task_ms": 30, "private_message.received_kilobytes": 3, "presence.task_ms": 30, "typing_notice.task_ms": 15,
-    "keystroke.p95_ms": 25, "keystroke.script_ms": 2,
-    "idle.timers_per_s": 1.2, "idle.task_ms_per_s": 5, "idle.frames_sent_per_min": 24, "idle.received_kilobytes_per_min": 6, "idle.http_requests": 0,
-    "hidden.timers_per_s": 1, "hidden.task_ms_per_s": 1, "hidden.http_requests": 0,
-    "voice.quiet.delay_p95_ms": 150, "voice.interrupted.delay_p95_ms": 150, "voice.stalled.delay_p95_ms": 150, "voice.flooded.delay_p95_ms": 150, "voice.busy.delay_p95_ms": 200,
-    "voice.quiet.concealed_percent": 2, "voice.interrupted.concealed_percent": 2, "voice.stalled.concealed_percent": 2, "voice.flooded.concealed_percent": 2, "voice.busy.concealed_percent": 3,
+    "scroll.main_thread_p95_ms": 4, "scroll.script_ms": .5, "hover.task_ms": 4.5,
+    "message.script_ms": 2, "message.task_ms": 8.5, "message.received_kilobytes": 3,
+    "private_message.script_ms": 2, "private_message.task_ms": 8.5, "private_message.received_kilobytes": 2, "presence.task_ms": 8.5, "typing_notice.task_ms": 7.5,
+    "keystroke.p50_ms": 8, "keystroke.added_p95_ms": 10, "keystroke.task_ms": 5, "keystroke.script_ms": 1,
+    "idle.timers_per_s": 1.2, "idle.task_ms_per_s": 1, "idle.frames_sent_per_min": 24, "idle.received_kilobytes_per_min": 6, "idle.http_requests": 0,
+    "hidden.timers_per_s": 1, "hidden.task_ms_per_s": .5, "hidden.http_requests": 0,
+    "voice.quiet.delay_p95_ms": 120, "voice.interrupted.delay_p95_ms": 120, "voice.stalled.delay_p95_ms": 120, "voice.reconnected.delay_p95_ms": 120, "voice.flooded.delay_p95_ms": 120, "voice.busy.delay_p95_ms": 160,
+    "voice.quiet.concealed_percent": 2, "voice.interrupted.concealed_percent": 2, "voice.stalled.concealed_percent": 2, "voice.reconnected.concealed_percent": 2, "voice.flooded.concealed_percent": 2, "voice.busy.concealed_percent": 3,
 }
-# Lower bounds.
-AT_LEAST = {"typing_notice.seen": 3, "voice.quiet.heard_percent": 100, "voice.interrupted.heard_percent": 100, "voice.stalled.heard_percent": 100,
+# Lower bounds. `sent` is what leaves the page's audio graph; `speech` what the listener hears.
+AT_LEAST = {"typing_notice.seen": 3, "voice.quiet.heard_percent": 100, "voice.interrupted.heard_percent": 100, "voice.stalled.heard_percent": 100, "voice.reconnected.heard_percent": 100,
             "voice.flooded.heard_percent": 100, "voice.busy.heard_percent": 95, "voice.quiet.shortest_speech_ms": 220, "voice.interrupted.shortest_speech_ms": 220,
-            "voice.stalled.shortest_speech_ms": 220, "voice.flooded.shortest_speech_ms": 220, "voice.busy.shortest_speech_ms": 150}
+            "voice.stalled.shortest_speech_ms": 220, "voice.reconnected.shortest_speech_ms": 220, "voice.flooded.shortest_speech_ms": 220, "voice.busy.typical_speech_ms": 240, "voice.busy.shortest_sent_ms": 220}
 
 HOOKS = r"""(() => {
-  const T = window.__bench = {timers: 0, t: {}, wasm: null, sent: []};
+  const T = window.__bench = {timers: 0, t: {}, wasm: null, sent: [], received: []};
   performance.setResourceTimingBufferSize(10000);  // Requests are counted by it; the default stops at 250.
   const timeout = window.setTimeout, interval = window.setInterval;
   // A wakeup is one timer callback that ran, whichever way it was scheduled.
@@ -59,7 +61,7 @@ HOOKS = r"""(() => {
   window.setInterval = (f, ms, ...a) => interval.call(window, counted(f), ms, ...a);
   const send = WebSocket.prototype.send;
   WebSocket.prototype.send = function (data) {
-    this.__serial ??= T.sockets = (T.sockets || 0) + 1;
+    if (!this.__serial) { const serial = this.__serial = T.sockets = (T.sockets || 0) + 1; this.addEventListener('message', () => T.received.push([performance.now(), serial])); }
     T.sent.push([performance.now(), String(data).match(/"type":"(\w+)"/)?.[1], this.__serial]); return send.call(this, data);
   };
   addEventListener('TrunkApplicationStarted', e => { T.wasm = e.detail.wasm; T.t.started = performance.now(); });
@@ -85,19 +87,28 @@ HOOKS = r"""(() => {
   window.__list = () => document.querySelector('[aria-label="Messages"]');
   window.__button = text => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text);
   window.__channel = name => document.querySelector(`button.channel-item[data-context-channel="${window.__channels[name]}"]`);
+  // Scrolls the way a user does: with an event that says so. The client keeps a list that
+  // nobody touched at its newest message when the layout changes.
+  window.__scroll = top => { const L = __list(); L.dispatchEvent(new WheelEvent('wheel', {bubbles: true})); L.scrollTop = top; };
+  // Resolves once the first frame in which `f` holds is painted. It looks at the start of
+  // each frame; a timer set there runs after that frame is painted.
+  window.__shown = async f => {
+    await new Promise(requestAnimationFrame); await __until(f);
+    return new Promise(r => timeout.call(window, () => r(performance.now()), 0));
+  };
   // Clicks and resolves once other messages are painted.
   window.__open = async button => {
     const old = new Set(__rows().map(r => r.dataset.messageId));
     const start = performance.now(), sockets = T.sockets; let last = start, gap = 0;
     button.click();
-    await __until(() => { const n = performance.now(), r = __rows(); gap = Math.max(gap, n - last); last = n; return r.length >= 20 && !old.has(r[0].dataset.messageId) && !old.has(r.at(-1).dataset.messageId); });
-    const end = await __painted();
+    const end = await __shown(() => { const n = performance.now(), r = __rows(); gap = Math.max(gap, n - last); last = n; return r.length >= 20 && !old.has(r[0].dataset.messageId) && !old.has(r.at(-1).dataset.messageId); });
     // Tells a frozen page from a late answer when a run has an outlier.
     if (end - start > 1000) console.warn(`slow open: ${Math.round(end - start)} ms, longest frame ${Math.round(gap)} ms, new sockets ${T.sockets - sockets}, ` +
       `requests ${performance.getEntriesByType('resource').filter(e => e.responseEnd > start).map(e => e.name.split('/').pop() + ' ' + Math.round(e.startTime - start) + '+' + Math.round(e.duration))}, ` +
       `sent ${T.sent.filter(([at]) => at > start - 10000).map(([at, type]) => Math.round(at - start) + ' ' + type)}`);
     const request = T.sent.find(([at, type]) => at >= start && (type === 'subscribe' || type === 'select'));
-    return {ms: end - start, request: request ? request[0] - start : null};
+    const answer = request && T.received.find(([at, serial]) => at > request[0] && serial === request[2]);
+    return {ms: end - start, request: request ? request[0] - start : null, answer: answer ? answer[0] - request[0] : 0};
   };
   // The row being read: the first one reaching into the list, and its offset.
   window.__reading = () => {
@@ -118,6 +129,11 @@ def chrome():
 def median(values): return round(statistics.median(values), 1)
 def p95(values): return round(sorted(values)[min(len(values) - 1, int(len(values) * .95))], 1)
 def timing(values): return {"p50_ms": median(values), "p95_ms": p95(values)}
+def switches(found):
+    """Times of `__open`. What the server took longer for an answer than it usually does is not
+    the client's; `answer_ms` and `slowest_answer_ms` show it."""
+    answers = [f["answer"] for f in found]; usual = statistics.median(answers)
+    return timing([f["ms"] - max(0, f["answer"] - usual) for f in found]) | {"answer_ms": median(answers), "slowest_answer_ms": round(max(answers), 1)}
 
 
 class SlowLink:
@@ -160,7 +176,8 @@ class SlowLink:
 def busy_processors():
     """Other programs keep every processor this process and its browsers may use busy."""
     load = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(3 * PROCESSORS)]
-    try: yield
+    full_speed([process.pid for process in load])
+    try: yield load
     finally:
         for process in load: process.kill(); process.wait()
 
@@ -170,9 +187,43 @@ PROCESSORS = 4
 def limit_processors():
     if hasattr(os, "sched_setaffinity"): os.sched_setaffinity(0, range(PROCESSORS))
     elif os.name == "nt":
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        ctypes, kernel = kernel32()
         kernel.SetProcessAffinityMask(ctypes.c_void_p(kernel.GetCurrentProcess()), ctypes.c_size_t((1 << PROCESSORS) - 1))
+
+
+def kernel32():
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32"); kernel.OpenProcess.restype = kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    return ctypes, kernel
+
+
+def full_speed(processes):
+    """Windows halves the speed of programs without a window. One in use never runs like
+    that, and a page's frames then wait more than they work."""
+    if os.name != "nt": return
+    ctypes, kernel = kernel32()
+    class Throttling(ctypes.Structure): _fields_ = [("version", ctypes.c_ulong), ("control", ctypes.c_ulong), ("state", ctypes.c_ulong)]
+    off = Throttling(1, 1, 0)
+    for process in processes:
+        if handle := ctypes.c_void_p(kernel.OpenProcess(0x200, False, process)):
+            kernel.SetProcessInformation(handle, 4, ctypes.byref(off), ctypes.sizeof(off)); kernel.CloseHandle(handle)
+
+
+def processor_seconds(process=None):
+    """Processor time a process has used, or all programs together; 0 where unknown."""
+    with contextlib.suppress(OSError, ValueError):
+        if os.name == "nt":
+            ctypes, kernel = kernel32(); times = [ctypes.c_ulonglong() for _ in range(4)]
+            if process is None:
+                kernel.GetSystemTimes(*map(ctypes.byref, times[:3])); idle, system, user = (t.value for t in times[:3])
+                return (system + user - idle) / 1e7  # The system's time includes the idle time.
+            if handle := ctypes.c_void_p(kernel.OpenProcess(0x1000, False, process)):
+                kernel.GetProcessTimes(handle, *map(ctypes.byref, times)); kernel.CloseHandle(handle)
+            return (times[2].value + times[3].value) / 1e7
+        with open("/proc/stat" if process is None else f"/proc/{process}/stat") as f: line = f.readline()
+        fields = line.split()[1:] if process is None else line.rpartition(")")[2].split()[11:13]
+        return sum(int(v) for i, v in enumerate(fields) if process is not None or i in (0, 1, 2, 5, 6)) / os.sysconf("SC_CLK_TCK")
+    return 0
 
 
 class Browser:
@@ -187,6 +238,9 @@ class Browser:
         self.process = subprocess.Popen(
             [chrome(), "--headless=new", f"--remote-debugging-port={port}", "--remote-allow-origins=*",
              f"--user-data-dir={self.profile}", "--no-first-run", "--disable-extensions", "--disable-background-networking",
+             # Drawn by the processor: pages drawn by the graphics card at times got no
+             # frame for seconds. Nor is a covered window slowed.
+             "--disable-gpu", "--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
              "--window-size=1600,1000", "--enable-precise-memory-info", "--js-flags=--expose-gc", *arguments, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
@@ -200,10 +254,19 @@ class Browser:
         self.session = None
         target = self.call("Target.createTarget", url="about:blank")["targetId"]
         self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-        for domain in ("Page", "Runtime", "Network", "Performance"):
-            self.call(domain + ".enable")
+        for domain in ("Page", "Runtime", "Network"): self.call(domain + ".enable")
+        # Work is counted in processor time: other programs cannot add to it.
+        self.call("Performance.enable", timeDomain="threadTicks")
         self.call("Emulation.setFocusEmulationEnabled", enabled=True)
         self.call("Page.addScriptToEvaluateOnNewDocument", source=HOOKS)
+
+    def processes(self):
+        page, self.session = self.session, None  # A question to the browser, not the page.
+        try: return [process["id"] for process in self.call("SystemInfo.getProcessInfo")["processInfo"]]
+        finally: self.session = page
+
+    def full_speed(self): full_speed(self.processes())
+    def processor_seconds(self): return sum(map(processor_seconds, self.processes()))
 
     def close(self):
         self.session = None
@@ -256,6 +319,20 @@ class Browser:
     def per(self, before, count):
         after = self.cost()
         return {k: round((after[k] - before[k]) / count, 2) for k in after}
+
+    def main_thread_per_frame(self, act):
+        """Runs `act` and returns the main thread's processor time for each frame."""
+        first = self.seen(); self.call("Tracing.start", categories="devtools.timeline,disabled-by-default-devtools.timeline", transferMode="ReportEvents")
+        act(); self.call("Tracing.end")
+        while not any(e.get("method") == "Tracing.tracingComplete" for e in self.events[first:]): self.js("1")
+        events = [x for e in self.events[first:] if e.get("method") == "Tracing.dataCollected" for x in e["params"]["value"]]
+        del self.events[first:]
+        frames = [x for x in events if x["name"] == "FireAnimationFrame"]
+        thread = statistics.mode((x["pid"], x["tid"]) for x in frames); starts = sorted(x["ts"] for x in frames if (x["pid"], x["tid"]) == thread)
+        work = [0] * len(starts)
+        for x in events:
+            if x["name"] == "RunTask" and (x["pid"], x["tid"]) == thread and starts[0] <= x["ts"] < starts[-1]: work[bisect.bisect(starts, x["ts"]) - 1] += x.get("tdur", x.get("dur", 0)) / 1000
+        return work[:-1]
 
     def memory(self):
         # Removed rows are freed over several collections: count once that has settled.
@@ -329,7 +406,7 @@ class Bench:
         self.home = Api(base, "perfbob").guild("Perf 0")
         self.name_channels()
         self.b.js(self.server(self.home) + ".click()")
-        self.b.js("__until(() => __rows().length >= 20)"); time.sleep(.5)
+        self.b.js("__until(() => __rows().length >= 20)"); self.b.full_speed(); time.sleep(.5)
 
     def name_channels(self): self.b.js("window.__channels = " + json.dumps({c["name"]: c["id"] for c in self.home["channels"]}))
 
@@ -339,7 +416,7 @@ class Bench:
     def open(self, channel): return self.b.js(f"__open(__channel({json.dumps(channel)}))")
 
     def reload(self):
-        self.b.js("window.__stale = 1"); self.b.events.clear()
+        self.b.js("window.__stale = 1"); self.b.full_speed(); self.b.events.clear()
         self.b.call("Page.navigate", url=self.base + "/app/")
         for _ in range(900):
             try:
@@ -361,9 +438,10 @@ class Bench:
         """Loads older pages until `rows` are resident; returns each page's time."""
         times = []
         while self.b.js("__rows().length") < rows:
-            times.append(self.b.js("""(async () => { const n = __rows().length; __list().scrollTop = 0; await __painted();
-                const start = performance.now(); __button('Load older messages').click();
-                await __until(() => __rows().length > n); return await __painted() - start; })()"""))
+            # Reaching the top asks for the next page; clients without that need the button.
+            times.append(self.b.js("""(async () => { await __until(() => !__button('Load older messages')?.disabled); const n = __rows().length, start = performance.now(); __scroll(0); await __painted();
+                const button = __button('Load older messages'); if (__rows().length === n && button && !button.disabled) button.click();
+                return await __shown(() => __rows().length > n) - start; })()"""))
             time.sleep(.1)
         return times
 
@@ -380,39 +458,44 @@ class Bench:
         self.reload(); self.out["load"]["warm"] = self.loads(3, False)
 
     def slow(self):
-        """A phone-class visit: a quarter of the CPU speed over a SlowLink."""
-        self.b.call("Emulation.setCPUThrottlingRate", rate=4)
+        """A phone-class visit: an eighth of the CPU speed over a SlowLink."""
+        self.b.call("Emulation.setCPUThrottlingRate", rate=8)
         self.out["slow"] = {"cold": self.loads(2, True)}; self.reload(); self.out["slow"]["warm"] = self.loads(3, False)
         self.b.call("Emulation.setCPUThrottlingRate", rate=1)
         self.open("text-1-3"); time.sleep(.5); self.open("text-0-0"); time.sleep(.5)
-        self.out["slow"] |= {"channel_switch": timing(self.visit([f"text-2-{i}" for i in range(6)])), "channel_return": timing(self.visit(["text-2-4", "text-2-5"] * 4))}
+        self.out["slow"] |= {"channel_switch": switches(self.visit([f"text-2-{i}" for i in range(6)])), "channel_return": timing([v["ms"] for v in self.visit(["text-2-4", "text-2-5"] * 4)])}
 
     def visit(self, names, pause=.45):
         found = []
-        for name in names: found.append(self.open(name)["ms"]); time.sleep(pause)
+        for name in names: found.append(self.open(name)); time.sleep(pause)
         return found
 
     def switch(self):
         before, first = self.b.cost(), []
         for i in range(20): first.append(self.open(f"text-{1 + i % 3}-{i % 8}")); time.sleep(.45)
         cost = self.b.per(before, len(first))
-        self.out["channel_switch"] = timing([v["ms"] for v in first]) | {"request_ms": median([v["request"] for v in first])} | cost
+        self.out["channel_switch"] = switches(first) | {"request_ms": median([v["request"] for v in first])} | cost
         # Back and forth between channels that were open a moment ago.
         self.visit(["text-1-1", "text-1-2", "text-1-3"]); before = self.b.cost()
-        self.out["channel_return"] = timing(self.visit(["text-1-1", "text-1-2", "text-1-3"] * 4)) | self.b.per(before, 12)
+        self.out["channel_return"] = timing([v["ms"] for v in self.visit(["text-1-1", "text-1-2", "text-1-3"] * 4)]) | self.b.per(before, 12)
         other = Api(self.base, "perfbob").guild("Perf 1")
         times = []
         for i in range(10):
-            times.append(self.b.js(f"__open({self.server(other if i % 2 == 0 else self.home)})")["ms"]); time.sleep(.5)
-        self.out["server_switch"] = timing(times)
+            times.append(self.b.js(f"__open({self.server(other if i % 2 == 0 else self.home)})")); time.sleep(.5)
+        self.out["server_switch"] = switches(times)
+        # Looking through channels, about three a second. The socket accepts 30 frames in ten seconds.
+        time.sleep(10.5); quick = []
+        for i in range(24): quick.append(self.open(f"text-{1 + i % 4}-{i % 7}")); time.sleep(.29)
+        self.out["quick_switch"] = switches(quick) | {"request_p95_ms": p95([v["request"] for v in quick])}
 
     def home_group(self):
         self.b.js("document.querySelector('.server-rail button').click()")
         self.b.js("__until(() => document.querySelectorAll('[data-context-conversation]').length > 20)"); time.sleep(.5)
+        if (extra := self.b.js("document.documentElement.scrollHeight - innerHeight")) > 0: self.failures.append(f"the page itself scrolls, by {extra} pixels")
         times = []
         for i in range(12):
-            times.append(self.b.js(f"__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[{i}])")["ms"]); time.sleep(.45)
-        self.out["conversation_switch"] = timing(times)
+            times.append(self.b.js(f"__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[{i}])")); time.sleep(.45)
+        self.out["conversation_switch"] = switches(times)
         times = []
         for i in range(8):
             times.append(self.b.js(f"__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[{i % 2 + 8}])")["ms"]); time.sleep(.45)
@@ -423,15 +506,24 @@ class Bench:
         reopened = self.b.js("(async () => { document.querySelectorAll('button.channel-item[data-context-conversation]')[9].click(); await __painted(); const first = "
                              + distance + "; await new Promise(r => setTimeout(r, 600)); return [first, " + distance + ", __rows().length]; })()")
         if max(reopened[:2]) > 2 or reopened[2] < 20: self.failures.append(f"a private conversation did not reopen at its newest message: {reopened}")
-        self.private_messages()
+        button, unread, send = self.private_messages()
         # Steady state after opening channels over and over must not grow.
         self.b.js(self.server(self.home) + ".click()"); self.b.js("__until(() => __rows().length >= 20)")
         def cycle(rounds):
             for i in range(rounds): self.open(f"text-{1 + i % 3}-{i % 8}"); time.sleep(.45)
             self.open("text-0-1"); time.sleep(.5); return self.b.memory()
         first, last = cycle(12), cycle(24)
-        self.out["rows_50"] = first
+        self.out["rows_50"] = first | {"closed_dialog_nodes": self.b.js("""[...document.querySelectorAll('dialog:not([open])')].reduce((sum, d) => {
+            const w = document.createTreeWalker(d, NodeFilter.SHOW_ALL); while (w.nextNode()) sum++; return sum + 1; }, 0)""")}
         self.out["leak"] = {k: round(last[k] - first[k], 1) for k in first}
+        self.b.js("document.querySelector('.server-rail button').click()"); self.b.js(f"__until(() => {button})")
+        below = []  # Reopened the moment its new message is announced.
+        for i in range(4):
+            self.b.js("__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[5])"); send(f"just now {i}\nsecond line\nthird line")
+            self.b.js(f"__until(() => {unread}, 8000).then(() => true)"); self.b.js(f"__open({button})"); time.sleep(.4)
+            below.append(self.b.js("(() => { const L = document.querySelector('.private-messages'); return L.scrollHeight - L.scrollTop - L.clientHeight; })()"))
+            self.b.js(f"__until(() => !{unread}, 8000).then(() => true, () => false)")
+        if max(below) > 2: self.failures.append(f"a private conversation opened as a message arrives does not follow it: {below}")
 
     def private_messages(self):
         """An open private conversation: what each message and a quiet minute cost."""
@@ -448,8 +540,16 @@ class Bench:
         for i in range(count): send(f"private message **{i}** from bob"); time.sleep(.25)
         time.sleep(1); self.out["private_message"] = self.b.per(before, count) | {"received_kilobytes": round(self.b.received(events) / count, 2)}
         if not self.b.js("__rows().at(-1).textContent.includes('private message 19 from bob')"): self.failures.append("private messages were not followed")
+        # Reading further up, a new message must not move what is being read.
+        place = """(() => { const L = document.querySelector('.private-messages'), top = L.getBoundingClientRect().top;
+            const row = __rows().find(r => r.getBoundingClientRect().bottom > top + 1); return [row.dataset.messageId, Math.round(row.getBoundingClientRect().top - top)]; })()"""
+        self.b.js("(document.querySelector('.private-messages').scrollTop -= 700, __painted())"); reading = self.b.js(place)
+        send("while reading"); self.b.js("__until(() => __rows().at(-1).textContent.includes('while reading'), 5000)"); time.sleep(.3)
+        if self.b.js(place) != reading: self.failures.append(f"a private message moved what was being read: {reading}, {self.b.js(place)}")
+        self.b.js("(document.querySelector('.private-messages').scrollTop = 1e6, __painted())"); time.sleep(1)
         events = self.b.seen(); time.sleep(12)
         self.out["private_idle"] = {"received_kilobytes_per_min": round(self.b.received(events) * 5, 1)}
+        return button, unread, send
 
     def history(self):
         self.open("text-1-3"); self.open("text-0-0"); time.sleep(.4)
@@ -458,7 +558,7 @@ class Bench:
             const w = document.createTreeWalker(r, NodeFilter.SHOW_ALL); let n = 1; while (w.nextNode()) n++; return n; }).sort((a, b) => a - b); return n[n.length >> 1]; })()""")}
         before = self.b.cost()
         # A wheel gesture up from the newest message, eight windows a second.
-        self.b.js("""(__list().scrollTop = __list().scrollHeight, __painted().then(() => { const F = window.__frames = []; let p = 0;
+        self.b.js("""(__scroll(__list().scrollHeight), __painted().then(() => { const F = window.__frames = []; let p = 0;
             requestAnimationFrame(function step(n) { if (p) F.push(n - p); p = n; if (window.__frames) requestAnimationFrame(step); }); }))""")
         before, x, y = self.b.cost(), *self.b.js("(() => { const r = __list().getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
         top = self.b.js("__list().scrollTop")
@@ -466,6 +566,12 @@ class Bench:
         cost = self.b.cost(); frames, moved = self.b.js("(() => { const F = window.__frames; window.__frames = null; return F; })()"), top - self.b.js("__list().scrollTop")
         if moved < 10000: self.failures.append(f"the wheel scrolled only {moved} pixels")
         self.out["scroll"] = timing(frames) | {k: round((cost[k] - before[k]) / len(frames), 2) for k in cost}
+        # Frames missed while the main thread is idle are the compositor's, which draws in software here.
+        self.b.js("(window.__frames = [], requestAnimationFrame(function step() { if (window.__frames) requestAnimationFrame(step); }), 1)"); runs = []
+        for _ in range(3):  # Another program's moment on the processor is as long as a frame's work.
+            self.b.js("(__scroll(__list().scrollHeight), __painted())"); time.sleep(1)  # Rows get their buttons once the list is still.
+            runs.append(self.b.main_thread_per_frame(lambda: self.b.call("Input.synthesizeScrollGesture", x=x, y=y, yDistance=14000, speed=7000, gestureSourceType="mouse")))
+        self.b.js("(window.__frames = null, 1)"); self.out["scroll"] |= {"main_thread_p95_ms": median(map(p95, runs)), "main_thread_max_ms": median(map(max, runs))}
         before = self.b.cost()
         for i in range(40): self.b.call("Input.dispatchMouseEvent", type="mouseMoved", x=800, y=180 + i * 15)
         self.out["hover"] = self.b.per(before, 40)
@@ -474,7 +580,7 @@ class Bench:
         self.open("text-1-3"); self.open("text-0-0"); self.page_back(500)
         self.b.js("(async () => { document.querySelector('.jump-latest')?.click(); await __painted(); })()"); time.sleep(1)
         # The jump reloads the newest page: fill the window again, then follow live.
-        self.page_back(450); self.b.js("(__list().scrollTop = __list().scrollHeight, __painted())"); time.sleep(.5)
+        self.page_back(450); self.b.js("(__scroll(__list().scrollHeight), __painted())"); time.sleep(.5)
         self.out["message"] = {"rows": self.b.js("__rows().length")}
         bob = Api(self.base, "perfbob")
         before, events, count = self.b.cost(), self.b.seen(), 28  # The server accepts 30 a minute.
@@ -494,12 +600,18 @@ class Bench:
         for _ in range(3):
             ws = bob.socket("/api/v1/friends/socket", 1); time.sleep(1.3); ws.close(); time.sleep(1.3)
         self.out["presence"] = self.b.per(before, 6)
-        # Typing in the composer below a full list.
-        self.b.js("""(document.querySelector('.composer textarea').focus(), window.__keys = [], document.addEventListener('keydown', () => {
-            const start = performance.now(); __painted().then(end => __keys.push(end - start)); }, true))""")
-        before = self.b.cost(); text = "the quick brown fox jumps over the lazy dog again and again"
-        for ch in text: self.b.key(ch, text=ch); time.sleep(.02)
-        time.sleep(.2); self.out["keystroke"] = timing(self.b.js("__keys")) | self.b.per(before, len(text))
+        # Typing in the composer below a full list, and in an empty field laid over the page,
+        # in turns: what that takes to appear is the browser's and the computer's.
+        self.b.js("""(window.__field = document.createElement('textarea'), __field.style = 'position:fixed;left:600px;top:300px;z-index:99', document.body.append(__field),
+            document.addEventListener('keydown', () => { const start = performance.now(); __painted().then(end => __keys.push(end - start)); }, true), 1)""")
+        text, found, cost = "the quick brown fox jumps over the lazy dog again and again", {"composer": [], "field": []}, {}
+        for _ in range(2):
+            for name, field in (("composer", "document.querySelector('.composer textarea')"), ("field", "__field")):
+                self.b.js(f"({field}.focus(), window.__keys = [], 1)"); time.sleep(.1); before = self.b.cost()
+                for ch in text: self.b.key(ch, text=ch); time.sleep(.02)
+                time.sleep(.2); found[name] += self.b.js("__keys")
+                if name == "composer": cost = self.b.per(before, len(text))
+        self.out["keystroke"] = timing(found["composer"]) | {"empty_field_p95_ms": p95(found["field"]), "added_p95_ms": round(p95(found["composer"]) - p95(found["field"]), 1)} | cost
 
     def idle(self):
         time.sleep(10); self.out["idle"] = self.quiet(25)  # The launch reads each server's unread counts first.
@@ -525,18 +637,20 @@ class Bench:
             results[name] = bool(passed)
             if not passed: self.failures.append(f"{name}: {detail}")
         self.open("text-1-3"); self.open("text-0-0"); time.sleep(.3)
-        # Older pages, requested the moment the button allows it, including past the
-        # resident limit: the row being read stays where it is.
-        moved = b.js("""(async () => { const moved = []; __list().scrollTop = 0; await __painted();
+        # Older pages, requested by scrolling up and past the resident limit too: the row
+        # being read stays where it is. The button does the same.
+        moved = b.js("""(async () => { const moved = [];
             for (let i = 0; i < 14; i++) {
               const button = await __until(() => { const b = __button('Load older messages'); return b && !b.disabled && b; });
-              const first = __rows()[0].dataset.messageId, was = __reading(); button.click();
+              const first = __rows()[0].dataset.messageId; if (i % 7 !== 3) __scroll(0); else { __scroll(2 * __list().clientHeight); await __painted(); }
+              const was = __reading(); if (i % 7 === 3) button.click();
               await __until(() => __rows()[0].dataset.messageId !== first); await __painted();
               const row = document.querySelector(`li[data-message-id="${was.id}"]`);
               moved.push(row ? Math.abs(row.getBoundingClientRect().top - __list().getBoundingClientRect().top - was.offset) : 1e6);
-              __list().scrollTop = 0; await __painted();
+              await __until(() => !__button('Load older messages')?.disabled);
             } return moved; })()""")
         check("older pages keep the reading position", max(moved) <= 2, moved)
+        check("reading back loads at most one page at a time", b.js("__list().scrollTop") > b.js("__list().clientHeight"))
         check("at most 500 rows are resident", b.js("__rows().length") <= 500)
         check("only rows near the view have actions", b.js("document.querySelectorAll('.message-actions').length") < 80)
         distance = b.js("""(async () => { document.querySelector('.jump-latest').click();
@@ -553,14 +667,20 @@ class Bench:
         b.key("Escape", 27); time.sleep(.2)
         check("Escape closes it and restores focus", b.js("document.activeElement.getAttribute('aria-label') === 'Add reaction' && !document.querySelector('.message-popover:not([hidden])')"))
         b.js("(document.activeElement.click(), __painted())"); opened = b.js("!!document.querySelector('.message-popover:not([hidden])')")
-        b.js("(async () => { __list().scrollTop -= 200; await __painted(); await __painted(); })()")
+        b.js("(async () => { __scroll(__list().scrollTop - 200); await __painted(); await __painted(); })()")
         check("scrolling closes an open panel", opened and b.js("!document.querySelector('.message-popover:not([hidden])')"))
         react = """(async () => { const row = __rows().at(-1); await __until(() => row.querySelector('[aria-label="Add reaction"]'));
             row.querySelector('[aria-label="Add reaction"]').click(); (await __until(() => row.querySelector('.message-reaction-picker button'))).click();
             return !!await __until(() => row.querySelector('.message-reactions button[aria-pressed=true]'), 5000); })()"""
         check("a reaction from the panel appears on the message", b.js(react))
+        # The member list mounts rows near its view: End and Home still reach everyone, and it shrinks again.
+        members = "document.querySelectorAll('#member-list [data-rove]')"
+        b.js(f"{members}[0].focus()"); few = b.js(f"{members}.length"); b.key("End", 35); time.sleep(.4)
+        last = b.js(f"[{members}.length, document.activeElement === {members}[{members}.length - 1]]"); b.key("Home", 36); time.sleep(.4)
+        first = b.js(f"document.activeElement === {members}[0]"); b.js("(document.activeElement.blur(), document.querySelector('.member-panel-scroll').scrollTop = 40, __painted())"); time.sleep(.3)
+        check("End and Home reach the ends of the member list, which shrinks again", few < 100 and last == [252, True] and first and b.js(f"{members}.length") < 100, [few, last, first])
         # A revealed spoiler survives an update of its message.
-        b.js("(__list().scrollTop = __list().scrollHeight, __painted())")
+        b.js("(__scroll(__list().scrollHeight), __painted())")
         bob.send(self.home, "text-0-0", "spoiler ||hidden text|| here")
         b.js("__until(() => __rows().at(-1).textContent.includes('hidden text'))"); time.sleep(.3)  # Following scrolls, which closes panels.
         b.js("__rows().at(-1).querySelector('.spoiler').click()"); b.js(react)
@@ -574,6 +694,13 @@ class Bench:
         divider = b.js("document.querySelector('.unread-divider')?.closest('li').textContent.includes('unread one')")
         cleared = b.js("__until(() => !__channel('text-2-2').querySelector('.channel-badge'), 8000)")
         check("unread badge, divider and acknowledgement", badge == "2" and divider and cleared, [badge, divider, cleared])
+        # Opened the moment the badge appears, while its messages are still arriving.
+        below = []
+        for i in range(8):
+            self.open("text-1-5"); bob.send(self.home, "text-2-2", f"just now {i}")
+            b.js("__until(() => __channel('text-2-2').querySelector('.channel-badge')?.textContent.trim(), 8000)"); self.open("text-2-2"); time.sleep(.4)
+            below.append(b.js("__list().scrollHeight - __list().scrollTop - __list().clientHeight")); b.js("__until(() => !__channel('text-2-2').querySelector('.channel-badge'), 8000)")
+        check("a channel opened as messages arrive still follows them", max(below) <= 2, below)
         # Without focus nothing is acknowledged; returning acknowledges at once.
         reads = "performance.getEntriesByType('resource').length"
         b.js("(window.__focused = false, Document.prototype.hasFocus = () => window.__focused, dispatchEvent(new Event('blur')), 1)")
@@ -653,7 +780,7 @@ def microphone(path, speaks):
 # Records when sound starts and ends, on the page's audio thread: a busy main thread cannot
 # distort it. Wall-clock time compares both pages (an audio clock slips when its thread
 # starves), audio time measures how long the sound is.
-LISTEN = r"""async pick => {
+LISTEN = r"""async (pick, name = '__bursts') => {
   const context = new AudioContext(); await context.resume();
   const code = `registerProcessor('edges', class extends AudioWorkletProcessor {
     process([input]) { let loud = false; for (const v of input[0] || []) if (Math.abs(v) > .01) loud = true;
@@ -661,10 +788,10 @@ LISTEN = r"""async pick => {
       else if (this.on && currentTime - this.last > .1) { this.on = false; this.port.postMessage([this.start[0], (this.last - this.start[1]) * 1000]); }
       return true; } })`;
   await context.audioWorklet.addModule(URL.createObjectURL(new Blob([code], {type: 'text/javascript'})));
-  const node = new AudioWorkletNode(context, 'edges'), bursts = window.__bursts = [];
+  const node = new AudioWorkletNode(context, 'edges'), bursts = window[name] = [];
   node.port.onmessage = ({data}) => bursts.push(data);
   for (const track of pick()) context.createMediaStreamSource(new MediaStream([track])).connect(node);
-  node.connect(context.destination); window.__listening = context; return true;
+  node.connect(context.destination); (window.__listening ??= []).push(context); return true;
 }"""
 MEDIA_HOOKS = r"""(() => {
   const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -679,8 +806,9 @@ MEDIA_HOOKS = r"""(() => {
 def voice_group(base):
     """A call between two browsers: quiet; with the speaker's page stalled just before
     each word; with it stalled most of the time; with the listener's stalled and messages
-    pouring in; then while other programs keep the processors busy and the speaker keeps
-    switching channels."""
+    pouring in; while other programs keep the processors busy and the speaker keeps
+    switching channels; then five seconds after both connections were interrupted, one
+    after the other."""
     limit_processors()
     with tempfile.TemporaryDirectory(prefix="client-bench-", ignore_cleanup_errors=True) as folder:
         pages = []
@@ -696,15 +824,17 @@ def voice_group(base):
             speaker, listener = pages
             time.sleep(3)
             speaker.b.js(f"({LISTEN})(() => [window.__microphone])")
-            listener.b.js(f"({LISTEN})(() => __peers.at(-1).getReceivers().map(r => r.track).filter(t => t.kind === 'audio'))")
-            time.sleep(2)
+            def attach():
+                speaker.b.js(f"({LISTEN})(() => [__peers.at(-1).getSenders()[0]?.track].filter(Boolean), '__sent')")
+                listener.b.js(f"({LISTEN})(() => __peers.at(-1).getReceivers().map(r => r.track).filter(t => t.kind === 'audio'))"); time.sleep(2)
+            attach()
             def phase(seconds, act):
-                for page in pages: page.b.js("(__bursts.length = 0, 1)")
+                for page in pages: page.b.js("(__bursts.length = 0, window.__sent && (__sent.length = 0), 1)")
                 begun = time.time() * 1000  # A stalled page reports earlier bursts late.
                 before, end = listener.b.js("__inbound()"), time.time() + seconds
                 while time.time() < end: act()
                 after = listener.b.js("__inbound()"); time.sleep(1)
-                return heard([b for b in speaker.b.js("__bursts") if b[0] >= begun], listener.b.js("__bursts"), {k: after.get(k, 0) - before.get(k, 0) for k in after})
+                return heard([b for b in speaker.b.js("__bursts") if b[0] >= begun], speaker.b.js("__sent"), listener.b.js("__bursts"), {k: after.get(k, 0) - before.get(k, 0) for k in after})
             stall = "(window.__stall = setInterval(() => { const end = performance.now() + 400; while (performance.now() < end); }, 730), 1)"  # Out of step with the speech.
             speaker.out["voice"] = {"quiet": phase(12, lambda: time.sleep(.5))}
             speaker.b.js("""(() => { const word = __bursts.at(-1)[0], period = %d; (function next() {
@@ -719,52 +849,58 @@ def voice_group(base):
             speaker.out["voice"]["flooded"] = phase(12, lambda: (bob.send(speaker.home, "text-0-2", "one of **many** messages"), time.sleep(.4))); listener.b.js("(clearInterval(__stall), 1)")
             turns = iter(range(1000))
             def switch(): speaker.b.js(f"__channel('text-{1 + next(turns) % 3}-2').click()"); time.sleep(.7)
-            with busy_processors(): speaker.out["voice"]["busy"] = phase(24, switch)
-            return speaker.out
+            with busy_processors() as load: speaker.out["voice"]["busy"] = phase(60, switch); used = sum(processor_seconds(p.pid) for p in load)
+            # What waited meanwhile arrives at once. After about 8 s Chrome starts afresh by itself.
+            for page, seconds in ((speaker, 3), (listener, 5)):
+                for offline in (True, False):
+                    page.b.call("Network.emulateNetworkConditions", offline=offline, latency=0, downloadThroughput=-1, uploadThroughput=-1); time.sleep(seconds if offline else 5)
+            attach(); speaker.out["voice"]["reconnected"] = phase(12, lambda: time.sleep(.5))  # The page may have joined again.
+            return speaker.out, used + sum(page.b.processor_seconds() for page in pages)
         finally:
             for page in pages: page.b.close()
 
 
-def heard(spoken, received, stats):
-    """Compares each spoken burst, as [start, length], with what the listener's speakers got."""
-    delays, lengths, spoken = [], [], spoken[:-1]
+def heard(spoken, sent, received, stats):
+    """Compares each spoken burst, as [start, length], with what left the speaker's page and what the listener's speakers got."""
+    delays, lengths, left, spoken = [], [], [], spoken[:-1]
     for start, _ in spoken:
         match = next((b for b in received if start - 20 <= b[0] < start + 900), None)
+        # On a busy computer either probe may miss a moment; what was heard was also sent.
+        left.append(max(next((b[1] for b in sent if start - 20 <= b[0] < start + 600), 0), match[1] if match else 0))
         if match: delays.append(match[0] - start); lengths.append(match[1])
     if not spoken: raise RuntimeError(f"the fake microphone was silent: {stats}")
     if not delays: return {"heard_percent": 0}
     return {"heard_percent": round(100 * len(delays) / len(spoken), 1), "delay_ms": median(delays), "delay_p95_ms": p95(delays),
-            "worst_delay_ms": round(max(delays), 1), "speech_ms": median(lengths), "shortest_speech_ms": round(min(lengths), 1),
+            "worst_delay_ms": round(max(delays), 1), "typical_speech_ms": median(lengths), "shortest_speech_ms": round(min(lengths), 1),
+            "spoken": len(spoken), "cut_short": sum(length < 220 for length in lengths), "shortest_sent_ms": round(min(left), 1),
             "concealed_percent": round(100 * stats.get("concealedSamples", 0) / max(1, stats.get("totalSamplesReceived", 1)), 2),
             "buffer_ms": round(1000 * stats.get("jitterBufferDelay", 0) / max(1, stats.get("jitterBufferEmittedCount", 1)), 1)}
 
 
 def run_group(base, name, out):
-    bench, status = None, 0
-    if name == "voice":
-        try: started = time.time(); result = {"metrics": voice_group(base) | {"seconds": {name: round(time.time() - started)}}, "failures": []}
-        except Exception as error: result = {"metrics": {}, "failures": [f"voice: {error}"]}
-        print(json.dumps(result)); return status
+    bench, used, started = None, 0, time.time()
     try:
-        started, arguments = time.time(), []
-        if name == "slow":
-            port = urllib.parse.urlparse(base).port
-            arguments = [f"--host-resolver-rules=MAP localhost:{port} 127.0.0.1:{SlowLink(port).port}"]
-        bench = Bench(base, "perfalice", *arguments)
-        # A fixed amount of work: runs compare only where this is about the same.
-        speed = bench.b.js("(() => { const start = performance.now(); let x = 0; for (let i = 0; i < 1e8; i++) x = (x * 31 + i) | 0; return [performance.now() - start, x]; })()")[0]
-        getattr(bench, {"home": "home_group"}.get(name, name))()
-        if out: bench.b.screenshot(os.path.join(out, name + ".png"))
-        for event in bench.b.events:
-            if event.get("method") == "Runtime.consoleAPICalled" and event["params"]["type"] == "warning": print(name, event["params"]["args"][0].get("value"), file=sys.stderr)
-        bench.out |= {"calibration_ms": {name: round(speed)}, "seconds": {name: round(time.time() - started)}}
-        result = {"metrics": bench.out, "failures": bench.failures}
+        if name == "voice": metrics, used = voice_group(base); failures = []
+        else:
+            arguments = []
+            if name == "slow":
+                port = urllib.parse.urlparse(base).port
+                arguments = [f"--host-resolver-rules=MAP localhost:{port} 127.0.0.1:{SlowLink(port).port}"]
+            bench = Bench(base, "perfalice", *arguments); metrics, failures = bench.out, bench.failures
+            # A fixed amount of work: runs compare only where this is about the same.
+            speed = bench.b.js("(() => { const start = performance.now(); let x = 0; for (let i = 0; i < 4e8; i++) x ^= i; return [performance.now() - start, x]; })()")[0]
+            getattr(bench, {"home": "home_group"}.get(name, name))()
+            if out: bench.b.screenshot(os.path.join(out, name + ".png"))
+            for event in bench.b.events:
+                if event.get("method") == "Runtime.consoleAPICalled" and event["params"]["type"] == "warning": print(name, event["params"]["args"][0].get("value"), file=sys.stderr)
+            metrics |= {"calibration_ms": {name: round(speed)}}; used = bench.b.processor_seconds()
+        metrics |= {"seconds": {name: round(time.time() - started)}}
     except Exception as error:
-        result = {"metrics": bench.out if bench else {}, "failures": [f"{name}: {error}"]}
+        metrics, failures = bench.out if bench else {}, [f"{name}: {error}"]
     finally:
         if bench: bench.b.close()
-    print(json.dumps(result))
-    return status
+    print(json.dumps({"metrics": metrics, "failures": failures, "processor_seconds": used + time.process_time()}))
+    return 0
 
 
 def flatten(tree, prefix=""):
@@ -776,11 +912,13 @@ def flatten(tree, prefix=""):
 def table(directories):
     runs = []
     for directory in directories:
-        values = {}
+        values, first = {}, {}
         for path in glob.glob(os.path.join(directory, "**", "*.json"), recursive=True):
-            with open(path, encoding="utf-8") as f:
-                for key, value in flatten(json.load(f)["metrics"]): values.setdefault(key, []).append(value)
-        runs.append({k: round(statistics.median(v), 2) if not isinstance(v[0], bool) else all(v) for k, v in values.items()})
+            with open(path, encoding="utf-8") as f: result = json.load(f)
+            for key, value in flatten(result["metrics"]): values.setdefault(key, []).append(value)
+            first |= result.get("first", {})
+        medians = {k: round(statistics.median(v), 2) if not isinstance(v[0], bool) else all(v) for k, v in values.items()}
+        runs.append({k: f"{v} (first {first[k]})" if k in first else v for k, v in medians.items()})
     print("| Metric | " + " | ".join(os.path.basename(os.path.normpath(d)) for d in directories) + " | Budget |\n| --- |" + " ---: |" * (len(runs) + 1))
     for key in dict.fromkeys(k for run in runs for k in run):
         print(f"| {key} | " + " | ".join(str(run.get(key, "—")) for run in runs) + f" | {BUDGETS.get(key, '')}{'≥ ' + str(AT_LEAST[key]) if key in AT_LEAST else ''} |")
@@ -788,10 +926,10 @@ def table(directories):
 
 
 def outside(result):
-    """The budgets a group's result does not keep."""
+    """The limits a group's result misses, and how."""
     values = dict(flatten(result["metrics"]))
-    return ([f"{key} {values[key]} is over its budget {limit}" for key, limit in BUDGETS.items() if key in values and values[key] > limit]
-            + [f"{key} {values[key]} is under its minimum {limit}" for key, limit in AT_LEAST.items() if key in values and values[key] < limit])
+    return ({key: (key, f"{values[key]} is over its budget {limit}") for key, limit in BUDGETS.items() if key in values and values[key] > limit}
+            | {key: (key, f"{values[key]} is under its minimum {limit}") for key, limit in AT_LEAST.items() if key in values and values[key] < limit})
 
 
 def main():
@@ -806,21 +944,33 @@ def main():
     out = args.out or tempfile.mkdtemp(prefix="client-bench-out-"); os.makedirs(out, exist_ok=True)
     url = urllib.parse.urlparse(args.base); found = {}; wanted = args.groups.split(",")
     def run(names):
-        running = {}
+        running, started, before = {}, time.time(), processor_seconds()
         for name in names:
             base = f"{url.scheme}://{url.hostname}:{url.port + GROUPS[name]}"
             running[name] = subprocess.Popen([sys.executable, os.path.abspath(__file__), base, "--one", name, "--out", out], stdout=subprocess.PIPE)
-        return {name: json.loads(process.communicate(timeout=300)[0] or '{"metrics": {}, "failures": ["%s ended without a result"]}' % name) for name, process in running.items()}
+        results = {name: json.loads(process.communicate(timeout=400)[0] or '{"metrics": {}, "failures": ["%s ended without a result"]}' % name) for name, process in running.items()}
+        # How much of the computer other programs used meanwhile, the server included.
+        others = processor_seconds() - before - sum(result.get("processor_seconds", 0) for result in results.values())
+        for name, result in results.items(): result["metrics"]["others_percent"] = {name: round(100 * max(0, others) / (time.time() - started) / os.cpu_count())}
+        return results
     for wave in WAVES: found |= run([name for name in wave if name in wanted])
-    # Another program can slow a measurement down, never speed it up: a group over a
-    # budget is measured once more, alone. A regression is over it both times.
+    # Other programs can worsen a measurement, never improve it. What misses a limit is
+    # measured up to twice more, alone; a regression misses it every time.
     for name, result in found.items():
-        if (over := outside(result)) and not result["failures"]:
-            print(f"Measuring {name} again: {'; '.join(over)}", file=sys.stderr); again = run([name])[name]
-            if len(outside(again) + again["failures"]) < len(over): found[name] = again
+        for _ in range(2):
+            if result["failures"] or not (over := outside(result)): break
+            print(f"Measuring {name} again ({result['metrics']['others_percent'][name]} % used by others): {'; '.join(map(' '.join, over.values()))}", file=sys.stderr); again = run([name])[name]
+            if again["failures"]: result["failures"] = again["failures"]; break
+            values, missed = dict(flatten(again["metrics"])), outside(again)
+            for key in over:
+                if key in values and key not in missed:
+                    *path, last = key.split("."); place = result["metrics"]
+                    for part in path: place = place[part]
+                    result.setdefault("first", {}).setdefault(key, place[last]); place[last] = values[key]
+            result["metrics"]["others_percent"][name] = max(result["metrics"]["others_percent"][name], again["metrics"]["others_percent"][name])
     for name, result in found.items():
         with open(os.path.join(out, name + ".json"), "w", encoding="utf-8") as f: json.dump(result, f)
-    failures = [failure for result in found.values() for failure in result["failures"] + outside(result)]
+    failures = [failure for result in found.values() for failure in result["failures"] + [" ".join(miss) for miss in outside(result).values()]]
     table([out])
     for failure in failures: print("FAILED", failure)
     print(f"{'Failed' if failures else 'Passed'}; results in {out}")

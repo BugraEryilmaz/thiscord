@@ -5,21 +5,22 @@
 //! nothing on the page takes part in opening or closing it.
 //!
 //! ```text
-//! voice ─┬───────────────────────────────────────────────── level (0 or 1) ─ out
-//!        └─ sense ─ step ─ hold ladder ─ clamp ──► level.gain
+//! voice ─┬────────────────────────────────────────────────────── level ─ out
+//!        └─ sense ─ step ─ hold ladder ─ clamp ─ ramp ──► level.gain
 //!                               "open" constant ──┘
 //! ```
 //!
 //! `sense` scales the voice so the threshold meets the curve's step, which turns
 //! every louder sample into 1 and the rest into 0. Each rung of the ladder adds a
 //! delayed copy of its input to it, so one loud sample stays positive for
-//! `ACTIVATION_HOLD_MS`; the clamp makes any positive sum 1.
+//! `ACTIVATION_HOLD_MS`; the clamp makes any positive sum 1. The ramp turns that
+//! switch into a fade of a few milliseconds, so opening and closing do not click.
 use super::media::set_param;
 use thiscord_frontend::browser_call as rules;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    AudioContext, AudioNode, ChannelCountMode, ConstantSourceNode, DelayNode, GainNode,
-    WaveShaperNode,
+    AudioContext, AudioNode, BiquadFilterNode, BiquadFilterType, ChannelCountMode,
+    ConstantSourceNode, DelayNode, GainNode, WaveShaperNode,
 };
 
 pub(super) struct Gate {
@@ -28,6 +29,7 @@ pub(super) struct Gate {
     ladder: Vec<(DelayNode, GainNode)>,
     clamp: WaveShaperNode,
     open: ConstantSourceNode,
+    ramp: BiquadFilterNode,
     /// The gated voice; also its input.
     level: GainNode,
 }
@@ -63,15 +65,21 @@ impl Gate {
         open.offset().set_value(1.0);
         open.connect_with_audio_node(&clamp).ok()?;
         open.start().ok()?;
+        let ramp = context.create_biquad_filter().ok()?;
+        ramp.set_type(BiquadFilterType::Lowpass);
+        ramp.frequency().set_value(rules::GATE_RAMP_HZ);
+        ramp.q().set_value(rules::GATE_RAMP_Q_DB);
+        clamp.connect_with_audio_node(&ramp).ok()?;
         let level = context.create_gain().ok()?;
         level.gain().set_value(0.0);
-        clamp.connect_with_audio_param(&level.gain()).ok()?;
+        ramp.connect_with_audio_param(&level.gain()).ok()?;
         Some(Self {
             sense,
             step,
             ladder,
             clamp,
             open,
+            ramp,
             level,
         })
     }
@@ -100,6 +108,7 @@ impl Gate {
             self.step.unchecked_ref(),
             self.clamp.unchecked_ref(),
             self.open.unchecked_ref(),
+            self.ramp.unchecked_ref(),
             self.level.unchecked_ref(),
         ]
         .into_iter()

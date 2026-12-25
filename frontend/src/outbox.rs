@@ -1,6 +1,7 @@
 //! When a chat or friends socket writer must send something next. Writers sleep
 //! until this says so or until something they watch changes, instead of polling:
 //! an idle client wakes only for heartbeats. Times are monotonic milliseconds.
+use std::collections::VecDeque;
 
 /// Heartbeat interval; servers and readers both expect traffic well within 25 s.
 pub const PING_MS: f64 = 10_000.0;
@@ -11,11 +12,21 @@ pub const TYPING_RENEW_MS: f64 = 2_000.0;
 /// Opening another server first clears the current one. Leaving is announced
 /// only if nothing else opens within this time.
 pub const LEAVE_MS: f64 = 150.0;
-/// The server closes a socket after more than 30 frames in 10 seconds. A burst
-/// and this refill stay below it, heartbeats included, and a selection made
-/// after the burst waits for one refill at most.
+/// The server closes a socket after more than 30 frames in 10 seconds. This many
+/// leave room for the heartbeats, and the longer window for frames that waited on
+/// the way and arrive closer together than they were sent.
+const FRAMES: usize = 27;
+const WINDOW_MS: f64 = 10_250.0;
+/// Selections a held key makes are requested at this pace after the first few;
+/// browsing by hand, about three a second, never waits.
 const BURST: f64 = 8.0;
-const REFILL_MS: f64 = 550.0;
+const REFILL_MS: f64 = 300.0;
+/// From this many frames on, what is left is spread until the oldest expires, so
+/// that however long the switching goes on, something is shown now and then.
+const SPREAD_FROM: usize = 24;
+/// A selection that stays this long need not wait for its turn, and the last frame
+/// is kept for it.
+const SETTLED_MS: f64 = 400.0;
 
 /// What a writer does now, or how long nothing is due.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,22 +39,45 @@ pub enum Step<T> {
 struct Budget {
     left: f64,
     at: f64,
+    /// When the frames of the last `WINDOW_MS` were sent.
+    sent: VecDeque<f64>,
 }
 impl Budget {
     fn new(now: f64) -> Self {
         Self {
             left: BURST,
             at: now,
+            sent: VecDeque::with_capacity(FRAMES),
         }
     }
-    /// Milliseconds until another frame may be sent (0 when it may go now).
-    fn wait(&mut self, now: f64) -> f64 {
+    /// Milliseconds until another frame may be sent (0 when it may go now), for
+    /// something wanted since `settled` milliseconds.
+    fn wait(&mut self, now: f64, settled: f64) -> f64 {
         self.left = (self.left + (now - self.at) / REFILL_MS).min(BURST);
         self.at = now;
-        ((1.0 - self.left) * REFILL_MS).max(0.0)
+        while self.sent.front().is_some_and(|at| at + WINDOW_MS <= now) {
+            self.sent.pop_front();
+        }
+        let refill = ((1.0 - self.left) * REFILL_MS).max(0.0);
+        let (Some(oldest), Some(newest)) = (self.sent.front(), self.sent.back()) else {
+            return refill;
+        };
+        let expires = oldest + WINDOW_MS - now;
+        match self.sent.len() {
+            FRAMES.. => expires,
+            sent @ SPREAD_FROM.. => {
+                let turn = match FRAMES - 1 - sent {
+                    0 => expires,
+                    left => newest + expires / left as f64 - now,
+                };
+                refill.max(turn.min(SETTLED_MS - settled))
+            }
+            _ => refill,
+        }
     }
-    fn spend(&mut self) {
+    fn spend(&mut self, now: f64) {
         self.left -= 1.0;
+        self.sent.push_back(now);
     }
 }
 
@@ -97,7 +131,7 @@ impl<S: Copy + PartialEq> ChatOutbox<S> {
             let blocked = if frame == ChatFrame::Ping {
                 0.0
             } else {
-                self.budget.wait(now)
+                self.budget.wait(now, now - since)
             };
             let left = (due - now).max(blocked);
             if left > 0.0 {
@@ -105,7 +139,7 @@ impl<S: Copy + PartialEq> ChatOutbox<S> {
                 continue;
             }
             if frame != ChatFrame::Ping {
-                self.budget.spend();
+                self.budget.spend(now);
             }
             match frame {
                 ChatFrame::Subscribe => self.sent = Some(wanted),
@@ -129,16 +163,20 @@ pub enum FriendsFrame {
 /// Schedule of one friends socket; `S` is the open conversation and page.
 pub struct FriendsOutbox<S> {
     sent: Option<S>,
+    wanted: Option<S>,
+    since: f64,
     typing: bool,
     typed: f64,
     pinged: f64,
     budget: Budget,
 }
-impl<S: PartialEq> FriendsOutbox<S> {
+impl<S: Clone + PartialEq> FriendsOutbox<S> {
     /// `initial` is what the server assumes before the first frame: nothing open.
     pub fn new(now: f64, initial: S) -> Self {
         Self {
             sent: Some(initial),
+            wanted: None,
+            since: now,
             typing: false,
             typed: now,
             pinged: now,
@@ -156,9 +194,13 @@ impl<S: PartialEq> FriendsOutbox<S> {
     ) -> Step<FriendsFrame> {
         let typing = typing_left > 0.0;
         let ping = self.pinged + PING_MS;
-        let blocked = self.budget.wait(now);
-        let frame = if blocked <= 0.0 && self.sent.as_ref() != Some(&wanted) {
-            self.sent = Some(wanted);
+        if self.wanted.as_ref() != Some(&wanted) {
+            self.wanted = Some(wanted);
+            self.since = now;
+        }
+        let blocked = self.budget.wait(now, now - self.since);
+        let frame = if blocked <= 0.0 && self.sent != self.wanted {
+            self.sent = self.wanted.clone();
             self.typing = false;
             FriendsFrame::Select
         } else if blocked <= 0.0
@@ -184,7 +226,7 @@ impl<S: PartialEq> FriendsOutbox<S> {
             return Step::Wait(wait.max(1.0));
         };
         if frame != FriendsFrame::Ping {
-            self.budget.spend();
+            self.budget.spend(now);
         }
         Step::Send(frame)
     }
@@ -287,9 +329,17 @@ mod tests {
         assert_eq!(frames[1], (1_000.0 + LEAVE_MS, ChatFrame::Subscribe));
     }
 
+    fn most_frames_in_ten_seconds(frames: &[(f64, ChatFrame)]) -> usize {
+        let within = |at: f64| {
+            let window = at..at + 10_000.0;
+            frames.iter().filter(|(at, _)| window.contains(at)).count()
+        };
+        frames.iter().map(|(at, _)| within(*at)).max().unwrap_or(0)
+    }
+
     #[test]
     fn rapid_switching_stays_under_the_server_frame_limit() {
-        // A new channel every 50 ms for 30 s: far beyond the server's limit.
+        // A held key: a new channel every 50 ms for 30 s, far beyond the limit.
         let wakes: Vec<f64> = (0..600).map(|i| f64::from(i) * 50.0).collect();
         let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
@@ -299,19 +349,45 @@ mod tests {
             |now| ((now.min(29_950.0) / 50.0) as u32 + 1, false),
             |_| false,
         );
-        for (at, _) in &frames {
-            let window = frames
-                .iter()
-                .filter(|(other, _)| (*at..*at + 10_000.0).contains(other))
-                .count();
-            assert!(window <= 30, "{window} frames within 10 s");
-        }
-        // However long the user keeps switching, no request waits long.
+        let most = most_frames_in_ten_seconds(&frames);
+        assert!((25..=29).contains(&most), "{most} frames within 10 s");
+        // However long the user keeps switching, something is shown now and then.
         for pair in frames.windows(2).filter(|p| p[1].0 < 30_000.0) {
-            assert!(pair[1].0 - pair[0].0 <= REFILL_MS + 50.0, "{pair:?}");
+            assert!(pair[1].0 - pair[0].0 <= 3_000.0, "{pair:?}");
         }
-        // The channel finally left open is the last one requested.
+        // The channel finally left open is the last one requested, promptly.
         assert_eq!(outbox.sent, Some(600));
+        let last = frames
+            .iter()
+            .rfind(|(_, f)| *f == ChatFrame::Subscribe)
+            .unwrap();
+        assert!(last.0 <= 29_950.0 + SETTLED_MS, "{last:?}");
+    }
+
+    #[test]
+    fn browsing_by_hand_never_waits() {
+        // Three channels a second for eight seconds, then at leisure.
+        let mut wakes: Vec<f64> = (0..24).map(|i| f64::from(i) * 340.0).collect();
+        wakes.extend((0..10).map(|i| 9_000.0 + f64::from(i) * 900.0));
+        let opened = |now: f64| wakes.iter().filter(|at| **at <= now).count() as u32;
+        let mut outbox = ChatOutbox::new(0.0, 0);
+        let (frames, _) = run(
+            &mut outbox,
+            20_000.0,
+            &wakes,
+            |now| (opened(now), false),
+            |_| false,
+        );
+        assert!(most_frames_in_ten_seconds(&frames) <= 29);
+        let waits: Vec<f64> = frames
+            .iter()
+            .filter(|(_, f)| *f == ChatFrame::Subscribe)
+            .zip(&wakes)
+            .map(|((sent, _), asked)| sent - asked)
+            .collect();
+        assert_eq!(waits.len(), wakes.len());
+        assert!(waits[..24].iter().all(|wait| *wait == 0.0), "{waits:?}");
+        assert!(waits.iter().all(|wait| *wait <= SETTLED_MS), "{waits:?}");
     }
 
     #[test]

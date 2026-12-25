@@ -303,7 +303,8 @@ Other changes, pinned by tests rather than benchmarks:
   100 ms, and periodic diagnostics JSON is built only while logging is on.
 - Web: an unboosted microphone is sent as a clone of the capture, skipping the
   WebAudio limiter and destination; voice activation reads the meter every 20 ms
-  instead of every 100 ms; one `getStats` walk serves audio and video, runs in its
+  instead of every 100 ms (it has since moved to the browser's audio thread,
+  [audio](audio.md)); one `getStats` walk serves audio and video, runs in its
   own task, and runs every second while WebAudio meters cover speaking (200 ms
   otherwise); remote video tiles update their status from `<video>` media events
   instead of a timer; the own preview rebinds when the local capture changes (a

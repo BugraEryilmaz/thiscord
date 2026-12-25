@@ -121,8 +121,8 @@ Voice activation runs on the browser's audio thread, which keeps its schedule wh
 page does not: a stalled page, a hidden tab or a busy computer neither cuts nor delays
 the start of a word. It consists of standard nodes (`browser_voice/gate.rs`): a scaled,
 rectifying step finds samples at or above the saved threshold, a ladder of delays holds
-each for 500 ms, and the result drives the gain of the sent voice. The page only sets
-the threshold.
+each for 500 ms, and the result, softened to a fade of about 3 ms so that nothing
+clicks, drives the gain of the sent voice. The page only sets the threshold.
 
 Controls: server mute/deafen from the roster override self controls. Remote
 speaking rings use a pass-through `AnalyserNode` in each slot before its gain
@@ -157,6 +157,22 @@ SFU's `remote-inbound-rtp` `jitter`/`fractionLost` for the microphone. Hovering
 missing values stay "unavailable". The values also fill the shared
 `AudioQuality` fields they map to (`sfu_hop_rtt_ms`, received/lost packets,
 `network.uplink_*`).
+
+Staying live after an interruption (`browser_lag.rs`): when a connection stalls and then
+delivers everything at once, the browser plays it only slightly faster than it was
+spoken, deepens its jitter buffer to the length of the stall and is slow to give that up
+(measured after 4 and 6 s without a connection: still 1.4 to 1.8 s late 12 s after it
+returned; after 8 s and more Chrome started afresh by itself). The same report walk
+reads each stream's buffer. If one stays 250 ms deep for a second (beyond what keeps
+sound and picture together) although packets arrive evenly again, the call accepts the
+server's last offer once more with another SSRC for that stream, then as it was. That is
+local: the browser starts a new, empty buffer within about 40 ms, the answer is the one
+the server already has, and tracks, encryption and transport stay. The other SSRC is
+needed: if the stream only leaves and returns under its own, Chrome plays it past
+WebAudio, and the page falls silent. Only Chromium-based browsers do this, since only
+there it was verified by the sound that arrives; Safari and Firefox catch up at their
+own pace. A connection that keeps filling the buffer is left alone for 4 s, then 15 s, a
+minute and five. The desktop's own jitter buffer returns to the newest audio by itself.
 
 Soundboard: the voice-bar Soundboard grid works as on desktop; see
 [soundboard.md](soundboard.md#web-client).
@@ -422,8 +438,10 @@ call spawns stay on these threads, so blocking or heavy work it needs is handed 
 app's runtime. Nor do they wait for a lock that an ordinary thread may hold while it
 waits for a processor: status for the UI, settings, roster, screen and camera state and
 the soundboard belong to a companion task on the app's runtime (`native_voice/desk.rs`),
-which the call only leaves notes for (at most 64; the newest roster is always kept),
-and received video and `getStats` run there too. `call_thread_priority` in diagnostics
+which the call only leaves notes for (at most 64; the newest roster is always kept).
+Received video runs there too. Connection statistics take a lock every received packet
+needs, so they are read on the call's own threads (`audio/statistics.rs`) and the
+app's runtime only gets the finished reports. `call_thread_priority` in diagnostics
 records the result. Linux keeps its default policy: raising it needs rtkit.
 
 Two automated checks on Windows confine the test to two processors that eight other
@@ -1439,7 +1457,11 @@ and 30 incoming frames/second. Publisher ingress is capped at 100 packets/second
 and 1500 bytes/packet. Exceeding a limit, or sending a track the offer did not
 negotiate, ends the connection with a final `Error` naming the cause (and a
 `voice media refused` log with its reason), rather than an access revocation or a
-silent close that the client would try to resume. Independent outgoing microphone, video and shared-audio
+silent close that the client would try to resume. Audio that queued up somewhere during
+an interruption and then arrives at once is different (`voice/intake.rs`): its packets
+come faster than their timestamps advance after having waited 300 ms or more. The server
+drops them up to the last 80 ms, so listeners do not hear the call late from then on, and
+they do not count against the limit (more than 1,000 a second do). Independent outgoing microphone, video and shared-audio
 writers isolate application backpressure. Audio queues have 32 packet slots,
 32 KiB byte budgets (including in-flight writes) and 100 ms enqueue-to-write
 deadlines. Expired microphone packets are dropped, including expiry while waiting

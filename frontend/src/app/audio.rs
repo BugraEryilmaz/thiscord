@@ -10,11 +10,9 @@ use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 
 /// Status poll interval during a call or device test.
 const ACTIVE_POLL_MS: f64 = 500.0;
-/// Otherwise nothing outside this window changes the status unannounced: joining a
-/// call or starting a test ends the wait, global shortcuts and the overlay send
-/// `TOGGLED_EVENT`, and this only bounds it.
-const IDLE_POLL_MS: f64 = 60_000.0;
-/// The admin relay of another device's audio announces nothing.
+/// Otherwise nothing changes the status unannounced: joining a call or starting a
+/// test ends the wait, and global shortcuts and the overlay send `TOGGLED_EVENT`.
+/// Only the admin relay of another device's audio must be asked.
 const REMOTE_IDLE_POLL_MS: f64 = 2_000.0;
 /// Every Nth status poll (2 s at the active 500 ms cadence) requests the full
 /// quality report for the connection tooltip and diagnostics; the others fetch
@@ -382,21 +380,25 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                     .audio_status
                     .with(|s| s.as_ref().is_some_and(|s| s.running))
         });
-        let idle_ms = if ui.audio_control.is_remote() {
-            REMOTE_IDLE_POLL_MS
-        } else {
-            IDLE_POLL_MS
-        };
-        let poll_ms = move |active: bool| if active { ACTIVE_POLL_MS } else { idle_ms };
+        async fn next_poll(wake: &Wake, active: bool, remote: bool) {
+            if active {
+                wake.wait(ACTIVE_POLL_MS).await;
+            } else if remote {
+                wake.wait(REMOTE_IDLE_POLL_MS).await;
+            } else {
+                wake.notified().await;
+            }
+        }
+        let remote = ui.audio_control.is_remote();
         let (voice_wake, audio_wake) = (Wake::default(), Wake::default());
         for (active, wake) in [
             (in_call, voice_wake.clone()),
             (audio_active, audio_wake.clone()),
         ] {
+            // At the end as well: the last poll releases the push-to-talk key.
             Effect::new(move |_| {
-                if active.get() {
-                    wake.notify();
-                }
+                active.track();
+                wake.notify();
             });
         }
         leptos::task::spawn_local(async move {
@@ -444,7 +446,7 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                                     ui.voice.set(status);
                                 }
                             }
-                            voice_wake.wait(poll_ms(in_call.get_untracked())).await;
+                            next_poll(&voice_wake, in_call.get_untracked(), remote).await;
                         }
                     };
                     let audio = async move {
@@ -494,7 +496,7 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                             }
                             // Without voice or a device test nothing here changes
                             // quickly. Joining or starting a test wakes this loop.
-                            audio_wake.wait(poll_ms(audio_active.get_untracked())).await;
+                            next_poll(&audio_wake, audio_active.get_untracked(), remote).await;
                         }
                     };
                     futures_util::future::join(voice, audio).await;
