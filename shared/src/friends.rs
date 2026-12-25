@@ -10,6 +10,10 @@ pub const FRIENDS_SOCKET_PATH: &str = "/api/v1/friends/socket";
 /// socket, so the server may omit an unchanged history (see `Snapshot::history`).
 /// Older servers ignore the query; older clients never send it.
 pub const RETAINED_HISTORY_QUERY: &str = "history=retained";
+/// Socket query opt-in: after the first [`ServerEvent::Snapshot`] the server sends
+/// only what differs from it as [`ServerEvent::Changes`], and nothing while nothing
+/// changes. Older servers ignore the query and keep sending snapshots.
+pub const CHANGES_QUERY: &str = "changes=1";
 pub const VERSION: u8 = 1;
 pub const MAX_RELATIONSHIPS: usize = 200;
 pub const DIRECT_ATTACHMENTS_PATH: &str = "/api/v1/direct-attachments";
@@ -236,6 +240,173 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guild_invitations: Vec<crate::permissions::GuildInvitation>,
 }
+/// The difference between two consecutive snapshots of one socket, whose friends
+/// and groups are the same conversations in the same order.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    /// Every other field of the new snapshot (its friends, groups and history are
+    /// empty), if one of them changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<Snapshot>,
+    /// Rows that replace the ones of the same conversations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friends: Vec<Friend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// Absent while the selected conversation's page is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryChange>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryChange {
+    /// How many of the oldest messages left the page: `messages` then replaces
+    /// messages with the same ID and appends the others. Absent when `messages`
+    /// is the whole page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<usize>,
+    pub messages: Vec<DirectMessage>,
+    pub older: Option<PageCursor>,
+}
+impl HistoryChange {
+    fn between(old: Option<&History>, new: &History) -> Self {
+        let patch = old.and_then(|old| {
+            let first = new.messages.first()?.id;
+            let dropped = old.messages.iter().position(|m| m.id == first)?;
+            let kept = &old.messages[dropped..];
+            let same = kept.len() <= new.messages.len()
+                && kept.iter().zip(&new.messages).all(|(a, b)| a.id == b.id);
+            same.then(|| Self {
+                dropped: Some(dropped),
+                messages: new
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, message)| kept.get(*at) != Some(message))
+                    .map(|(_, message)| message.clone())
+                    .collect(),
+                older: new.older.clone(),
+            })
+        });
+        patch.unwrap_or_else(|| Self {
+            dropped: None,
+            messages: new.messages.clone(),
+            older: new.older.clone(),
+        })
+    }
+}
+impl Snapshot {
+    /// What a client holding `old`, both with their histories, must learn.
+    /// `None` when the lists themselves differ and a whole snapshot is needed.
+    pub fn changes_since(&self, old: &Snapshot) -> Option<Changes> {
+        fn changed<T: Clone + PartialEq>(
+            old: &[T],
+            new: &[T],
+            id: impl Fn(&T) -> ConversationId,
+        ) -> Option<Vec<T>> {
+            (old.len() == new.len() && old.iter().zip(new).all(|(a, b)| id(a) == id(b))).then(
+                || {
+                    old.iter()
+                        .zip(new)
+                        .filter(|(a, b)| a != b)
+                        .map(|(_, b)| b.clone())
+                        .collect()
+                },
+            )
+        }
+        let friends = changed(&old.friends, &self.friends, |f| f.conversation_id)?;
+        let groups = changed(&old.groups, &self.groups, |g| g.conversation_id)?;
+        let page = (self.conversation_id, &self.before);
+        let held = (page == (old.conversation_id, &old.before))
+            .then_some(old.history.as_ref())
+            .flatten();
+        let history = self
+            .history
+            .as_ref()
+            .filter(|new| held != Some(*new))
+            .map(|new| HistoryChange::between(held, new));
+        let rest = self.rest();
+        Some(Changes {
+            rest: (rest != old.rest()).then_some(rest),
+            friends,
+            groups,
+            history,
+        })
+    }
+    /// This snapshot without its friends, groups and history.
+    fn rest(&self) -> Snapshot {
+        Snapshot {
+            friends: vec![],
+            groups: vec![],
+            history: None,
+            calls: self.calls.clone(),
+            conversation_id: self.conversation_id,
+            before: self.before.clone(),
+            typing: self.typing.clone(),
+            own_status: self.own_status.clone(),
+            accepts_activity: self.accepts_activity,
+            group_calls: self.group_calls.clone(),
+            guild_invitations: self.guild_invitations.clone(),
+        }
+    }
+    /// The snapshot `changes` was computed for, given the one before it.
+    pub fn apply(&mut self, changes: Changes) {
+        let Changes {
+            rest,
+            friends,
+            groups,
+            history,
+        } = changes;
+        let rest = rest.unwrap_or_else(|| self.rest());
+        let page = (rest.conversation_id, &rest.before);
+        let held = (page == (self.conversation_id, &self.before))
+            .then(|| self.history.take())
+            .flatten();
+        let mut new = Snapshot {
+            friends: std::mem::take(&mut self.friends),
+            groups: std::mem::take(&mut self.groups),
+            history: held,
+            ..rest
+        };
+        for friend in friends {
+            if let Some(row) = new
+                .friends
+                .iter_mut()
+                .find(|f| f.conversation_id == friend.conversation_id)
+            {
+                *row = friend;
+            }
+        }
+        for group in groups {
+            if let Some(row) = new
+                .groups
+                .iter_mut()
+                .find(|g| g.conversation_id == group.conversation_id)
+            {
+                *row = group;
+            }
+        }
+        if let Some(change) = history {
+            let mut messages = match (change.dropped, new.history.take()) {
+                (Some(dropped), Some(mut held)) => {
+                    held.messages.drain(..dropped.min(held.messages.len()));
+                    held.messages
+                }
+                _ => vec![],
+            };
+            for message in change.messages {
+                match messages.iter_mut().find(|m| m.id == message.id) {
+                    Some(row) => *row = message,
+                    None => messages.push(message),
+                }
+            }
+            new.history = Some(History {
+                messages,
+                older: change.older,
+            });
+        }
+        *self = new;
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -390,6 +561,10 @@ pub enum ServerEvent {
     Snapshot {
         snapshot: Box<Snapshot>,
     },
+    /// Only on sockets opened with [`CHANGES_QUERY`], after their first snapshot.
+    Changes {
+        changes: Box<Changes>,
+    },
     Pong {},
     Revoked {},
     Error {
@@ -400,6 +575,94 @@ pub enum ServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(n: u32, content: &str) -> DirectMessage {
+        let id = format!("00000000-0000-0000-0000-{n:012}");
+        serde_json::from_value(
+            serde_json::json!({"id":id,"conversation_id":id,"client_id":id,
+            "author_id":id,"content":content,"created_at":"2026-10-23T14:00:00Z"}),
+        )
+        .unwrap()
+    }
+    fn friend(n: u32) -> Friend {
+        let id = format!("00000000-0000-0000-0000-{n:012}");
+        serde_json::from_value(
+            serde_json::json!({"conversation_id":id,"relationship":"friend","online":false,
+            "person":{"id":id,"username":"u","display_name":"U","avatar_id":null}}),
+        )
+        .unwrap()
+    }
+    fn selected(n: u32, messages: Vec<DirectMessage>) -> Snapshot {
+        Snapshot {
+            friends: (1..=100).map(friend).collect(),
+            conversation_id: Some(friend(n).conversation_id),
+            history: Some(History {
+                messages,
+                older: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Applying the changes on the wire always reproduces the new snapshot.
+    #[test]
+    fn changes_reproduce_the_snapshot_and_carry_only_what_changed() {
+        let page = |from: u32| (from..from + 50).map(|n| message(n, "text")).collect();
+        let base = selected(1, page(1));
+        let mut arrived = selected(1, page(2));
+        arrived.friends[4].unread_count = 1;
+        arrived.typing = vec![friend(1).person.id];
+        let mut edited = base.clone();
+        edited.history.as_mut().unwrap().messages[7] = message(8, "edited");
+        let cases = [
+            (arrived, 1, 1),                 // One message in, one out.
+            (edited, 0, 1),                  // An edit in place.
+            (base.clone(), 0, 0),            // Nothing.
+            (selected(2, page(100)), 0, 50), // Another conversation.
+            (selected(1, page(30)), 0, 29),  // Many missed messages.
+            (selected(1, page(300)), 0, 50), // No overlap.
+            (selected(1, vec![]), 0, 0),     // Emptied.
+            (
+                Snapshot {
+                    friends: base.friends.clone(),
+                    ..Default::default()
+                },
+                0,
+                0,
+            ),
+        ];
+        for (at, (new, friends, messages)) in cases.into_iter().enumerate() {
+            let changes = new.changes_since(&base).unwrap();
+            assert_eq!(changes.friends.len(), friends, "case {at}");
+            let sent = changes.history.as_ref().map_or(0, |h| h.messages.len());
+            assert_eq!(sent, messages, "case {at}");
+            let wire = serde_json::to_string(&changes).unwrap();
+            let mut held = base.clone();
+            held.apply(serde_json::from_str(&wire).unwrap());
+            assert!(held == new, "case {at}");
+        }
+        // One more message in a conversation of 50 costs well under a kilobyte.
+        let mut next = base.clone();
+        next.history
+            .as_mut()
+            .unwrap()
+            .messages
+            .push(message(51, "hi"));
+        let wire = serde_json::to_string(&next.changes_since(&base).unwrap()).unwrap();
+        assert!(wire.len() < 800, "{} bytes", wire.len());
+    }
+
+    #[test]
+    fn a_changed_friend_list_needs_a_whole_snapshot() {
+        let base = selected(1, vec![]);
+        let mut removed = base.clone();
+        removed.friends.remove(3);
+        assert!(removed.changes_since(&base).is_none());
+        let mut reordered = base.clone();
+        reordered.friends.swap(0, 1);
+        assert!(reordered.changes_since(&base).is_none());
+    }
+
     #[test]
     fn legacy_private_messages_and_sends_default_additive_fields() {
         let id = "00000000-0000-0000-0000-000000000001";

@@ -568,7 +568,10 @@ async fn sockets_authenticate_reconnect_and_revoke() {
 }
 
 async fn session_socket(address: std::net::SocketAddr, token: &str) -> Socket {
-    let mut request = format!("ws://{address}{SOCKET_PATH}")
+    session_socket_with(address, token, "").await
+}
+async fn session_socket_with(address: std::net::SocketAddr, token: &str, query: &str) -> Socket {
+    let mut request = format!("ws://{address}{SOCKET_PATH}{query}")
         .into_client_request()
         .unwrap();
     request
@@ -603,6 +606,51 @@ async fn pushed(socket: &mut Socket, serial: u64, kind: &str) -> Value {
     .await
     .expect("commit did not push an update")
 }
+/// Only clients that ask get binary frames, and only for large ones.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL; CI runs with --include-ignored"]
+async fn large_frames_are_compressed_for_clients_that_ask() {
+    use thiscord_shared::frames::{COMPRESSED_QUERY, expand};
+    let _guard = TEST_LOCK.lock().await;
+    let db = database();
+    let (app, owner, guest, _, state, channel) = setup(&db).await;
+    let guild = state["guild"]["id"].clone();
+    for n in 0..20 {
+        chat(&app, &owner, json!({"action":"send","guild_id":guild,"channel_id":channel,"client_id":Uuid::new_v4(),"content":format!("Message {n}")}), StatusCode::OK).await;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = json!({"version":1,"event":{"type":"subscribe","subscription":1,"guild_id":guild,"channel_id":channel}}).to_string();
+    let mut plain = session_socket(address, &guest).await;
+    let mut asked = session_socket_with(address, &guest, &format!("?{COMPRESSED_QUERY}")).await;
+    let mut histories = vec![];
+    for (socket, compressed) in [(&mut plain, false), (&mut asked, true)] {
+        // Short frames stay text either way.
+        event(socket, "authenticated").await;
+        socket
+            .send(WsMessage::Text(request.clone().into()))
+            .await
+            .unwrap();
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(matches!(frame, WsMessage::Binary(_)), compressed);
+        let json = match frame {
+            WsMessage::Binary(frame) => {
+                let json = expand(&frame).unwrap();
+                assert!(frame.len() * 3 < json.len(), "{} bytes", frame.len());
+                json
+            }
+            frame => frame.into_text().unwrap().to_string(),
+        };
+        let subscribed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(subscribed["event"]["type"], "subscribed");
+        histories.push(subscribed["event"]["history"]["messages"].clone());
+    }
+    assert_eq!(histories[0], histories[1]);
+    assert_eq!(histories[0].as_array().unwrap().len(), 20);
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL; CI runs with --include-ignored"]
 async fn session_socket_subscriptions_push_unread_switch_resync_and_revoke() {

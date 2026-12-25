@@ -28,7 +28,10 @@ are dropped the next time the server list loads.
 After sign-in or a restored session, the app reopens where the account last was
 on this device: the last server (at its remembered channel), the last direct or
 group conversation, or Home. The server is reopened once the session's server
-list has loaded and only if it is still listed; a conversation waits for the
+list has loaded and only if it is still listed (its `ViewGuild` request leaves
+together with the list's, to save a round trip, and by the web client already with the
+check of its session: `thiscord.last-account.v1` holds the account ID that was signed
+in last until it signs out); a conversation waits for the
 friends snapshot and reopens only while that friend or group is still listed.
 Anything else, or a `ViewGuild` refusal, falls back to Home without an error.
 A pending invite link and anything that navigates before the lists load (your
@@ -57,8 +60,11 @@ a red count when messages mention you; the button's accessible name says so.
 Muted channels never count, the same as their sidebar badges. The open server's
 counts come live from its chat subscription. Other servers are read with
 `ChatRequest::Unread` (only channels you may read, see `docs/chat.md`) when they
-first appear in the session's server list, after a server message alert and
-every two minutes while the app is visible. Requests go one at a time, each
+first appear in the session's server list, after a server message alert, after an
+unread hint and when the notification socket reconnects. Hints cover what raises no
+alert: messages in muted channels, deletions and reads on another device
+(`notifications::UNREAD_QUERY`, see `docs/notifications.md`); nothing polls.
+Requests go one at a time, each
 server at most once every 15 seconds, and alert bursts within two seconds share
 one request, so a busy server cannot cause a request storm. Counts reset with
 the session.

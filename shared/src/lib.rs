@@ -10,6 +10,7 @@ pub mod camera;
 pub mod chat;
 pub mod diagnostics;
 pub mod error;
+pub mod frames;
 pub mod friends;
 pub mod h264;
 pub mod huddles;

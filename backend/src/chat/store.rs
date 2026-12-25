@@ -274,6 +274,8 @@ pub(super) fn dispatch(
     let mut c = connection(pool)?;
     let mut change = None;
     let mut notification_recipients = vec![];
+    // Who else's counts a deletion or a read changed, and where.
+    let mut recounted = None;
     let is_send = matches!(command, ChatRequest::Send { .. });
     let response = checked_session(
         &mut c,
@@ -536,6 +538,10 @@ pub(super) fn dispatch(
                         &[&message_id.to_string()],
                     )?;
                     event(c, guild, channel_id, message_id)?;
+                    recounted = Some((
+                        channel_id,
+                        crate::notifications::guild_recipients(c, guild)?,
+                    ));
                     change = Some(super::notifications::Change::Message(guild, channel_id));
                     Ok(ChatResponse::Message {
                         message: Box::new(message(c, message_id)?),
@@ -638,6 +644,7 @@ pub(super) fn dispatch(
                         ],
                     )?;
                     if advanced > 0 {
+                        recounted = Some((channel_id, vec![actor]));
                         change = Some(super::notifications::Change::Read(guild, actor));
                     }
                     Ok(ChatResponse::Done)
@@ -655,6 +662,9 @@ pub(super) fn dispatch(
             Ok(response)
         },
     )?;
+    if let Some((channel, recipients)) = recounted {
+        crate::notifications::unread_changed(guild, channel, recipients);
+    }
     if is_send
         && change.is_some()
         && let ChatResponse::Message { message } = &response

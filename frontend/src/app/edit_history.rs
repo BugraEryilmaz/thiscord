@@ -4,6 +4,7 @@
 use super::{
     Ui,
     icons::{Glyph, Icon},
+    message_content::{Markup, markup},
 };
 use leptos::prelude::*;
 use thiscord_shared::{
@@ -146,7 +147,7 @@ pub(super) fn Edited(
                             <span class="edit-version-badge">{move || crate::i18n::t("Current")}</span>
                             <time>{move || edited_at.get().map(|at| thiscord_frontend::localized_format!(crate::i18n::language(), "Edited {}", crate::i18n::datetime(at))).unwrap_or_default()}</time>
                         </p>
-                        <div class="message-text whitespace-pre-wrap break-words">{move || super::message_content::render(&content.get(), ui, guild)}</div>
+                        <div class="message-text whitespace-pre-wrap break-words" use:markup=Markup::new(content, ui, guild)></div>
                     </li>
                     {move || history.get().map(|versions| {
                         let count = versions.len();
@@ -165,7 +166,7 @@ pub(super) fn Edited(
                                         <span aria-hidden="true">" → "</span>
                                         <time class="text-muted">{thiscord_frontend::localized_format!(crate::i18n::language(), "replaced {}", crate::i18n::clock(version.replaced_at))}</time>
                                     </p>
-                                    <div class="message-text whitespace-pre-wrap break-words">{super::message_content::render(&version.content, ui, guild)}</div>
+                                    <div class="message-text whitespace-pre-wrap break-words" use:markup=Markup::new(version.content, ui, guild)></div>
                                 </li>
                             }
                         }).collect_view()

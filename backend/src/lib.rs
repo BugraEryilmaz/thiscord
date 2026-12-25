@@ -7,6 +7,7 @@ pub mod chat;
 pub mod client_ip;
 pub mod db;
 pub mod diagnostics;
+mod frames;
 pub mod friends;
 pub mod limits;
 pub mod notifications;

@@ -122,9 +122,7 @@ pub fn screen_supported() -> bool {
 }
 /// Chromium browsers (Chrome, Edge) can include tab or system audio.
 pub fn screen_audio_supported() -> bool {
-    web_sys::window()
-        .and_then(|w| Reflect::get(&w.navigator(), &"userAgentData".into()).ok())
-        .is_some_and(|value| value.is_object())
+    super::media::chromium()
 }
 
 /// Received video and own-slot senders of one negotiated attempt.

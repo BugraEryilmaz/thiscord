@@ -49,7 +49,7 @@ impl DeviceTest {
                 Microphone::open(&Capture::from_settings(settings), test.output.context()).await;
             match opened {
                 Ok(microphone) => {
-                    microphone.set_boost(settings.input_gain);
+                    microphone.set_processing(settings);
                     microphone.set_sending(false, SendRoute::Processed);
                     if loopback {
                         microphone.loopback(test.output.input());
@@ -84,7 +84,7 @@ impl DeviceTest {
         self.output
             .set_master(settings.output_volume, settings.deafened);
         if let Some(microphone) = &self.microphone {
-            microphone.set_boost(settings.input_gain);
+            microphone.set_processing(settings);
         }
     }
     pub fn stop(&self) {

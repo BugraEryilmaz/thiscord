@@ -237,6 +237,20 @@ pub(super) struct AlertGrant {
     preferences: Preferences,
     guild_icon_id: Option<thiscord_shared::GuildIconId>,
 }
+impl AlertGrant {
+    /// What a client that keeps unread counts learns when `candidate` is no alert:
+    /// only for channels this account may read.
+    pub fn unread(&self, candidate: &Candidate) -> Option<ServerEvent> {
+        match candidate.target {
+            Target::Channel { guild_id, .. }
+                if self.authorized && candidate.kind == Kind::GuildMessage =>
+            {
+                Some(ServerEvent::Unread { guild_id })
+            }
+            _ => None,
+        }
+    }
+}
 /// Guild channel alerts without a call. Private calls and ringing calls always
 /// recheck the database, because their state changes without an access commit.
 pub(super) fn reusable(candidate: &Candidate) -> bool {
@@ -247,6 +261,7 @@ pub(super) fn reusable(candidate: &Candidate) -> bool {
 /// evaluated at this time (do-not-disturb and snoozes expire without writes).
 pub(super) fn granted(candidate: Candidate, actor: AccountId, grant: &AlertGrant) -> Option<Alert> {
     if !grant.authorized
+        || candidate.silent
         || candidate.actor == Some(actor)
         || candidate
             .recipients

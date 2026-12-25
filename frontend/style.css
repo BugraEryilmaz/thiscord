@@ -36,7 +36,7 @@
   --color-welcome-peach: #ffc9ad;
   --font-welcome: "Bricolage Grotesque", "Trebuchet MS", sans-serif;
   /* Thiscord's display face (also the website's) for titles; UI text stays on the system face. */
-  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque Bold", ui-sans-serif, system-ui, sans-serif;
 }
 
 /* Appearance settings override the @theme colors on <html>; see appearance.rs.
@@ -73,6 +73,9 @@
 .bg-brand:not(:disabled) { color: var(--color-on-brand); }
 
 /* One silhouette for the app and website; currentColor preserves contrast. */
+/* The start screen in index.html, until the app shows its own. The desktop's
+   overlay and notification windows load the same page by fragment, transparent. */
+#boot > :target ~ main { display: none; }
 .brand-mark { display: block; flex-shrink: 0; background-color: currentColor; mask: url("./brand-assets/thiscord-mark.png") center / contain no-repeat; -webkit-mask: url("./brand-assets/thiscord-mark.png") center / contain no-repeat; }
 
 /* ---- Thiscord design system ----
@@ -356,9 +359,9 @@ dialog header > button.icon-button:last-child svg { width: 18px; height: 18px; }
 /* The account ribbon spans the rail and channel list; content keeps its height. */
 .app-shell { --sidebar-width: 256px; --dock-height: 84px; height: 100dvh; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px); }
 .app-shell.in-voice { --dock-height: 186px; }
-.app-shell:has(.user-dock button.bg-red-700) { --dock-height: 218px; }
+.app-shell.recording-audio { --dock-height: 218px; }
 /* The huddle status line adds one row to the dock. */
-.app-shell.in-voice:has(.user-dock .huddle-status) { --dock-height: 224px; }
+.app-shell.in-voice.in-huddle { --dock-height: 224px; }
 .app-main { margin-left: 80px; height: 100%; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .app-main.settings-page { padding: 24px 24px var(--dock-height); gap: 20px; }
 .server-rail { position: fixed; inset: 0 auto 0 env(safe-area-inset-left, 0px); z-index: 20; width: 80px; display: flex; flex-direction: column; align-items: center; padding: calc(4px + env(safe-area-inset-top, 0px)) 0 calc(var(--dock-height) + 8px); background: var(--color-rail); border-right: 1px solid var(--tint-4); }
@@ -485,8 +488,9 @@ dialog header > button.icon-button:last-child svg { width: 18px; height: 18px; }
   .user-dock .voice-action { width: 100%; }
 }
 
-/* The overlay is a separate, transparent native window. */
-html:has(.voice-overlay), body:has(.voice-overlay) {
+/* The overlay is a separate, transparent native window. Root classes come from
+   main.rs: `:has()` on the root makes every DOM change re-check the document. */
+html.overlay-window, html.overlay-window body {
   background: transparent;
   overflow: hidden;
   margin: 0;
@@ -566,7 +570,6 @@ html:has(.voice-overlay), body:has(.voice-overlay) {
 .overlay-muted-hint { flex-shrink: 0; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--color-danger) 65%, black); color: var(--color-white); font-size: 11px; font-weight: 700; text-shadow: none; }
 
 /* Content-sized native banners and the matching in-app fallback. */
-html:has(.notification-window), body:has(.notification-window) { margin: 0; background: transparent; overflow: hidden; }
 .notification-window { max-height: 100dvh; overflow-y: auto; }
 .notification-stack { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
 .notification-card { padding: 14px; border: 1px solid var(--tint-8); border-radius: 12px; background: var(--color-panel); color: var(--color-content); box-shadow: 0 3px 7px #0005; }
@@ -714,7 +717,9 @@ html:has(.notification-window), body:has(.notification-window) { margin: 0; back
 .settings-close:hover { color: var(--color-white); }
 .settings-close:disabled { opacity: .35; cursor: wait; }
 .settings-content { flex: 1; min-height: 0; padding: 24px 32px 32px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.settings-content > * + * { margin-top: 20px; }
+/* Not `* + *`: a sibling rule that can match any element makes the browser
+   restyle every following sibling, app-wide, whenever a row is removed. */
+.settings-content > :not(:where(:first-child)) { margin-top: 20px; }
 .settings-card { display: flex; flex-direction: column; gap: 16px; padding: 24px; border: 1px solid var(--tint-6); border-radius: var(--radius-lg); background: var(--color-panel); box-shadow: var(--shadow-1); }
 .settings-card, .settings-content fieldset { min-width: 0; }
 .settings-card h3, .settings-section-title { font-size: 16px; font-weight: 600; letter-spacing: -.005em; }
@@ -1197,6 +1202,11 @@ button.stream-live-badge:hover { background: color-mix(in srgb, var(--color-dang
 .chat-online::before { content: ""; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%; background: var(--color-success); }
 
 /* The public page is scoped so desktop/admin surfaces retain their own theme. */
+/* The app's titles: only the bold weight, at the sizes it uses. The second file
+   loads only when a title contains one of its letters. */
+@font-face { font-family: "Bricolage Grotesque Bold"; src: url("./welcome-assets/bricolage-grotesque-bold-ext.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
+@font-face { font-family: "Bricolage Grotesque Bold"; src: url("./welcome-assets/bricolage-grotesque-bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; unicode-range: U+20-7E, U+A0-FF, U+11E-11F, U+130-131, U+15E-15F, U+2013-2014, U+2018-2019, U+201C-201D, U+2022, U+2026, U+20AC, U+20BA; }
+/* The website's, in every weight. */
 @font-face { font-family: "Bricolage Grotesque"; src: url("./welcome-assets/bricolage-grotesque.ttf") format("truetype"); font-weight: 200 800; font-style: normal; font-display: swap; }
 .invite-page { min-height: 100dvh; }
 .invite-main { width: min(620px, calc(100% - 40px)); margin: 24px auto 80px; }
@@ -1217,7 +1227,7 @@ button.stream-live-badge:hover { background: color-mix(in srgb, var(--color-dang
 .invite-downloads .welcome-download-list { margin-bottom: 18px; }
 .invite-downloads .welcome-requirements { margin-bottom: 18px; }
 .invite-downloads .welcome-retry { margin-right: 20px; }
-html:has(.welcome-page) { scroll-behavior: smooth; scroll-padding-top: 28px; background: var(--color-welcome-cloud); }
+html.welcome-window { scroll-behavior: smooth; scroll-padding-top: 28px; background: var(--color-welcome-cloud); }
 .welcome-page { background: var(--color-welcome-cloud); color: var(--color-welcome-ink); font-family: "Segoe UI", "Helvetica Neue", sans-serif; font-size: 16px; line-height: 1.6; overflow: clip; }
 .welcome-page h1, .welcome-page h2, .welcome-page h3, .welcome-logo { font-family: var(--font-welcome); }
 .welcome-page a, .welcome-page button { -webkit-tap-highlight-color: transparent; }
@@ -1372,7 +1382,7 @@ html:has(.welcome-page) { scroll-behavior: smooth; scroll-padding-top: 28px; bac
   .welcome-message { padding: 13px 10px; gap: 8px; }
   .welcome-message p { font-size: 12px; }
 }
-@media (prefers-reduced-motion: reduce) { html:has(.welcome-page) { scroll-behavior: auto; } }
+@media (prefers-reduced-motion: reduce) { html.welcome-window { scroll-behavior: auto; } }
 
 /* ---- Web client: phones and touch screens ----
    Phones show navigation (server rail + channel or friends list) or the open
@@ -1426,7 +1436,7 @@ html:has(.welcome-page) { scroll-behavior: smooth; scroll-padding-top: 28px; bac
    settings, push-to-talk, mute and deafen) and reserve room above it. */
 @media (max-width: 767px) {
   .app-shell.mobile-content.in-voice { --dock-height: 156px !important; }
-  .app-shell.mobile-content.in-voice:has(.user-dock .huddle-status) { --dock-height: 194px !important; }
+  .app-shell.mobile-content.in-voice.in-huddle { --dock-height: 194px !important; }
   .mobile-content.in-voice .user-dock { display: block; }
   .mobile-content.in-voice .app-main { padding-bottom: calc(var(--dock-height) + 8px + env(safe-area-inset-bottom, 0px)); }
   .mobile-content .user-dock .dock-profile, .mobile-content .user-dock .dock-settings, .mobile-content .user-dock .browser-voice-hint { display: none; }

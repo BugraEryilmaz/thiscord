@@ -268,6 +268,10 @@ It excludes DSP, devices and encrypted/network overhead. Audio tests also retain
 a real 31-second silent interval across two encrypted hops to exercise transport
 keepalives; physical NAT/TURN and acoustic acceptance remain separate.
 Production WASM and signed installers also retain thin LTO and one codegen unit.
+Trunk builds the WASM with the `web` profile (`Cargo.toml`): release, optimized for
+size with fat LTO, and `wasm-opt -Oz`. The WASM job then compresses the `/app`
+bundle and fails when the module exceeds the size budget in
+`frontend/examples/compress_assets.rs` ([client performance](client-performance.md)).
 
 Compare a second successful run on the same runners with the first cold run.
 Inspect compilation, CLI installation, cache transfer, job queue, and artifact

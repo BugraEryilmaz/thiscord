@@ -483,7 +483,12 @@ pub(super) fn PickerHost(ui: Ui) -> impl IntoView {
         _ => me(ui).into_iter().collect(),
     });
     let room = Memo::new(move |_| MAX_GROUP_MEMBERS.saturating_sub(existing.with(Vec::len)));
+    // The dialog stays in the page while it is closed; a row per friend need not.
+    let open = Memo::new(move |_| ui.friends.picker.with(Option::is_some));
     let friends = Memo::new(move |_| {
+        if !open.get() {
+            return vec![];
+        }
         let needle = query.get().trim().to_lowercase();
         ui.friends.snapshot.with(|s| {
             let mut list: Vec<Person> = s
@@ -622,7 +627,7 @@ pub(super) fn PickerHost(ui: Ui) -> impl IntoView {
                 </Show>
                 <ul id="group-picker-list" class="group-picker-list" aria-label=move || crate::i18n::t("Friends")
                     on:keydown=move |e| super::keyboard::rove_items(&e, "input[type=checkbox]:not(:disabled)")>
-                    <Show when=move || friends.with(Vec::is_empty)>
+                    <Show when=move || open.get() && friends.with(Vec::is_empty)>
                         <li class="px-3 py-6 text-center text-sm text-muted">{move || if query.with(|q| q.trim().is_empty()) { crate::i18n::t("Add friends first to start a group.") } else { crate::i18n::t("No friends match your search.") }}</li>
                     </Show>
                     <For each=move || friends.get() key=|p| p.id children=move |p| {

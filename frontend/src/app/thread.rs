@@ -8,10 +8,16 @@ use crate::app::{
     Draft, Ui,
     friends::Direct,
     icons::{Glyph, Icon},
+    message_content::{Markup, markup},
+    wake::set_changed,
 };
-use leptos::prelude::*;
-use std::cell::Cell;
+use leptos::{either::Either, prelude::*};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 use thiscord_frontend::attachments::{Length, PendingSend as Pending, can_send, length};
+use thiscord_frontend::live_edge::{self, Mover, Place};
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId, MessageId, Timestamp,
     chat::{ChatMessage, ChatRequest, ChatResponse},
@@ -19,6 +25,7 @@ use thiscord_shared::{
     ids::ConversationId,
     permissions::Permission,
 };
+use wasm_bindgen::{JsCast, closure::Closure};
 
 /// Unresolved sends per conversation; the draft stays when the limit is hit.
 pub(super) const PENDING_LIMIT: usize = 20;
@@ -121,7 +128,6 @@ fn mouse_recent() -> bool {
 /// Whether focus may move to the composer without taking it from something
 /// that is using the keyboard: a field, a dialog, a menu or another widget.
 fn focus_free(target: Option<web_sys::EventTarget>) -> bool {
-    use wasm_bindgen::JsCast;
     if crate::app::audio::editable(target.clone()) || crate::app::dialog::modal_open() {
         return false;
     }
@@ -288,7 +294,7 @@ impl Room {
     /// The composer's text changed: refresh this account's typing state.
     fn typed(self, text: &str) {
         match self {
-            Self::Channel(chat) => chat.typing.set(true),
+            Self::Channel(chat) => set_changed(chat.typing, true),
             Self::Direct(direct) => {
                 direct
                     .thread
@@ -328,10 +334,12 @@ impl Room {
                 })
             }
             Self::Direct(direct) => direct.messages.with_untracked(|rows| {
-                rows.iter()
-                    .rev()
-                    .find(|m| m.author_id == me && !m.deleted && m.system.is_none())
-                    .map(|m| (m.id, m.revision, m.content.clone()))
+                rows.iter().rev().find_map(|row| {
+                    row.with_untracked(|m| {
+                        (m.author_id == me && !m.deleted && m.system.is_none())
+                            .then(|| (m.id, m.revision, m.content.clone()))
+                    })
+                })
             }),
         }
     }
@@ -346,8 +354,8 @@ impl Room {
             }),
             Self::Direct(direct) => direct.messages.with(|rows| {
                 rows.iter()
-                    .find(|m| m.id == id)
-                    .map(|m| (m.attachments.len(), m.deleted))
+                    .find(|row| row.id == id)
+                    .map(|row| row.with(|m| (m.attachments.len(), m.deleted)))
             }),
         }
     }
@@ -361,7 +369,7 @@ impl Room {
                 .with_untracked(|m| m.get(id).map(|m| m.with_untracked(|m| m.revision))),
             Self::Direct(direct) => direct
                 .messages
-                .with_untracked(|rows| rows.iter().any(|m| m.id == id))
+                .with_untracked(|rows| rows.iter().any(|row| row.id == id))
                 .then_some(started),
         }
     }
@@ -990,7 +998,7 @@ pub(in crate::app) fn PendingRows(
                     let failed = move || pending.with(|p| p.as_ref().is_some_and(|p| p.failed));
                     view! {
                         <li class="whitespace-pre-wrap break-words text-white/60">
-                            <div>{move || pending.with(|p| crate::app::message_content::render(p.as_ref().map(|p| p.content.as_str()).unwrap_or_default(), thread.ui, thread.target.guild()))}</div>
+                            <div use:markup=Markup::new(Signal::derive(move || pending.with(|p| p.as_ref().map(|p| p.content.clone()).unwrap_or_default())), thread.ui, thread.target.guild())></div>
                             <p class="text-xs">{move || pending.with(|p| p.as_ref().map(|p| p.filenames.join(", ")).unwrap_or_default())}</p>
                             {move || if failed() { crate::i18n::t("Failed to send") } else { crate::i18n::t("Sending…") }}
                             <Show when=failed>
@@ -1007,50 +1015,429 @@ pub(in crate::app) fn PendingRows(
     }
 }
 
-/// Avatar, author, time and grouping around one message's content.
+/// Row buttons follow the visible part of the list once it has been still this long.
+/// Opening, scrolling and arriving messages never wait for them; a row that is
+/// pointed at, tapped, focused or about to be reached by key gets them at once.
+const BUTTONS_DELAY_MS: f64 = 600.0;
+
+#[derive(Default)]
+struct WatchedRows {
+    near: HashMap<MessageId, RwSignal<bool>>,
+    /// The rows that have their buttons.
+    shown: HashSet<MessageId>,
+    /// When the list last moved, unless the buttons have followed since.
+    moved: Option<f64>,
+    settle: Option<TimeoutHandle>,
+    /// A row that scrolled away while one of its buttons was in use.
+    in_use: Option<MessageId>,
+}
+
+/// A conversation that opens at its newest message shows as many rows as fit the
+/// window in the first frame and the ones above them in the next.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct FirstRows(RwSignal<bool>);
+impl FirstRows {
+    /// `ready`: whether there are rows, and whether the view starts at the newest.
+    /// `completed` runs when the rows above are being added.
+    pub(in crate::app) fn new(
+        ready: impl Fn() -> (bool, bool) + 'static,
+        completed: impl Fn() + Copy + 'static,
+    ) -> Self {
+        let partial = RwSignal::new(true);
+        Effect::new(move |done: Option<bool>| {
+            if done == Some(true) {
+                return true;
+            }
+            let (rows, newest) = ready();
+            if !newest {
+                partial.set(false);
+                return true;
+            }
+            if rows {
+                request_animation_frame(move || {
+                    set_timeout(
+                        move || {
+                            if partial.try_set(false).is_none() {
+                                completed();
+                            }
+                        },
+                        std::time::Duration::ZERO,
+                    );
+                });
+            }
+            rows
+        });
+        Self(partial)
+    }
+    /// How many of `rows` to leave out, oldest first (tracked).
+    pub(in crate::app) fn missing(self, rows: usize) -> usize {
+        if !self.0.get() {
+            return 0;
+        }
+        /// The height of the smallest row, a one-line follow-up.
+        const ROW_HEIGHT: f64 = 30.0;
+        let height = window().inner_height().ok().and_then(|h| h.as_f64());
+        rows.saturating_sub((height.unwrap_or(1_000.0) / ROW_HEIGHT).ceil() as usize)
+    }
+}
+
+/// Where the app left a message list, to tell its own and the browser's moves from
+/// the user's (`live_edge`).
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Left {
+    at: StoredValue<Option<LeftAt>, LocalStorage>,
+    /// When the user last did something on the list that can scroll it.
+    touched: StoredValue<f64>,
+}
+/// How long after that a scroll event may still be its result. A longer movement
+/// is known to be the user's from its first event on.
+const TOUCHED_MS: f64 = 300.0;
+const TOUCHES: [&str; 5] = ["wheel", "touchmove", "pointerdown", "keydown", "focusin"];
+#[derive(Clone)]
+struct LeftAt {
+    place: Place,
+    /// The newest message's row and how far below the list's top edge it was.
+    newest: Option<(web_sys::Element, f64)>,
+}
+fn below_top(list: &web_sys::Element, row: &web_sys::Element) -> f64 {
+    row.get_bounding_client_rect().top() - list.get_bounding_client_rect().top()
+}
+fn place(list: &web_sys::Element) -> Place {
+    Place {
+        top: list.scroll_top(),
+        height: list.scroll_height(),
+        view: list.client_height(),
+    }
+}
+impl Left {
+    pub(in crate::app) fn new(list: NodeRef<leptos::html::Div>) -> Self {
+        let touched = StoredValue::new(0.0);
+        Effect::new(move |_| {
+            let Some(list) = list.get() else {
+                return;
+            };
+            let touch = Closure::<dyn FnMut()>::new(move || {
+                touched.try_set_value(js_sys::Date::now());
+            });
+            // Passive: the browser does not wait for these before it scrolls.
+            let options = web_sys::AddEventListenerOptions::new();
+            options.set_passive(true);
+            for event in TOUCHES {
+                let _ = list.add_event_listener_with_callback_and_add_event_listener_options(
+                    event,
+                    touch.as_ref().unchecked_ref(),
+                    &options,
+                );
+            }
+            let resource = StoredValue::new_local((list, touch));
+            on_cleanup(move || {
+                resource.with_value(|(list, touch)| {
+                    for event in TOUCHES {
+                        let touch = touch.as_ref().unchecked_ref();
+                        let _ = list.remove_event_listener_with_callback(event, touch);
+                    }
+                });
+            });
+        });
+        Self {
+            at: StoredValue::new_local(None),
+            touched,
+        }
+    }
+    /// `list` is at its newest message, or where the app scrolled it. `rows` holds
+    /// its messages.
+    pub(in crate::app) fn here(self, list: &web_sys::Element, rows: Option<web_sys::Element>) {
+        let newest = rows
+            .and_then(|rows| rows.last_element_child())
+            .map(|row| (below_top(list, &row), row))
+            .map(|(top, row)| (row, top));
+        let place = place(list);
+        self.at.try_set_value(Some(LeftAt { place, newest }));
+    }
+    pub(in crate::app) fn forget(self) {
+        self.at.try_set_value(None);
+    }
+    pub(in crate::app) fn known(self) -> bool {
+        self.at.with_value(Option::is_some)
+    }
+    /// Who caused a scroll event of a list that was `following` its newest message.
+    pub(in crate::app) fn mover(self, list: &web_sys::Element, following: bool) -> Mover {
+        let left = self.at.get_value();
+        let touched = js_sys::Date::now() - self.touched.get_value() < TOUCHED_MS;
+        live_edge::mover(
+            left.as_ref().map(|left| left.place),
+            place(list),
+            following,
+            touched,
+            || {
+                left.as_ref()
+                    .and_then(|left| left.newest.as_ref())
+                    .is_some_and(|(row, top)| {
+                        !row.is_connected() || (below_top(list, row) - top).abs() < 1.0
+                    })
+            },
+        )
+    }
+}
+
+/// Tells the rows of one message list whether they are near its visible part.
+/// Rows further away have no action buttons; half a screen of margin keeps the
+/// rows that Tab, Shift+Tab or a screen reader reaches next complete.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct RowWatch {
+    list: NodeRef<leptos::html::Div>,
+    rows: StoredValue<WatchedRows, LocalStorage>,
+}
+impl RowWatch {
+    pub(in crate::app) fn new(list: NodeRef<leptos::html::Div>) -> Self {
+        let rows = StoredValue::new_local(WatchedRows::default());
+        let watch = Self { list, rows };
+        // Runs before the key moves focus. Letters never do.
+        let keys = window_event_listener(leptos::ev::keydown, move |event| {
+            if event.key().chars().nth(1).is_some() {
+                watch.follow();
+            }
+        });
+        on_cleanup(move || {
+            keys.remove();
+            if let Some(settle) = rows.try_update_value(|rows| rows.settle.take()).flatten() {
+                settle.clear();
+            }
+        });
+        watch
+    }
+    fn add(self, id: MessageId, near: RwSignal<bool>) {
+        self.rows.update_value(|rows| {
+            rows.near.insert(id, near);
+        });
+        self.moved();
+        on_cleanup(move || {
+            self.rows.try_update_value(|rows| {
+                // The same message may have a new row already.
+                if rows.near.get(&id) == Some(&near) {
+                    rows.near.remove(&id);
+                    rows.shown.remove(&id);
+                }
+            });
+        });
+    }
+    /// The list scrolled or has other rows. Looks at them only once it is still:
+    /// an observer would check every row in every frame.
+    pub(in crate::app) fn moved(self) {
+        self.rows.try_update_value(|rows| {
+            rows.moved = Some(js_sys::Date::now());
+            if rows.settle.is_none() {
+                rows.settle = self.settle(BUTTONS_DELAY_MS);
+            }
+        });
+    }
+    fn settle(self, delay: f64) -> Option<TimeoutHandle> {
+        let still = move || {
+            let still = self.rows.try_update_value(|rows| {
+                rows.settle = None;
+                let left = BUTTONS_DELAY_MS - (js_sys::Date::now() - rows.moved?);
+                if left > 0.0 {
+                    rows.settle = self.settle(left.min(BUTTONS_DELAY_MS));
+                    return None;
+                }
+                Some(())
+            });
+            if still.flatten().is_some() {
+                self.follow();
+            }
+        };
+        set_timeout_with_handle(still, std::time::Duration::from_millis(delay.ceil() as u64)).ok()
+    }
+    /// Gives the rows near the visible part their buttons, and takes others'.
+    fn follow(self) {
+        if !self.rows.with_value(|rows| rows.moved.is_some()) {
+            return;
+        }
+        // A hidden list has no visible part; ask again when it moves.
+        let Some(near) = self.near() else {
+            return;
+        };
+        let far = self.rows.try_update_value(|rows| {
+            rows.moved = None;
+            let far = rows.shown.iter().filter(|id| !near.contains(id));
+            far.copied().collect::<Vec<_>>()
+        });
+        let focused = document().active_element().and_then(|e| row_of(&e));
+        for id in far.into_iter().flatten() {
+            // Buttons in use keep their focus when their row scrolls away.
+            self.show(id, false, focused == Some(id));
+        }
+        for id in near {
+            self.show(id, true, false);
+        }
+    }
+    /// The rows in view and within half a view above and below it.
+    fn near(self) -> Option<HashSet<MessageId>> {
+        let list = self.list.get_untracked()?;
+        let view = list.get_bounding_client_rect();
+        if view.height() <= 0.0 {
+            return None;
+        }
+        let (top, bottom) = (
+            view.top() - view.height() / 2.0,
+            view.bottom() + view.height() / 2.0,
+        );
+        let row = list.query_selector("li[data-message-id]").ok().flatten()?;
+        let rows = row.parent_element()?.children();
+        let edges = |index: u32| {
+            let edges = rows.item(index)?.get_bounding_client_rect();
+            Some((edges.top(), edges.bottom()))
+        };
+        // Rows follow each other downwards.
+        let (mut first, mut end) = (0, rows.length());
+        while first < end {
+            let middle = first + (end - first) / 2;
+            if edges(middle)?.1 < top {
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        Some(
+            (first..rows.length())
+                .take_while(|index| edges(*index).is_some_and(|(start, _)| start <= bottom))
+                .filter_map(|index| message_id(&rows.item(index)?))
+                .collect(),
+        )
+    }
+    /// For the list's `pointerover` and `focusin`: the row about to be used.
+    pub(in crate::app) fn reached(self, event: &web_sys::Event) {
+        if let Some(id) = event
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| row_of(&e))
+        {
+            self.show(id, true, false);
+        }
+    }
+    fn show(self, id: MessageId, near: bool, in_use: bool) {
+        let state = self.rows.try_update_value(|rows| {
+            if in_use {
+                rows.in_use = Some(id);
+                return None;
+            }
+            if rows.in_use == Some(id) {
+                rows.in_use = None;
+            }
+            let state = rows.near.get(&id).copied()?;
+            if near {
+                rows.shown.insert(id);
+            } else {
+                rows.shown.remove(&id);
+            }
+            Some(state)
+        });
+        if let Some(state) = state.flatten()
+            && state.try_get_untracked() == Some(!near)
+        {
+            state.set(near);
+        }
+    }
+    /// For the list's `focusout`: a far row whose buttons were kept for their
+    /// focus loses them once focus moves on.
+    pub(in crate::app) fn focus_left(self, event: &web_sys::FocusEvent) {
+        let next = event
+            .related_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| row_of(&e));
+        if let Some(id) = self.rows.with_value(|rows| rows.in_use)
+            && next != Some(id)
+        {
+            self.show(id, false, false);
+        }
+    }
+}
+fn message_id(row: &web_sys::Element) -> Option<MessageId> {
+    row.get_attribute("data-message-id")?.parse().ok()
+}
+/// The message whose row contains `element`.
+fn row_of(element: &web_sys::Element) -> Option<MessageId> {
+    message_id(&element.closest("li[data-message-id]").ok().flatten()?)
+}
+
+/// Avatar, author, time and grouping around one message's content. Up to
+/// `RESIDENT_LIMIT` of these exist at once, so whatever cannot change is plain
+/// text: lists put the language in their row keys.
 #[component]
 pub(in crate::app) fn MessageFrame(
     id: MessageId,
     #[prop(into)] divider: Signal<bool>,
-    #[prop(into)] grouped: Signal<bool>,
+    /// Must only notify when it changes (a memo), as must `divider`.
+    #[prop(into)]
+    grouped: Signal<bool>,
     #[prop(into)] name: Signal<String>,
     #[prop(into)] color: Signal<Option<String>>,
     #[prop(into)] avatar: Signal<Option<thiscord_shared::AvatarId>>,
     /// Account ID for the profile context menu.
     #[prop(into)]
     author: Signal<Option<String>>,
-    #[prop(into)] created_at: Signal<Timestamp>,
+    created_at: Timestamp,
     #[prop(into)] mentioned: Signal<bool>,
     #[prop(into)] highlighted: Signal<bool>,
     #[prop(into)] editing: Signal<bool>,
+    rows: RowWatch,
+    /// Set by `rows`: close enough to the visible list to need its buttons.
+    near: RwSignal<bool>,
     children: Children,
 ) -> impl IntoView {
-    let full_time = move || crate::i18n::datetime(created_at.get());
-    let stamp = move || created_at.get().to_rfc3339();
+    rows.add(id, near);
+    let stamp = created_at.to_rfc3339();
+    let full_time = untrack(|| crate::i18n::datetime(created_at));
+    let label = {
+        let full_time = full_time.clone();
+        move || format!("{}, {full_time}", name.get())
+    };
+    let gutter = {
+        let (stamp, full_time) = (stamp.clone(), full_time.clone());
+        move || {
+            if grouped.get() {
+                Either::Left(view! {
+                    <time class="message-hover-time" datetime=stamp.clone() title=full_time.clone() prop:textContent=untrack(|| crate::i18n::clock(created_at))></time>
+                })
+            } else {
+                Either::Right(view! {
+                    <span class="block" aria-hidden="true" data-context-user=author data-context-name=name>
+                        <crate::avatar::Avatar class="size-10 text-sm" name avatar_id=avatar/>
+                    </span>
+                })
+            }
+        }
+    };
+    let header = move || {
+        (!grouped.get()).then(|| view! {
+            <div class="flex flex-wrap items-baseline gap-x-2">
+                <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get() prop:textContent=name></button>
+                <time class="message-time" datetime=stamp.clone() title=full_time.clone() prop:textContent=untrack(|| crate::i18n::message_time(created_at))></time>
+            </div>
+        })
+    };
+    let class = move || {
+        let mut class = String::from("message-body");
+        for (on, name) in [
+            (mentioned.get(), " message-mentioned"),
+            (highlighted.get(), " ring-2 ring-brand"),
+            (editing.get(), " message-editing"),
+        ] {
+            if on {
+                class.push_str(name);
+            }
+        }
+        class
+    };
     view! {
-        <li class="message-row" class:message-grouped=move || grouped.get() data-message-id=id.to_string()>
-            <Show when=move || divider.get()>
-                <div class="unread-divider" role="separator"><span>{move || crate::i18n::t("New messages")}</span></div>
-            </Show>
-            <article tabindex="-1" aria-label=move || format!("{}, {}", name.get(), full_time())
-                class=move || if mentioned.get() { "message-body message-mentioned" } else { "message-body" }
-                class:ring-2=move || highlighted.get() class:ring-brand=move || highlighted.get() class:message-editing=move || editing.get()>
-                <div class="message-gutter">
-                    <Show when=move || !grouped.get() fallback=move || view! {
-                        <time class="message-hover-time" datetime=stamp title=full_time>{move || crate::i18n::clock(created_at.get())}</time>
-                    }>
-                        <span class="block" aria-hidden="true" data-context-user=author data-context-name=name>
-                            <crate::avatar::Avatar class="size-10 text-sm" name avatar_id=avatar/>
-                        </span>
-                    </Show>
-                </div>
+        <li class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
+            {move || divider.get().then(|| view! {
+                <div class="unread-divider" role="separator"><span>{crate::i18n::fixed("New messages")}</span></div>
+            })}
+            <article tabindex="-1" aria-label=label class=class>
+                <div class="message-gutter">{gutter}</div>
                 <div class="min-w-0 flex-1">
-                    <Show when=move || !grouped.get()>
-                        <div class="flex flex-wrap items-baseline gap-x-2">
-                            <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get()>{name}</button>
-                            <time class="message-time" datetime=stamp title=full_time>{move || crate::i18n::message_time(created_at.get())}</time>
-                        </div>
-                    </Show>
+                    {header}
                     {children()}
                 </div>
             </article>
@@ -1066,17 +1453,23 @@ pub(in crate::app) fn MessageText(
     #[prop(into)] content: Signal<String>,
     #[prop(into)] deleted: Signal<bool>,
     #[prop(into)] edited_at: Signal<Option<Timestamp>>,
-    #[prop(into)] created_at: Signal<Timestamp>,
+    created_at: Timestamp,
 ) -> impl IntoView {
-    let edited = move || edited_at.with(Option::is_some) && !deleted.get();
+    let edited = Memo::new(move |_| edited_at.with(Option::is_some) && !deleted.get());
+    // Reactions and pins also update the message; they must not render the text
+    // again, which would hide revealed spoilers.
+    let text = Memo::new(move |_| {
+        if deleted.get() {
+            crate::i18n::fixed("Message deleted").to_owned()
+        } else {
+            content.get()
+        }
+    });
     view! {
-        <div class="message-text whitespace-pre-wrap break-words">
-            {move || if deleted.get() {
-                crate::app::message_content::render(crate::i18n::t("Message deleted"), thread.ui, thread.target.guild())
-            } else {
-                content.with(|text| crate::app::message_content::render(text, thread.ui, thread.target.guild()))
-            }}
-            <Show when=edited><crate::app::edit_history::Edited ui=thread.ui scope=thread.target.edit_scope() message=id edited_at created_at content/></Show>
+        <div class="message-text whitespace-pre-wrap break-words" use:markup=Markup::new(text, thread.ui, thread.target.guild())>
+            {move || edited.get().then(|| view! {
+                <crate::app::edit_history::Edited ui=thread.ui scope=thread.target.edit_scope() message=id edited_at created_at content/>
+            })}
         </div>
     }
 }

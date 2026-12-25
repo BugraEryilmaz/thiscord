@@ -22,6 +22,7 @@ use webrtc::{
     },
     peer_connection::*,
 };
+mod desk;
 mod ice;
 
 struct Job {
@@ -286,7 +287,8 @@ impl PeerConnectionEventHandler for Handler {
         let engine = self.engine.clone();
         let connection = self.connection.clone();
         let mut closed = self.closed.clone();
-        tokio::spawn(async move {
+        let video = screen_receiver.is_some();
+        let receive = async move {
             // Every video track used to wake every 10 ms for the whole call,
             // shared or not. Sleep until the inbox's next gap/recovery deadline;
             // the 250 ms idle bound only picks up UI-initiated recovery requests.
@@ -348,7 +350,14 @@ impl PeerConnectionEventHandler for Handler {
                     }
                 }
             }
-        });
+        };
+        // Frames are assembled together with ordinary threads that show them, so
+        // video leaves the call's threads to its audio.
+        if video {
+            tauri::async_runtime::spawn(receive);
+        } else {
+            tokio::spawn(receive);
+        }
     }
 }
 #[tauri::command]
@@ -471,6 +480,7 @@ pub async fn voice_join(
         message: "Connecting to voice…".into(),
         ..Default::default()
     };
+    crate::native_overlay::changed(&app);
     let engine = app
         .state::<crate::native_audio::AudioState>()
         .engine
@@ -480,7 +490,8 @@ pub async fn voice_join(
     let (stop, stopped) = oneshot::channel();
     let current_channel = Arc::new(Mutex::new(channel_id));
     let task_channel = current_channel.clone();
-    let task = thiscord_frontend::audio::media_runtime::voice().spawn(async move {
+    // Everything the call spawns from here on runs on its prioritized threads.
+    let task = thiscord_frontend::audio::media_runtime::calls().spawn(async move {
         let mut runtime = Runtime {
             join_id,
             app: app.clone(),
@@ -523,6 +534,7 @@ struct Attempt {
     call_id: Option<thiscord_shared::RequestId>,
     signaling: Option<crate::native_signaling::Sender>,
     recovery: Option<crate::native_signaling::recovery::Session>,
+    desk: Option<tauri::async_runtime::JoinHandle<()>>,
     peer: Option<Arc<dyn PeerConnection>>,
     connection: Connection,
     closed: watch::Sender<bool>,
@@ -541,6 +553,7 @@ impl Default for Attempt {
             call_id: None,
             signaling: None,
             recovery: None,
+            desk: None,
             peer: None,
             connection: Connection::default(),
             closed: watch::channel(false).0,
@@ -645,7 +658,18 @@ impl Runtime {
             ..Default::default()
         }
     }
+    /// Lets the ended attempt's desk finish its notes within `patience`.
+    async fn settle_desk(&mut self, patience: Duration) {
+        if let Some(mut desk) = self.attempt.desk.take()
+            && tokio::time::timeout(patience, &mut desk).await.is_err()
+        {
+            desk.abort();
+            let _ = desk.await;
+        }
+    }
     async fn close(&mut self) {
+        // Nothing may touch the shared status or the shares after this.
+        self.settle_desk(Duration::ZERO).await;
         self.attempt.finish("cancelled", false, false);
         self.attempt
             .connection
@@ -704,6 +728,7 @@ impl Connector for Runtime {
             &mut self.attempt,
         )
         .await;
+        self.settle_desk(Duration::from_secs(1)).await;
         self.attempt.finish(
             result
                 .as_ref()
@@ -1056,7 +1081,7 @@ async fn run(
         thiscord_frontend::audio::red::register(&mut media)?;
     }
     media.register_default_codecs().map_err(|e| e.to_string())?;
-    let (keyframe_tx, mut keyframe_rx) = mpsc::channel(ROOM_CAPACITY);
+    let (keyframe_tx, keyframe_rx) = mpsc::channel(ROOM_CAPACITY);
     let force_keyframe = Arc::new(AtomicBool::new(false));
     let registry =
         register_default_interceptors(Registry::new(), &mut media).map_err(|e| e.to_string())?;
@@ -1104,29 +1129,21 @@ async fn run(
             .map_err(|_| Failure::temporary("Cannot initialize voice media connection"))?,
     );
     attempt.peer = Some(pc.clone());
-    let diagnostics_peer = pc.clone();
+    let statistics =
+        thiscord_frontend::audio::statistics::start(pc.clone(), attempt.connection.clone());
+    let latest_report = statistics.latest;
+    let mut reports = statistics.reports;
     let diagnostics_connection = attempt.connection.clone();
     let diagnostics_screen = app
         .state::<crate::native_screen::ScreenState>()
         .inner()
         .clone();
-    tokio::spawn(async move {
-        while diagnostics_connection.active() {
-            if let Ok(report) = tokio::time::timeout(
-                Duration::from_millis(100),
-                diagnostics_peer.get_stats(Instant::now(), rtc::statistics::StatsSelector::None),
-            )
-            .await
-            {
-                diagnostics_connection
-                    .metrics
-                    .set_network(thiscord_frontend::audio::quality::network(&report));
-                diagnostics_screen.network_diagnostics(
-                    &diagnostics_connection,
-                    thiscord_frontend::screen::metrics::network(&report),
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    tauri::async_runtime::spawn(async move {
+        while let Some(report) = reports.recv().await {
+            diagnostics_screen.network_diagnostics(
+                &diagnostics_connection,
+                thiscord_frontend::screen::metrics::network(&report),
+            );
         }
     });
     let offer: RTCSessionDescription = serde_json::from_str(&sdp).map_err(|_| "Invalid SDP")?;
@@ -1242,16 +1259,11 @@ async fn run(
     let mut roster_compatibility = thiscord_frontend::audio::red::RosterCompatibility::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     // Mute/deafen state has no lease; refresh it well inside the server's 20 s
-    // silence detach. Views expire after VIEW_LEASE_SECS (3 s) without renewal.
+    // silence detach.
     let mut voice_state = Refresh::new(Duration::from_secs(5));
     let mut last_keepalive = Instant::now();
-    let mut views_sent = Refresh::new(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let start = Instant::now();
-    let mut shares = ShareSignaling {
-        screen: Some((false, false)),
-        camera: Some(false),
-    };
     let mut rtp_clock = thiscord_frontend::audio::outgoing::RtpClock::default();
     let mut boundary = thiscord_frontend::audio::red::boundary::Boundary::default();
     let mut red_sender = thiscord_frontend::audio::red::Sender::default();
@@ -1266,24 +1278,38 @@ async fn run(
     )> = None;
     let mut remote_tick = tokio::time::interval(Duration::from_millis(100));
     remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let sound_state = app.state::<crate::native_soundboard::SoundboardState>();
-    // Load local per-person soundboard levels once, off the async worker.
+    // Load local per-person soundboard levels once, off the call's threads.
     let volumes_app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
         volumes_app
             .state::<crate::native_soundboard::SoundboardState>()
             .load_volumes(&volumes_app)
     })
     .await;
-    let mut sounds = crate::native_soundboard::Player::new(token, guild_id, channel_id);
-    // Registered only for a negotiated call; dropping it rejects later UI requests.
-    let (_sound_registration, mut sound_requests) = if soundboard {
-        let (registration, requests) =
-            crate::native_soundboard::Registration::new(&sound_state, guild_id, channel_id);
-        (Some(registration), requests)
-    } else {
-        (None, mpsc::channel(1).1)
-    };
+    let (mut desk, worker) = desk::Desk::open(desk::Worker {
+        app: app.clone(),
+        engine: engine.clone(),
+        connection: attempt.connection.clone(),
+        signals: signaling.signals.clone(),
+        status,
+        settings: settings.clone(),
+        own_slot,
+        camera_video,
+        screen_feedback,
+        screen_subscriptions,
+        screen_layers,
+        soundboard,
+        sounds: crate::native_soundboard::Player::new(token, guild_id, channel_id),
+        guild_id,
+        channel_id,
+        keyframes: keyframe_rx,
+    });
+    attempt.desk = Some(worker);
+    // This device's own (muted, deafened), as last read.
+    let mut controls = settings
+        .lock()
+        .map(|s| (s.muted, s.deafened))
+        .map_err(|_| "Settings unavailable")?;
     loop {
         if packet_redundancy && audio_started {
             let observed_control = transmit_control.generation();
@@ -1408,7 +1434,7 @@ async fn run(
                 if !audio_started {
                         audio_started=true;attempt.connected_at=Some(Instant::now());attempt.stage="active";
                         attempt.connection.event("voice_media_connected",serde_json::json!({}));
-                        if screen_video { app.state::<crate::native_screen::ScreenState>().bind(crate::native_screen::Binding {
+                        let screen = screen_video.then(|| Box::new(crate::native_screen::Binding {
                             own_slot, local_epoch: Default::default(), local_visible: Default::default(),
                             connection: attempt.connection.clone(), video: screen_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish(),
                             subscriptions: screen_subscriptions, profiles: screen_profiles, high_profile: Default::default(),
@@ -1416,26 +1442,33 @@ async fn run(
                             demand: Default::default(), network_demand: Default::default(),
                             force_keyframe: force_keyframe.clone(), metrics: Default::default(),
                             video_sequence: Default::default(), audio_sequence: Default::default(), audio_timestamp: Default::default(), started: Instant::now(),
-                        }); }
-                        if camera_video { app.state::<crate::native_camera::CameraState>().bind(crate::native_screen::Binding {
+                        }));
+                        let camera = camera_video.then(|| Box::new(crate::native_screen::Binding {
                             own_slot, local_epoch: Default::default(), local_visible: Default::default(),
                             connection: attempt.connection.clone(), video: camera_track.clone(), audio: system_track.clone(), can_publish: can_speak && moderation.can_publish(), subscriptions: screen_subscriptions, profiles: false, high_profile: Default::default(), layers: None,
                             demand: Default::default(), network_demand: Default::default(), force_keyframe: Default::default(), metrics: Default::default(), video_sequence: Default::default(), audio_sequence: Default::default(), audio_timestamp: Default::default(), started: Instant::now(),
-                        }); }
+                        }));
+                        desk.started(screen, camera);
                         engine.notify_control(Command::Roster{connection:attempt.connection.clone(),members:roster.clone()})?;
-                        if let Ok(mut s)=status.lock(){s.connected=true;s.reconnecting=false;s.soundboard=soundboard;s.message=if can_speak{"Connected"}else{"Connected as listener. Leave and join again to enable newly granted microphone access."}.into();}
+                        desk.status(move |s| {s.connected=true;s.reconnecting=false;s.soundboard=soundboard;s.message=if can_speak{"Connected"}else{"Connected as listener. Leave and join again to enable newly granted microphone access."}.into();});
                 } else {
                     if !audio.running {return Err(Failure::from(audio.message).with_reason("audio_stopped"));}
-                    if let Ok(mut s)=status.lock(){s.message=audio.message;}
                     // Disconnected is recoverable by ICE itself. Keep this peer
                     // until Failed/Closed; signaling has its own bounded recovery.
-                    let recovering = signaling.recovering() || ice.recovering() || !media_state.connected.load(Ordering::Acquire);
-                    if signaling.recovering() && let Ok(mut s)=status.lock() {
-                        s.message="Recovering voice signaling...".into();
-                    } else if recovering && let Ok(mut s)=status.lock() {
-                        s.message="Recovering voice connection...".into();
-                    }
-                    if let Ok(mut s)=status.lock() { s.reconnecting = recovering; }
+                    let signaling_lost = signaling.recovering();
+                    let recovering = signaling_lost || ice.recovering() || !media_state.connected.load(Ordering::Acquire);
+                    desk.status(move |s| {
+                        s.connected = true;
+                        s.soundboard = soundboard;
+                        s.message = if signaling_lost {
+                            "Recovering voice signaling...".into()
+                        } else if recovering {
+                            "Recovering voice connection...".into()
+                        } else {
+                            audio.message
+                        };
+                        s.reconnecting = recovering;
+                    });
                 }
             },
             _ = transmit_control.changed(), if packet_redundancy => { red_sender.clear(); },
@@ -1459,20 +1492,6 @@ async fn run(
                         signaling.send(ClientEvent::AudioReply { request_id: *id, chunk, done: chunks.is_empty() });
                     }
                     if chunks.is_empty() { remote_reply = None; }
-                }
-            },
-            Some(sound_id) = sound_requests.recv() => {
-                if audio_started && !signaling.recovering() {
-                    signaling.send(ClientEvent::Soundboard { sound_id });
-                }
-            },
-            Some(result) = sounds.tasks.join_next() => {
-                let listening = !(settings.lock().map_err(|_|"Settings unavailable")?.deafened || moderation.deafened());
-                sounds.fetched(&sound_state, &engine, &attempt.connection, result, audio_started && listening);
-            },
-            Some((kind, slot, epoch))=keyframe_rx.recv()=>{
-                if screen_feedback && crate::native_screen::video_state(app, kind).watching(slot, epoch) && roster.iter().any(|m| m.slot == slot && m.video_epoch(kind) == epoch && m.video_active(kind)) {
-                    signaling.send(ClientEvent::ScreenKeyframe { kind, slot, epoch });
                 }
             },
             message=signaling.events.recv()=>{
@@ -1500,9 +1519,8 @@ async fn run(
                         boundary.resume();
                         red_sender.clear();
                         if packet_redundancy { engine.notify_control(Command::ReceiveBoundary { connection: attempt.connection.clone(), generation: transmit_control.generation(), epoch: None })?; }
-                        shares.invalidate();
+                        desk.resumed();
                         voice_state.invalidate();
-                        views_sent.invalidate();
                         // An interrupted chunked admin reply cannot be replayed
                         // safely. The server rejects that request on reattachment.
                         remote_jobs.abort_all();
@@ -1515,29 +1533,13 @@ async fn run(
                             let connection = attempt.connection.clone();
                             remote_jobs.spawn(async move {
                                 let result = crate::native_remote_audio::execute(app, connection, command).await;
-                                let chunks = tokio::task::spawn_blocking(move || crate::native_remote_audio::encode(result)).await
+                                let chunks = tauri::async_runtime::spawn_blocking(move || crate::native_remote_audio::encode(result)).await
                                     .unwrap_or_else(|_| crate::native_remote_audio::encode(Err("Audio response task failed".into())));
                                 (request_id, chunks)
                             });
                         }
                     },
-                    ServerEvent::ScreenTarget { kind, epoch, bitrate, layers, profile } => {
-                        if status.lock().ok().is_some_and(|s| s.participants.iter().any(|m| m.slot == own_slot && m.video_epoch(kind) == epoch && m.video_active(kind))) {
-                            if kind == MediaKind::Camera { app.state::<crate::native_camera::CameraState>().target(bitrate); } else { app.state::<crate::native_screen::ScreenState>().layer_target(bitrate, layers, profile); }
-                        }
-                    },
-                    ServerEvent::Soundboard { sound_id, account_id } => {
-                        let deafened = settings.lock().map_err(|_|"Settings unavailable")?.deafened || moderation.deafened();
-                        if soundboard && audio_started && !deafened {
-                            sounds.played(&sound_state, &engine, &attempt.connection, sound_id, account_id);
-                        }
-                    },
-                    ServerEvent::MediaDiagnostics{counters}=>{ app.state::<crate::native_screen::ScreenState>().server_diagnostics(counters); },
-                    ServerEvent::ScreenKeyframe{kind, epoch, layer}=>{
-                        if kind == MediaKind::Camera { app.state::<crate::native_camera::CameraState>().keyframe(); continue; }
-                        if status.lock().ok().is_some_and(|s| s.participants.iter().any(|m| m.slot == own_slot && m.screen_epoch == epoch && m.sharing_screen)) { if layer != Some(1) { app.state::<crate::native_screen::ScreenState>().keyframe(); }
-                            if layer != Some(0) { app.state::<crate::native_screen::ScreenState>().layer_keyframe(); } }
-                    },
+                    event @ (ServerEvent::ScreenTarget { .. } | ServerEvent::ScreenKeyframe { .. } | ServerEvent::Soundboard { .. } | ServerEvent::MediaDiagnostics { .. }) => desk.tell(desk::Note::Event(event)),
                     ServerEvent::Restarting { retry_after_ms } => {
                         attempt.connection.event("voice_server_restarting", serde_json::json!({"retry_after_ms":retry_after_ms}));
                         return Err(Failure::restarting(Duration::from_millis(retry_after_ms)));
@@ -1572,16 +1574,10 @@ async fn run(
                         let own = members.iter().find(|m| m.slot == own_slot).ok_or("Missing own participant")?;
                         let changed = moderation.observe(own);
                         transmit_control.server_restrictions(own.server_muted, own.server_deafened, changed.audio);
-                        // Deafen is audio-only: own shares and others' video continue.
-                        let allowed = can_speak && moderation.can_publish();
-                        let screen = app.state::<crate::native_screen::ScreenState>();
-                        let camera = app.state::<crate::native_camera::CameraState>();
-                        shares.publication(&screen, &camera, allowed, changed.publication);
-                        screen.roster(&members);
-                        camera.views.roster(&members);
                         roster = members.iter().filter(|m|m.slot!=own_slot).cloned().collect();
                         engine.notify_control(Command::Roster{connection:attempt.connection.clone(),members:roster.clone()})?;
-                        if let Ok(mut s)=status.lock(){s.participants=members;s.own_slot=Some(own_slot);}
+                        // Deafen is audio-only: own shares and others' video continue.
+                        desk.roster(desk::Roster { members, allowed: can_speak && moderation.can_publish(), retired: changed.publication, deafened: moderation.deafened() });
                     },ServerEvent::Replaced{}=>return Err(Failure::replaced()),ServerEvent::Error{error}=>return Err(server_failure(&attempt.connection,error)),ServerEvent::Revoked{}=>return Err("Voice access changed. Join again if you still have permission.".into()),_=>{},
                 }
             },
@@ -1610,8 +1606,7 @@ async fn run(
                     let can_signal = !signaling.recovering();
                     let mut action = ice.tick(media_state.connected.load(Ordering::Acquire), can_signal, now);
                     if action == ice::Action::Wait && can_signal && ice.refresh_due(now) {
-                        let report = tokio::time::timeout(Duration::from_millis(200), pc.get_stats(Instant::now(), rtc::statistics::StatsSelector::None)).await;
-                        action = ice.relay_checked(report.ok().as_ref().and_then(ice::relayed), now);
+                        action = ice.relay_checked(latest_report.borrow().as_deref().and_then(ice::relayed), now);
                     }
                     match action {
                         ice::Action::Request(reason) => {
@@ -1634,8 +1629,14 @@ async fn run(
                         }
                     }
                 }
-                // Only two flags are needed per tick; no settings clone.
-                let (muted, self_deafened) = settings.lock().map(|s| (s.muted, s.deafened)).map_err(|_|"Settings unavailable")?;
+                // Only two flags are needed per tick; no settings clone. Never wait
+                // for a UI thread that holds them: the next tick reads them.
+                match settings.try_lock() {
+                    Ok(current) => controls = (current.muted, current.deafened),
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                    Err(std::sync::TryLockError::Poisoned(_)) => return Err("Settings unavailable".into()),
+                }
+                let (muted, self_deafened) = controls;
                 // The worker's voice lease is 15 s; a keepalive every 2 s still
                 // catches a stalled worker quickly (each waits up to 10 s).
                 if audio_started && !audio_control.pending() && last_keepalive.elapsed() >= Duration::from_secs(2) {
@@ -1644,17 +1645,7 @@ async fn run(
                     let heartbeat_connection=attempt.connection.clone();
                     audio_control.start(move||e.command(Command::Keepalive(heartbeat_connection)));
                 }
-                let allowed = can_speak && moderation.can_publish();
-                let screen = app.state::<crate::native_screen::ScreenState>();
-                let camera = app.state::<crate::native_camera::CameraState>();
-                shares.publication(&screen, &camera, allowed, false);
-                // A resumed publication no longer needs the restart's offer.
-                if let Ok(mut s) = status.lock() && !s.resumable.is_empty() {
-                    let (sharing, _) = screen.sharing();
-                    let camera_on = camera.active();
-                    s.resumable.retain(|kind| match kind { MediaKind::ScreenVideo => !sharing, MediaKind::Camera => !camera_on, _ => false });
-                }
-                shares.send_changes(screen.sharing(), camera_video.then(|| camera.active()), || screen_layers.then(|| screen.quality()), |event| signaling.send(event));
+                desk.repeat();
                 if packet_redundancy && boundary.control(transmit_control.generation())? {
                     red_sender.clear();
                     engine.notify_control(Command::ReceiveBoundary { connection: attempt.connection.clone(), generation: transmit_control.generation(), epoch: None })?;
@@ -1665,13 +1656,6 @@ async fn run(
                     && voice_state.due(&(muted, self_deafened), true, now)
                 {
                     signaling.send(ClientEvent::State{muted,deafened:self_deafened});
-                }
-                if screen_subscriptions && !signaling.recovering() {
-                    let mut views = screen.subscriptions();
-                    views.extend(camera.views.subscriptions());
-                    if views_sent.due(&views, !views.is_empty(), now) {
-                        signaling.send(ClientEvent::ScreenViews { views });
-                    }
                 }
             }
         }

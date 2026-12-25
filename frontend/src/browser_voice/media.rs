@@ -17,8 +17,10 @@
 //! ```
 //!
 //! Send graph: microphone track ─ source ─ boost (1–10×) ─ limiter ─ makeup ─
-//! MediaStreamDestination track (sent). Meters read the source (raw) and the
-//! boost output, before the send gate, so a closed gate keeps measuring.
+//! voice-activation gate (`gate.rs`) ─ MediaStreamDestination track (sent); without
+//! a boost the limiter is left out. Meters read the source (raw) and the boost
+//! output, before the gate, so a closed gate keeps measuring.
+use super::gate::Gate;
 use js_sys::{Array, Function, Reflect};
 use std::{
     cell::{Cell, RefCell},
@@ -29,8 +31,12 @@ use thiscord_frontend::{
     browser_call::{
         self as call_rules, Capture, MicrophoneProblem as MicError, PLAYBACK_SLOTS, SendRoute,
     },
+    browser_lag::Buffer,
 };
-use thiscord_shared::{audio::AudioDevice, voice::IceServer};
+use thiscord_shared::{
+    audio::{AudioDevice, AudioSettings, TransmitMode},
+    voice::IceServer,
+};
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -114,7 +120,7 @@ fn limiter(context: &AudioContext) -> Option<(DynamicsCompressorNode, GainNode)>
     limiter.connect_with_audio_node(&makeup).ok()?;
     Some((limiter, makeup))
 }
-fn set_param(param: &web_sys::AudioParam, value: f32) {
+pub(super) fn set_param(param: &web_sys::AudioParam, value: f32) {
     // Applied every tick; write only changes.
     if (param.value() - value).abs() > f32::EPSILON {
         param.set_value(value);
@@ -560,16 +566,24 @@ fn microphone_problem(error: &JsValue) -> MicError {
     }
 }
 
-/// WebAudio processing of the captured microphone: boost, limiter and meters.
+/// Samples each level read covers: longer than the 100 ms between reads, so the
+/// speaking ring and the meters miss no word.
+const VOICE_SAMPLES: u32 = 8192;
+
+/// WebAudio processing of the captured microphone: boost, limiter, voice
+/// activation and meters.
 struct Send {
     source: MediaStreamAudioSourceNode,
     boost: GainNode,
     limiter: DynamicsCompressorNode,
     makeup: GainNode,
+    gate: Gate,
+    /// Whether the gate is fed through the limiter.
+    limited: Cell<bool>,
     destination: MediaStreamAudioDestinationNode,
-    /// The processed track sent to the SFU while the graph runs and boosts.
+    /// The processed track; see `SendRoute::Processed`.
     track: MediaStreamTrack,
-    /// A clone of the capture, sent without boost; see `SendRoute::Direct`.
+    /// A clone of the capture, sent unprocessed; see `SendRoute::Direct`.
     direct: Option<MediaStreamTrack>,
     raw_meter: AnalyserNode,
     meter: AnalyserNode,
@@ -640,8 +654,8 @@ impl Microphone {
         self.send.is_some()
     }
     /// The route actually available: `Direct` needs the capture clone.
-    pub fn route(&self, running: bool, input_gain: f32) -> SendRoute {
-        match call_rules::send_route(self.send.is_some(), running, input_gain) {
+    pub fn route(&self, running: bool, settings: &AudioSettings) -> SendRoute {
+        match call_rules::send_route(self.send.is_some(), running, settings) {
             SendRoute::Direct if self.send.as_ref().is_some_and(|s| s.direct.is_none()) => {
                 SendRoute::Processed
             }
@@ -662,9 +676,26 @@ impl Microphone {
             _ => &self.raw,
         }
     }
-    pub fn set_boost(&self, input_gain: f32) {
-        if let Some(send) = &self.send {
-            set_param(&send.boost.gain(), rules::microphone_gain(input_gain));
+    /// Boost and voice activation from the settings.
+    pub fn set_processing(&self, settings: &AudioSettings) {
+        let Some(send) = &self.send else {
+            return;
+        };
+        let gain = rules::microphone_gain(settings.input_gain);
+        set_param(&send.boost.gain(), gain);
+        send.gate.set(
+            (settings.mode == TransmitMode::VoiceActivity).then_some(settings.activation_threshold),
+        );
+        // The limiter looks ahead 6 ms: only a boost needs it.
+        let limited = gain > 1.0;
+        if send.limited.replace(limited) != limited {
+            let (from, to) = if limited {
+                (&send.boost, &send.makeup)
+            } else {
+                (&send.makeup, &send.boost)
+            };
+            let _ = from.disconnect_with_audio_node(send.gate.level());
+            let _ = to.connect_with_audio_node(send.gate.level());
         }
     }
     /// The send gate. Graph routes keep the captured track enabled so meters
@@ -698,7 +729,7 @@ impl Microphone {
                 .min(1.0),
         )
     }
-    /// Peak after boost, before the send gate (what voice activation sees).
+    /// Recent peak after boost, before the gate (what voice activation sees).
     pub fn level(&self) -> Option<f32> {
         self.peak(false)
     }
@@ -726,6 +757,7 @@ impl Microphone {
     }
     pub fn stop(&self) {
         if let Some(send) = &self.send {
+            send.gate.close();
             for node in [
                 send.source.unchecked_ref::<AudioNode>(),
                 send.boost.unchecked_ref(),
@@ -762,22 +794,26 @@ fn send_graph(context: &AudioContext, stream: &MediaStream) -> Option<Send> {
         .ok()?;
     let analyser = || {
         let analyser = context.create_analyser().ok()?;
-        analyser.set_fft_size(2048);
+        analyser.set_fft_size(VOICE_SAMPLES);
         Some(analyser)
     };
+    let gate = Gate::new(context)?;
     let (raw_meter, meter) = (analyser()?, analyser()?);
     // A silent sink keeps every engine pulling the analysers.
     let sink = context.create_gain().ok()?;
     sink.gain().set_value(0.0);
     let connected = source.connect_with_audio_node(&boost).is_ok()
         && boost.connect_with_audio_node(&limiter).is_ok()
-        && makeup.connect_with_audio_node(&destination).is_ok()
+        && boost.connect_with_audio_node(gate.sense()).is_ok()
+        && boost.connect_with_audio_node(gate.level()).is_ok()
+        && gate.level().connect_with_audio_node(&destination).is_ok()
         && source.connect_with_audio_node(&raw_meter).is_ok()
         && boost.connect_with_audio_node(&meter).is_ok()
         && raw_meter.connect_with_audio_node(&sink).is_ok()
         && meter.connect_with_audio_node(&sink).is_ok()
         && sink.connect_with_audio_node(&context.destination()).is_ok();
     if !connected {
+        gate.close();
         for node in [
             source.unchecked_ref::<AudioNode>(),
             boost.unchecked_ref(),
@@ -797,6 +833,8 @@ fn send_graph(context: &AudioContext, stream: &MediaStream) -> Option<Send> {
         boost,
         limiter,
         makeup,
+        gate,
+        limited: Cell::new(false),
         destination,
         track,
         direct: None,
@@ -804,7 +842,7 @@ fn send_graph(context: &AudioContext, stream: &MediaStream) -> Option<Send> {
         meter,
         sink,
         loopback: RefCell::new(None),
-        samples: RefCell::new(vec![0.0; 2048]),
+        samples: RefCell::new(vec![0.0; VOICE_SAMPLES as usize]),
     })
 }
 fn stop_stream(stream: &MediaStream) {
@@ -931,6 +969,13 @@ pub(super) async fn relayed(pc: &RtcPeerConnection) -> Option<bool> {
     })
 }
 
+/// Chrome, Edge and other Chromium browsers: only they have `userAgentData`.
+pub(super) fn chromium() -> bool {
+    web_sys::window()
+        .and_then(|w| Reflect::get(&w.navigator(), &"userAgentData".into()).ok())
+        .is_some_and(|data| data.is_object())
+}
+
 /// Browser Opus capabilities without RED or comfort noise, so the answer
 /// negotiates plain Opus in both directions (`packet_redundancy: false`).
 pub(super) fn opus_codecs() -> Option<Array> {
@@ -968,6 +1013,7 @@ pub(super) type InboundLevel = (Option<String>, Option<String>, f32);
 /// One `getStats()` pass: remote speaking levels and connection diagnostics.
 pub(super) struct Stats {
     pub levels: Vec<InboundLevel>,
+    pub buffers: Vec<Buffer>,
     pub connection: ConnectionStats,
 }
 /// One `getStats()` call and one walk of its report, for audio/connection
@@ -979,6 +1025,7 @@ pub(super) async fn stats(
 ) -> (Option<Stats>, Option<super::video::InboundVideo>) {
     let mut stats = Stats {
         levels: vec![],
+        buffers: vec![],
         connection: ConnectionStats::default(),
     };
     let mut inbound_video = Vec::new();
@@ -1024,6 +1071,23 @@ pub(super) async fn stats(
                         number(&stat, "packetsReceived"),
                         number(&stat, "packetsLost"),
                     );
+                    if let (Some(mid), Some(delay), Some(samples), Some(jitter)) = (
+                        text(&stat, "mid"),
+                        number(&stat, "jitterBufferDelay"),
+                        number(&stat, "jitterBufferEmittedCount").filter(|count| *count > 0.0),
+                        number(&stat, "jitter"),
+                    ) {
+                        stats.buffers.push(Buffer {
+                            mid,
+                            delay,
+                            wanted: number(&stat, "jitterBufferTargetDelay")
+                                .zip(number(&stat, "jitterBufferMinimumDelay"))
+                                .map_or(0.0, |(target, network)| target - network),
+                            samples,
+                            made_up: number(&stat, "concealedSamples").unwrap_or(0.0),
+                            jitter,
+                        });
+                    }
                     if let Some(level) = number(&stat, "audioLevel")
                         && stats.levels.len() < PLAYBACK_SLOTS * 2
                     {

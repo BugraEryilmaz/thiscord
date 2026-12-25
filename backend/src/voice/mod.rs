@@ -7,6 +7,7 @@ mod diagnostics;
 mod egress;
 mod huddles;
 mod ice;
+mod intake;
 mod layers;
 mod logging;
 mod membership;
@@ -610,9 +611,7 @@ impl PeerConnectionEventHandler for Handler {
         let generation = self.generation.clone();
         let screen_rate = self.screen_rate.clone();
         tokio::spawn(async move {
-            let mut since = Instant::now();
-            let mut count = 0;
-            let mut bytes = 0;
+            let mut intake = intake::Intake::new(kind, Instant::now());
             while let Some(event) = track.poll().await {
                 if !active.load(Ordering::Acquire) {
                     break;
@@ -627,18 +626,14 @@ impl PeerConnectionEventHandler for Handler {
                         refusal.refuse(&active, refusal::Reason::MediaRate);
                         break;
                     }
-                    if since.elapsed() > Duration::from_secs(1) {
-                        since = Instant::now();
-                        count = 0;
-                        bytes = 0;
-                    }
-                    count += 1;
-                    bytes += packet.payload.len();
-                    if let Some(reason) =
-                        refusal::ingress_limit(kind, count, bytes, packet.payload.len())
-                    {
-                        refusal.refuse(&active, reason);
-                        break;
+                    let arrived = Instant::now();
+                    match intake.admit(arrived, packet.header.timestamp, packet.payload.len()) {
+                        intake::Verdict::Forward => {}
+                        intake::Verdict::Discard => continue,
+                        intake::Verdict::Refuse(reason) => {
+                            refusal.refuse(&active, reason);
+                            break;
+                        }
                     }
                     if kind.is_video() {
                         metrics[0].fetch_add(1, Ordering::Relaxed);
@@ -648,7 +643,7 @@ impl PeerConnectionEventHandler for Handler {
                             epoch: generation.load(Ordering::Acquire),
                             kind,
                             packet,
-                            arrived: Instant::now(),
+                            arrived,
                         })
                         .is_err()
                         && kind.is_video()

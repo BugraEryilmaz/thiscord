@@ -1,13 +1,13 @@
-//! The runtime that drives the voice connection, and bounded UDP burst capacity
-//! for native media. Windows' default receive buffer can lose a 4K video batch
-//! on loopback before the WebRTC driver is scheduled.
+//! The threads a native call runs on, and bounded UDP burst capacity for its media:
+//! Windows' default receive buffer can lose a 4K video batch on loopback before the
+//! WebRTC driver is scheduled.
 use std::{
     future::Future,
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
     pin::Pin,
     sync::{
-        Arc, LazyLock,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -17,44 +17,53 @@ use webrtc::runtime::{
     AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, Runtime,
 };
 
-const VOICE_WORKERS: usize = 2;
-
-/// Runs the voice connection: tasks spawned here, and everything WebRTC spawns
-/// from them, receive and send packets on workers in the audio worker's
-/// scheduling class. On the application's shared normal-priority runtime a game
-/// loading could hold back received speech until it was too late to play, while
-/// the audio worker itself kept running.
-pub fn voice() -> &'static tokio::runtime::Runtime {
-    static VOICE: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        let threads = AtomicUsize::new(0);
-        let (promoted, workers) = mpsc::channel();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(VOICE_WORKERS)
-            .thread_name("thiscord-voice-media")
-            .on_thread_start(move || {
-                // Also called for `spawn_blocking` threads, which keep the
-                // normal class. The workers are the first threads: nothing can
-                // be spawned until the wait below has seen all of them.
-                if threads.fetch_add(1, Ordering::Relaxed) < VOICE_WORKERS {
-                    super::diagnostics::event(
-                        "voice_runtime_priority",
-                        match super::priority::promote_worker() {
-                            Ok(class) => serde_json::json!({"class":class}),
-                            Err(error) => serde_json::json!({"error":error}),
-                        },
-                    );
-                    let _ = promoted.send(());
-                }
+/// Runs a whole desktop call: signaling, the microphone's send loop, the WebRTC
+/// driver with its sockets, and received tracks. Every packet crosses these threads,
+/// so they share the audio worker's scheduling class ([`super::priority`]) instead of
+/// waiting for a processor behind the app's other work or another program, such as a
+/// game loading. Tasks spawned from here stay here; heavy work belongs on the app's
+/// runtime, and threads for `spawn_blocking` keep the ordinary class.
+pub fn calls() -> tokio::runtime::Handle {
+    static CALLS: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    CALLS
+        .get_or_init(|| {
+            call_threads(|| {
+                let class = super::priority::promote();
+                super::diagnostics::event(
+                    "voice_runtime_priority",
+                    match class {
+                        Ok(class) => serde_json::json!({"class":class}),
+                        Err(error) => serde_json::json!({"error":error}),
+                    },
+                );
             })
-            .enable_all()
-            .build()
-            .expect("voice media runtime");
-        for _ in 0..VOICE_WORKERS {
-            let _ = workers.recv();
-        }
-        runtime
-    });
-    &VOICE
+        })
+        .handle()
+        .clone()
+}
+fn call_threads(start: impl Fn() + Send + Sync + 'static) -> tokio::runtime::Runtime {
+    // Video of the same call must not hold up its audio: never a single thread.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let started = AtomicUsize::new(0);
+    let (ready, workers) = mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("thiscord-call")
+        .on_thread_start(move || {
+            // Also called for `spawn_blocking` threads. The workers are the first:
+            // nothing can be spawned until the wait below has seen all of them.
+            if started.fetch_add(1, Ordering::Relaxed) < threads {
+                start();
+                let _ = ready.send(());
+            }
+        })
+        .enable_all()
+        .build()
+        .expect("threads for the call");
+    for _ in 0..threads {
+        let _ = workers.recv();
+    }
+    runtime
 }
 
 #[derive(Debug)]
@@ -116,6 +125,70 @@ impl Runtime for MediaRuntime {
 }
 
 #[cfg(all(test, target_os = "windows"))]
+pub(super) mod cpu_load {
+    //! A processor kept busy by other programs, on two cores only so that the
+    //! rest of the machine (and other tests) are unaffected.
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+
+    const CORES: usize = 0b11;
+    fn pin() {
+        // SAFETY: only restricts the calling thread to existing processors.
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), CORES) };
+    }
+    /// Eight spinning threads of ordinary priority until dropped.
+    pub struct Load(Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+    impl Load {
+        pub fn start() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let threads = (0..8)
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        pin();
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            Self(stop, threads)
+        }
+    }
+    impl Drop for Load {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            for thread in self.1.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+    /// Call threads on the busy cores, with or without their priority.
+    pub fn runtime(promoted: bool) -> tokio::runtime::Runtime {
+        call_threads(move || {
+            pin();
+            if promoted {
+                super::super::priority::promote().unwrap();
+            }
+        })
+    }
+    /// The audio worker's side: calls `send` every 20 ms, as encoded frames are.
+    pub fn every_20_ms(count: u32, mut send: impl FnMut(u32) + Send + 'static) {
+        std::thread::spawn(move || {
+            pin();
+            super::super::priority::promote().unwrap();
+            let start = std::time::Instant::now();
+            for n in 0..count {
+                let due = start + Duration::from_millis(20) * n;
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                send(n);
+            }
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
     #[tokio::test]
@@ -153,8 +226,8 @@ mod tests {
     }
     #[test]
     fn voice_tasks_run_above_normal_priority_and_blocking_work_does_not() {
-        let (task, nested, blocking) = voice()
-            .block_on(voice().spawn(async {
+        let (task, nested, blocking) = calls()
+            .block_on(calls().spawn(async {
                 (
                     priority(),
                     tokio::spawn(async { priority() }).await.unwrap(),
@@ -167,7 +240,7 @@ mod tests {
     }
 
     /// Worst lateness of 20 ms sleeps on `runtime`, as the report probe measures it.
-    fn worst_lateness(runtime: &tokio::runtime::Runtime, length: Duration) -> Duration {
+    fn worst_lateness(runtime: &tokio::runtime::Handle, length: Duration) -> Duration {
         let task = runtime.spawn(async move {
             let started = std::time::Instant::now();
             let mut worst = Duration::ZERO;
@@ -192,11 +265,11 @@ mod tests {
         };
         const BUSY: Duration = Duration::from_millis(400);
         let shared = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(VOICE_WORKERS)
+            .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        voice();
+        let calls = calls();
         // SAFETY: pseudo handles of this process and thread; mask of processor 0.
         unsafe { SetProcessAffinityMask(GetCurrentProcess(), 1) }.unwrap();
         let load = std::thread::spawn(|| {
@@ -211,8 +284,8 @@ mod tests {
             }
         });
         let length = Duration::from_millis(2000);
-        let before = worst_lateness(&shared, length);
-        let after = worst_lateness(voice(), length);
+        let before = worst_lateness(shared.handle(), length);
+        let after = worst_lateness(&calls, length);
         load.join().unwrap();
         eprintln!("worst lateness: shared runtime {before:?}, voice runtime {after:?}");
         assert!(

@@ -254,8 +254,6 @@ pub struct Gate {
     pub server_muted: bool,
     pub server_deafened: bool,
     pub pressed: bool,
-    /// Voice activation is open, or cannot be measured (fails open).
-    pub voice_open: bool,
 }
 impl Gate {
     pub fn sending(self, settings: &AudioSettings) -> bool {
@@ -267,7 +265,8 @@ impl Gate {
         allowed
             && match settings.mode {
                 TransmitMode::PushToTalk => self.pressed,
-                TransmitMode::VoiceActivity => self.voice_open,
+                // The audio thread's own gate silences the sent track between words.
+                TransmitMode::VoiceActivity => true,
             }
     }
 }
@@ -487,28 +486,63 @@ impl Backoff {
 /// Which microphone track the browser sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendRoute {
-    /// Boost and limiter through WebAudio (`MediaStreamAudioDestinationNode`).
+    /// Through WebAudio (`MediaStreamAudioDestinationNode`): voice activation,
+    /// and the boost with its limiter.
     Processed,
     /// A clone of the captured track, gated on its own, so meters keep reading
-    /// the capture without the WebAudio hop (limiter look-ahead and the
-    /// destination node's buffering) when there is nothing to boost.
+    /// the capture without the WebAudio hop when there is nothing to process.
     Direct,
     /// The captured track itself, while WebAudio is not running.
     Raw,
 }
-pub fn send_route(graph: bool, running: bool, input_gain: f32) -> SendRoute {
+pub fn send_route(graph: bool, running: bool, settings: &AudioSettings) -> SendRoute {
     if !(graph && running) {
         SendRoute::Raw
-    } else if crate::browser_audio::microphone_gain(input_gain) > 1.0 {
+    } else if settings.mode == TransmitMode::VoiceActivity
+        || crate::browser_audio::microphone_gain(settings.input_gain) > 1.0
+    {
         SendRoute::Processed
     } else {
         SendRoute::Direct
     }
 }
 
-/// Voice-activation level sampling. The analyser window (2048 samples, about
-/// 43 ms) spans two samples, so short onsets cannot fall between reads.
-pub const GATE_MS: f64 = 20.0;
+/// The voice-activation gate's step: 0 below half of full scale, 1 from there.
+/// The audio thread interpolates between these points, so the slope is 0.2% wide.
+pub fn gate_step() -> Vec<f32> {
+    const POINTS: usize = 1025;
+    (0..POINTS)
+        .map(|i| {
+            let input = 2.0 * i as f32 / (POINTS - 1) as f32 - 1.0;
+            f32::from(input.abs() >= 0.5)
+        })
+        .collect()
+}
+/// Gain that brings a sample at `threshold` to the step.
+pub fn gate_sense(threshold: f32) -> f32 {
+    0.5 / threshold.clamp(0.001, 1.0)
+}
+/// Low-pass filter between the gate's decision and its gain: 90% open after 3 ms and
+/// closed as softly. The resonance (in decibels, as the filter takes it) is critically
+/// damped, so the gain never overshoots.
+pub const GATE_RAMP_HZ: f32 = 200.0;
+pub const GATE_RAMP_Q_DB: f32 = -6.0206;
+
+/// Delays, in samples, of the ladder that holds the gate open: every rung adds a
+/// copy of its input delayed by no more than the input's own length, so one loud
+/// sample grows into `ACTIVATION_HOLD_MS` without a gap.
+pub fn hold_delays(sample_rate: f64) -> Vec<u32> {
+    let hold = (ACTIVATION_HOLD_MS / 1000.0 * sample_rate) as u32;
+    let mut held = 1;
+    let mut delays = Vec::new();
+    while held < hold {
+        let delay = held.min(hold - held);
+        delays.push(delay);
+        held += delay;
+    }
+    delays
+}
+
 /// `getStats` cadence. While WebAudio meters drive speaking rings, stats only
 /// feed connection diagnostics, which the UI reads every 500 ms; otherwise
 /// inbound `audioLevel` is the speaking fallback and needs a faster pass.
@@ -524,6 +558,54 @@ pub fn resume_delay_ms(failures: u32, jitter: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the audio thread computes: step, ladder, clamp.
+    fn gate(voice: &[f32], threshold: f32, rate: f64) -> Vec<bool> {
+        let curve = gate_step();
+        let mut signal = voice
+            .iter()
+            .map(|sample| {
+                let at = ((sample * gate_sense(threshold)).clamp(-1.0, 1.0) + 1.0) / 2.0
+                    * (curve.len() - 1) as f32;
+                let (index, part) = (at as usize, at.fract());
+                let next = curve[(index + 1).min(curve.len() - 1)];
+                curve[index] * (1.0 - part) + next * part
+            })
+            .collect::<Vec<_>>();
+        for delay in hold_delays(rate) {
+            signal = (0..signal.len())
+                .map(|i| {
+                    signal[i]
+                        + i.checked_sub(delay as usize)
+                            .map_or(0.0, |delayed| signal[delayed])
+                })
+                .collect();
+        }
+        signal.iter().map(|sum| sum * 1_000.0 >= 1.0).collect()
+    }
+
+    #[test]
+    fn the_gate_opens_on_the_first_loud_sample_and_holds_without_a_gap() {
+        for rate in [44_100.0, 48_000.0] {
+            let hold = (ACTIVATION_HOLD_MS / 1000.0 * rate) as usize;
+            for threshold in [0.001, 0.015, 0.5] {
+                let mut voice = vec![0.0; hold * 4];
+                // One click, then later a second one inside its hold.
+                voice[1_000] = -threshold * 1.01;
+                voice[1_000 + hold - 5] = threshold * 1.01;
+                // Quieter sound never opens it.
+                voice[1_000 + hold * 3] = threshold * 0.98;
+                let open = gate(&voice, threshold, rate);
+                let expected = 1_000..1_000 + hold - 5 + hold;
+                for (i, open) in open.into_iter().enumerate() {
+                    assert_eq!(open, expected.contains(&i), "{rate} {threshold} {i}");
+                }
+            }
+        }
+        // Few enough nodes for the audio thread.
+        assert_eq!(hold_delays(48_000.0).len(), 15);
+        assert_eq!(hold_delays(48_000.0).iter().sum::<u32>(), 23_999);
+    }
 
     fn offer() -> String {
         let mut sdp =
@@ -680,7 +762,6 @@ mod tests {
         let mut settings = browser_defaults();
         let open = Gate {
             can_speak: true,
-            voice_open: true,
             ..Gate::default()
         };
         assert!(open.sending(&settings));
@@ -697,10 +778,6 @@ mod tests {
                 server_deafened: true,
                 ..open
             },
-            Gate {
-                voice_open: false,
-                ..open
-            },
         ] {
             assert!(!gate.sending(&settings));
         }
@@ -715,7 +792,6 @@ mod tests {
         assert!(
             Gate {
                 pressed: true,
-                voice_open: false,
                 ..open
             }
             .sending(&settings)
@@ -863,20 +939,49 @@ mod tests {
     }
 
     #[test]
-    fn unboosted_microphones_skip_the_webaudio_send_hop() {
-        assert_eq!(send_route(true, true, 1.0), SendRoute::Direct);
-        assert_eq!(send_route(true, true, 0.5), SendRoute::Direct);
-        assert_eq!(send_route(true, true, f32::NAN), SendRoute::Direct);
-        assert_eq!(send_route(true, true, 1.5), SendRoute::Processed);
-        assert_eq!(send_route(true, false, 3.0), SendRoute::Raw);
-        assert_eq!(send_route(false, true, 3.0), SendRoute::Raw);
+    fn the_gate_opens_and_closes_in_a_few_milliseconds_without_a_jump() {
+        // The lowpass biquad every browser computes (Web Audio, 1.13).
+        let w0 = std::f64::consts::TAU * f64::from(GATE_RAMP_HZ) / 48_000.0;
+        let alpha = w0.sin() / 2.0 / 10_f64.powf(f64::from(GATE_RAMP_Q_DB) / 20.0);
+        let a0 = 1.0 + alpha;
+        let (b0, b1) = ((1.0 - w0.cos()) / 2.0 / a0, (1.0 - w0.cos()) / a0);
+        let (a1, a2) = (-2.0 * w0.cos() / a0, (1.0 - alpha) / a0);
+        let decision = |i: usize| f64::from(u8::from((480..4_800).contains(&i)));
+        let mut gain = vec![0.0_f64; 9_600];
+        for i in 2..gain.len() {
+            gain[i] = b0 * (decision(i) + decision(i - 2)) + b1 * decision(i - 1)
+                - a1 * gain[i - 1]
+                - a2 * gain[i - 2];
+        }
+        assert!(gain[480 + 144] >= 0.85, "open 3 ms later: {}", gain[624]);
+        assert!(gain[480 + 288] >= 0.99);
+        assert!(gain[4_800 + 288] <= 0.01);
+        assert!(gain.iter().all(|gain| (-0.001..=1.001).contains(gain)));
+        let steepest = gain.windows(2).map(|w| (w[1] - w[0]).abs());
+        assert!(steepest.fold(0.0, f64::max) < 0.02);
+    }
+
+    #[test]
+    fn only_push_to_talk_without_a_boost_skips_the_webaudio_send_hop() {
+        let mut settings = browser_defaults();
+        settings.mode = TransmitMode::PushToTalk;
+        for gain in [1.0, 0.5, f32::NAN] {
+            settings.input_gain = gain;
+            assert_eq!(send_route(true, true, &settings), SendRoute::Direct);
+        }
+        settings.input_gain = 1.5;
+        assert_eq!(send_route(true, true, &settings), SendRoute::Processed);
+        settings.input_gain = 1.0;
+        settings.mode = TransmitMode::VoiceActivity;
+        assert_eq!(send_route(true, true, &settings), SendRoute::Processed);
+        // Without a running graph the capture is sent ungated.
+        assert_eq!(send_route(true, false, &settings), SendRoute::Raw);
+        assert_eq!(send_route(false, true, &settings), SendRoute::Raw);
     }
 
     #[test]
     fn stats_slow_down_only_while_meters_cover_speaking() {
         assert!(stats_interval_ms(true) >= 1_000.0);
         assert!(stats_interval_ms(false) <= 200.0);
-        // Two gate samples per analyser window.
-        const { assert!(GATE_MS * 2.0 <= 2048.0 / 48.0) };
     }
 }

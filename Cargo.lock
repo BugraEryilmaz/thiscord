@@ -8514,7 +8514,7 @@ dependencies = [
 
 [[package]]
 name = "thiscord-backend"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "argon2",
  "async-trait",
@@ -8561,17 +8561,19 @@ dependencies = [
 
 [[package]]
 name = "thiscord-frontend"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "ashpd",
  "async-trait",
  "base64 0.22.1",
  "block2",
+ "brotli",
  "bytes",
  "console_error_panic_hook",
  "cpal",
  "deep_filter",
  "dispatch2",
+ "flate2",
  "futures-util",
  "gloo-net",
  "gloo-timers",
@@ -8641,10 +8643,11 @@ dependencies = [
 
 [[package]]
 name = "thiscord-shared"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
  "uuid",

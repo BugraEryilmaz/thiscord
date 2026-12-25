@@ -89,7 +89,96 @@ async fn read(ui: Ui, command: PermissionRequest) -> Result<PermissionResponse, 
     }
 }
 
+type Answer = Result<PermissionResponse, String>;
+/// A read sent ahead of the moment its answer is needed.
+struct Early {
+    token: Option<String>,
+    /// `Date.now()` when it was sent.
+    at: f64,
+    answer: futures_util::future::Shared<futures_util::future::LocalBoxFuture<'static, Answer>>,
+}
+impl Early {
+    fn send(
+        token: Option<String>,
+        answer: impl std::future::Future<Output = Answer> + 'static,
+    ) -> Self {
+        use futures_util::FutureExt;
+        let answer = answer.boxed_local().shared();
+        let sent = answer.clone();
+        leptos::task::spawn_local(async move {
+            let _ = sent.await;
+        });
+        Self {
+            token,
+            at: js_sys::Date::now(),
+            answer,
+        }
+    }
+    /// Its answer, if it is recent, belongs to this session and succeeded.
+    async fn answer(self, ui: Ui) -> Option<PermissionResponse> {
+        if self.token != ui.token.get_untracked() || js_sys::Date::now() - self.at >= 10_000.0 {
+            return None;
+        }
+        self.answer.await.ok()
+    }
+}
+thread_local! {
+    static EARLY_LIST: std::cell::RefCell<Option<Early>> = const { std::cell::RefCell::new(None) };
+    static EARLY_HOME: std::cell::RefCell<Option<(GuildId, Early)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Web client: sends what a signed-in launch needs together with the check of
+/// its session, instead of after it. The browser attaches the same cookie to
+/// all of them, and nothing is shown before the session is confirmed.
+pub(super) fn launch(account: thiscord_shared::AccountId) {
+    let ask = |command| async move {
+        crate::account_client::api_request(&permissions_path(), &command, None).await
+    };
+    // What the session's token will be (see `restore_cookie_session`).
+    let token = Some(String::new());
+    EARLY_LIST.set(Some(Early::send(
+        token.clone(),
+        ask(PermissionRequest::ListGuilds {}),
+    )));
+    if let Some(id) = super::recall::last_server(account) {
+        let home = Early::send(token, ask(PermissionRequest::ViewGuild { guild_id: id }));
+        EARLY_HOME.set(Some((id, home)));
+    }
+    super::chat::open_early();
+}
+/// The session turned out to be missing or another account's.
+pub(super) fn discard_launch() {
+    EARLY_LIST.take();
+    EARLY_HOME.take();
+    super::chat::discard_early();
+}
+
+/// Asks for the server a launch will reopen while the server list is still on
+/// its way: one round trip less until the first messages.
+fn prefetch(ui: Ui, id: GuildId) {
+    let asked = EARLY_HOME.with_borrow(|early| early.as_ref().is_some_and(|(at, _)| *at == id));
+    if !asked {
+        let answer = read(ui, PermissionRequest::ViewGuild { guild_id: id });
+        let home = Early::send(ui.token.get_untracked(), answer);
+        EARLY_HOME.set(Some((id, home)));
+    }
+}
+
+/// `ViewGuild`, or the answer asked for moments ago.
+async fn view(ui: Ui, id: GuildId) -> Answer {
+    if let Some((guild, early)) = EARLY_HOME.take()
+        && guild == id
+        && let Some(home) = early.answer(ui).await
+    {
+        return Ok(home);
+    }
+    read(ui, PermissionRequest::ViewGuild { guild_id: id }).await
+}
+
 pub(super) async fn refresh(ui: Ui) {
+    if let Some(id) = super::recall::opening_server(ui) {
+        prefetch(ui, id);
+    }
     let selection = ui.navigation.get_untracked().current();
     let token = ui.token.get_untracked();
     ui.server_refresh
@@ -97,7 +186,14 @@ pub(super) async fn refresh(ui: Ui) {
     let generation = ui.server_refresh.get_untracked();
     let active =
         || ui.token.get_untracked() == token && ui.server_refresh.get_untracked() == generation;
-    let result = read(ui, PermissionRequest::ListGuilds {}).await;
+    let early = match EARLY_LIST.take() {
+        Some(early) => early.answer(ui).await,
+        None => None,
+    };
+    let result = match early {
+        Some(list) => Ok(list),
+        None => read(ui, PermissionRequest::ListGuilds {}).await,
+    };
     if !active() {
         return;
     }
@@ -179,7 +275,7 @@ pub(super) fn select(ui: Ui, id: GuildId) -> impl Future<Output = Result<bool, S
         if !current(ui, selection) || ui.token.get_untracked() != token {
             return Ok(false);
         }
-        let result = read(ui, PermissionRequest::ViewGuild { guild_id: id }).await;
+        let result = view(ui, id).await;
         if !current(ui, selection) || ui.token.get_untracked() != token {
             return Ok(false);
         }
@@ -394,9 +490,11 @@ fn VoiceRoster(ui: Ui, guild: GuildId, channel: thiscord_shared::ChannelId) -> i
             && super::huddles::movable(guild, id)
     };
     let drop_here = RwSignal::new(false);
-    // Load who may be moved as soon as the server view shows this roster.
+    // Load who may be moved as soon as this roster shows someone to move. The
+    // answer covers every member, so empty rooms must not ask for it.
+    let occupied = Memo::new(move |_| members.with(|m| !m.is_empty()));
     Effect::new(move |_| {
-        if can_move() {
+        if occupied.get() && can_move() {
             super::huddles::refresh_movable(ui, guild);
         }
     });
@@ -487,6 +585,66 @@ pub(super) fn voice_full(ui: Ui, channel: thiscord_shared::ChannelId) -> bool {
                         && !r.members.iter().any(|m| Some(m.account_id) == me)
                 })
         })
+}
+
+/// Pin, muted bell, occupancy and unread count behind a sidebar channel's name. Most
+/// channels show none of them, so they share one place in the page.
+fn channel_marks(
+    ui: Ui,
+    guild: GuildId,
+    channel: thiscord_shared::ChannelId,
+    voice: bool,
+) -> impl Fn() -> Option<AnyView> {
+    #[derive(Clone, Default, PartialEq)]
+    struct Marks {
+        pinned: bool,
+        muted: bool,
+        people: usize,
+        unread: Option<(i64, bool)>,
+    }
+    let marks = Memo::new(move |_| {
+        let target = thiscord_shared::notifications::Target::Channel {
+            guild_id: guild,
+            channel_id: channel,
+        };
+        let muted = super::notifications::muted(ui, target);
+        Marks {
+            pinned: ui.sidebar_preferences.with(|p| p.pinned.contains(&channel)),
+            muted,
+            people: if voice {
+                voice_occupancy(ui, channel)
+            } else {
+                0
+            },
+            unread: ui.unread.with(|unread| {
+                unread
+                    .iter()
+                    .find(|u| !muted && u.channel_id == channel && u.count > 0)
+                    .map(|u| (u.count, u.mentions > 0))
+            }),
+        }
+    });
+    move || {
+        let marks = marks.get();
+        (marks != Marks::default()).then(|| {
+            let full = marks.people >= thiscord_shared::voice::ROOM_CAPACITY;
+            view! {
+                {marks.pinned.then(|| view! {<span aria-label=move || crate::i18n::t("Pinned") class="channel-indicator"><Icon kind=Glyph::Pin/></span>})}
+                {marks.muted.then(|| view! {<span aria-label=move || crate::i18n::t("Notifications muted") class="channel-indicator"><Icon kind=Glyph::BellOff/></span>})}
+                {(marks.people > 0).then(|| view! {
+                    <span class="voice-occupancy" class:voice-full=full aria-hidden="true" data-tip=move || if full { crate::i18n::t("This voice channel is full") } else { crate::i18n::t("People in this voice channel") }>
+                        {if full { crate::i18n::t("Full").to_owned() } else { format!("{}/{}", marks.people, thiscord_shared::voice::ROOM_CAPACITY) }}
+                    </span>
+                })}
+                {marks.unread.map(|(count, mention)| view! {
+                    <span class="channel-badge" class:channel-badge-mention=mention>
+                        {if count >= thiscord_shared::chat::UNREAD_COUNT_LIMIT { "999+".to_owned() } else { count.to_string() }}{mention.then_some(" @")}
+                    </span>
+                })}
+            }
+            .into_any()
+        })
+    }
 }
 
 /// Screen-reader name for a sidebar channel: its name, kind, unread count,
@@ -923,7 +1081,7 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
                         <ul class="min-h-0 flex-1 space-y-0.5 overflow-y-auto" data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>{let channel_guild=home.guild.clone();let channels=home.channels;let categories=home.categories;move ||{let channels=ui.sidebar_preferences.with(|p|thiscord_frontend::keyboard::channel_order(&channels,&categories,&p.pinned).into_iter().cloned().collect::<Vec<_>>());let mut previous=None;let categories=categories.clone();let channel_guild=channel_guild.clone();channels.into_iter().map(move |ch|{
                             let id=ch.id; let is_voice=ch.kind==ChannelKind::Voice; let name=ch.name.clone();let guild=channel_guild.clone();let guild_id=guild.id;
                             let heading=if previous!=Some(ch.category_id){previous=Some(ch.category_id);Some(ch.category_id.and_then(|id|categories.iter().find(|cat|cat.id==id).map(|cat|cat.name.clone())).unwrap_or_else(||crate::i18n::t("No category").into()))}else{None};
-                            view!{<li>{heading.map(|title|view!{<h4 class="sidebar-section-title px-2 pb-1.5 pt-4">{title}</h4>})}<button data-rove tabindex=channel_roving.tabindex(id) on:focus=move |_|channel_roving.focus(id) data-context-server=guild_id.to_string() data-context-channel=id.to_string() aria-haspopup="menu" class="channel-item" class:channel-unread=move ||!super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id }) && unread.with(|unread|unread.iter().any(|u|u.channel_id==id&&u.count>0)) class:channel-selected=move ||selected.get().is_some_and(|c|c.id==id) class:voice-active=move ||ui.voice.get().channel_id==Some(id)
+                            view!{<li>{heading.map(|title: String|view!{<h4 class="sidebar-section-title px-2 pb-1.5 pt-4" prop:textContent=title></h4>})}<button data-rove tabindex=channel_roving.tabindex(id) on:focus=move |_|channel_roving.focus(id) data-context-server=guild_id.to_string() data-context-channel=id.to_string() aria-haspopup="menu" class="channel-item" class:channel-unread=move ||!super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id }) && unread.with(|unread|unread.iter().any(|u|u.channel_id==id&&u.count>0)) class:channel-selected=move ||selected.get().is_some_and(|c|c.id==id) class:voice-active=move ||ui.voice.get().channel_id==Some(id)
                                 class:drop-candidate=move ||is_voice && super::huddles::accepts(ui, super::huddles::dragged().get(), guild_id, id)
                                 class:drop-over=move ||drop_over.get()==Some(id)
                                 on:dragover=move |e: web_sys::DragEvent|if is_voice && super::huddles::accepts(ui, super::huddles::dragged().get_untracked(), guild_id, id) {e.prevent_default();if let Some(data)=e.data_transfer(){data.set_drop_effect("move");}drop_over.set(Some(id));}
@@ -931,12 +1089,9 @@ pub(super) fn ServerHome(ui: Ui) -> impl IntoView {
                                 on:drop=move |e: web_sys::DragEvent|{drop_over.set(None);if let Some(from)=super::huddles::dragged().get_untracked().filter(|_|is_voice && super::huddles::accepts(ui, super::huddles::dragged().get_untracked(), guild_id, id)){e.prevent_default();super::huddles::dragged().set(None);super::huddles::move_member(ui,from,id);}}
                                 aria-current=move ||selected.with(|c|c.as_ref().is_some_and(|c|c.id==id)).then_some("page")
                                 aria-label={let name=name.clone();move ||channel_label(ui,guild_id,id,&name,is_voice)} data-tip=name.clone() data-tip-overflow="" disabled=move ||is_voice && ui.voice_joining.get() on:click=move |_|if is_voice {if selected.with_untracked(|c|c.as_ref().is_some_and(|c|c.id==id)){ui.mobile_content.set(true);}super::audio::join(ui,guild.clone(),ch.clone());}else{selected.set(Some(ch.clone()));ui.mobile_content.set(true);}>
-                                {move || if is_voice {view!{<span class="channel-glyph"><Icon kind=Glyph::Voice/></span>}.into_any()}else{view!{<span class="channel-glyph text-base font-semibold leading-none" aria-hidden="true">"#"</span>}.into_any()}}
-                                <span class="min-w-0 flex-1 truncate">{name.clone()}</span>
-                                <Show when=move ||ui.sidebar_preferences.get().pinned.contains(&id)><span aria-label=move || crate::i18n::t("Pinned") class="channel-indicator"><Icon kind=Glyph::Pin/></span></Show>
-                                <Show when=move ||super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id })><span aria-label=move || crate::i18n::t("Notifications muted") class="channel-indicator"><Icon kind=Glyph::BellOff/></span></Show>
-                                {move ||(is_voice && voice_occupancy(ui,id)>0).then(||{let people=voice_occupancy(ui,id);let full=people>=thiscord_shared::voice::ROOM_CAPACITY;view!{<span class="voice-occupancy" class:voice-full=full aria-hidden="true" data-tip=move ||if full{crate::i18n::t("This voice channel is full")}else{crate::i18n::t("People in this voice channel")}>{if full{crate::i18n::t("Full").to_owned()}else{format!("{people}/{}",thiscord_shared::voice::ROOM_CAPACITY)}}</span>}})}
-                                {move||if super::notifications::muted(ui, thiscord_shared::notifications::Target::Channel { guild_id, channel_id: id }){None}else{unread.with(|unread|unread.iter().find(|u|u.channel_id==id&&u.count>0).map(|u|(if u.count>=thiscord_shared::chat::UNREAD_COUNT_LIMIT{"999+".into()}else{u.count.to_string()},u.mentions>0)))}.map(|(count,mention)|view!{<span class="channel-badge" class:channel-badge-mention=mention>{count}{mention.then_some(" @")}</span>})}
+                                {if is_voice {view!{<span class="channel-glyph"><Icon kind=Glyph::Voice/></span>}.into_any()}else{view!{<span class="channel-glyph text-base font-semibold leading-none" aria-hidden="true" prop:textContent="#"></span>}.into_any()}}
+                                <span class="min-w-0 flex-1 truncate" prop:textContent=name.clone()></span>
+                                {channel_marks(ui, guild_id, id, is_voice)}
                             </button>{is_voice.then(||view!{<VoiceRoster ui=ui guild=guild_id channel=id/>})}</li>}
                         }).collect_view()}}</ul>
                     </nav>

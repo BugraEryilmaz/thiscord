@@ -3,6 +3,7 @@
 use super::{
     Ui,
     icons::{Glyph, Icon},
+    wake::set_changed,
 };
 use leptos::prelude::*;
 use thiscord_frontend::{
@@ -28,8 +29,8 @@ const DRAWER_BELOW: f64 = 1024.0;
 pub(super) struct State {
     /// The latest authorized list for `guild`, as delivered by the socket.
     list: RwSignal<Vec<GuildMember>>,
-    /// Guild names and colours from `list`; unchanged by presence updates.
-    directory: Memo<Directory>,
+    /// Guild names and colours from `list`; presence updates do not touch it.
+    directory: RwSignal<Directory>,
     guild: RwSignal<Option<GuildId>>,
     /// Member whose nickname dialog is open (see `nickname::Host`).
     pub(super) nickname: RwSignal<Option<(GuildId, AccountId)>>,
@@ -60,10 +61,9 @@ impl State {
         let panel = storage()
             .and_then(|s| s.get_item(PANEL_KEY).ok().flatten())
             .is_none_or(|value| value != "0");
-        let list = RwSignal::new(vec![]);
         Self {
-            list,
-            directory: Memo::new(move |_| list.with(|l| Directory::new(l))),
+            list: RwSignal::new(vec![]),
+            directory: RwSignal::new(Directory::default()),
             guild: RwSignal::new(None),
             nickname: RwSignal::new(None),
             panel: RwSignal::new(panel),
@@ -78,16 +78,20 @@ impl State {
     }
     /// Drops the list on guild changes, disconnects and access loss.
     pub(super) fn clear(self) {
-        self.guild.set(None);
-        self.list.set(vec![]);
+        set_changed(self.guild, None);
+        self.list(vec![]);
     }
     pub(super) fn replace(self, guild: Option<GuildId>, members: Vec<GuildMember>) {
-        self.guild.set(guild);
-        self.list.set(members);
+        set_changed(self.guild, guild);
+        self.list(members);
+    }
+    fn list(self, members: Vec<GuildMember>) {
+        set_changed(self.directory, Directory::new(&members));
+        set_changed(self.list, members);
     }
     pub(super) fn presence(self, online: &[AccountId], activities: &[MemberActivity]) {
         self.list
-            .update(|list| apply_presence(list, online, activities));
+            .maybe_update(|list| apply_presence(list, online, activities));
     }
     /// Current status line of a listed member, for tooltips elsewhere.
     pub(super) fn status(self, guild: GuildId, id: AccountId) -> Option<String> {
@@ -197,7 +201,7 @@ pub(super) fn RoleBadge(role: MemberRole) -> impl IntoView {
     view! {
         <span class="member-badge member-role-badge" title=title>
             {role.color.map(|color| view! {<span class="role-dot" style:background-color=color.hex() aria-hidden="true"></span>})}
-            <span class="truncate">{role.name}</span>
+            <span class="truncate" prop:textContent=role.name></span>
         </span>
     }
 }
@@ -307,17 +311,25 @@ fn Row(
                 </span>
                 <span class="min-w-0 flex-1">
                     <span class="flex min-w-0 items-center gap-1">
-                        <span class="truncate text-sm font-medium" style:color=move || name_color(color)>{name}</span>
-                        {badge.map(|role| view! {<RoleBadge role/>})}
-                        {member.owner.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Owner")}</span>})}
-                        {member.bot.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Bot")}</span>})}
+                        <span class="truncate text-sm font-medium" style:color=move || name_color(color) prop:textContent=name></span>
+                        // One list: every absent item of a view leaves a marker in the page.
+                        {[
+                            badge.map(|role| view! {<RoleBadge role/>}.into_any()),
+                            member.owner.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Owner")}</span>}.into_any()),
+                            member.bot.then(|| view! {<span class="member-badge">{move || crate::i18n::t("Bot")}</span>}.into_any()),
+                        ].into_iter().flatten().collect_view()}
                     </span>
-                    {status.map(|status| view! {<span class="block truncate text-xs text-white/60">{status}</span>})}
+                    {status.map(|status| view! {<span class="block truncate text-xs text-white/60" prop:textContent=status></span>})}
                 </span>
             </button>
         </li>
     }
 }
+
+/// Rows in the first frame: more than a tall window shows.
+const FIRST_ROWS: usize = 40;
+/// A row's height with its gap, in CSS pixels; a status line adds a little.
+const ROW_HEIGHT: f64 = 46.0;
 
 #[component]
 fn Group(
@@ -326,8 +338,11 @@ fn Group(
     title: Signal<String>,
     heading: String,
     members: Memo<Vec<GuildMember>>,
+    /// Rows of this group near enough to the view to exist (see `Panel`).
+    shown: Memo<usize>,
     roving: super::keyboard::Roving<thiscord_shared::AccountId>,
 ) -> impl IntoView {
+    let missing = Memo::new(move |_| members.with(Vec::len).saturating_sub(shown.get()));
     view! {
         <Show when=move || members.with(|m| !m.is_empty())>
             <section aria-labelledby=heading.clone()>
@@ -335,8 +350,11 @@ fn Group(
                     {move || format!("{} — {}", title.get(), members.with(Vec::len))}
                 </h3>
                 <ul role="list" class="space-y-0.5">
-                    <For each=move || members.get() key=row_key
+                    <For each=move || members.with(|m| m[..shown.get().min(m.len())].to_vec()) key=row_key
                         children=move |member| view! {<Row ui guild member roving/>}/>
+                    {move || (missing.get() > 0).then(|| view! {
+                        <li aria-hidden="true" style:height=format!("{}px", missing.get() as f64 * ROW_HEIGHT)></li>
+                    })}
                 </ul>
             </section>
         </Show>
@@ -347,6 +365,26 @@ fn Group(
 /// narrow ones show it as an overlay drawer with a backdrop.
 #[component]
 pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
+    // Rows exist down to one window height below the view, blank space of their size
+    // stands for the rest so that the scrollbar is right, and scrolling back up
+    // removes them again.
+    let budget = RwSignal::new(FIRST_ROWS);
+    let scroller = NodeRef::<leptos::html::Div>::new();
+    let grow = move || {
+        if let Some(view) = scroller.get_untracked() {
+            let reach = f64::from(view.scroll_top()) + 2.0 * f64::from(view.client_height());
+            let needed = (reach / ROW_HEIGHT).ceil() as usize;
+            let rows = budget.get_untracked();
+            // Never the row in use, nor for a few pixels back and forth.
+            let shrink = needed.max(FIRST_ROWS) + FIRST_ROWS < rows
+                && document()
+                    .active_element()
+                    .is_none_or(|focused| !view.contains(Some(&focused)));
+            if needed > rows || shrink {
+                budget.set(needed.max(FIRST_ROWS));
+            }
+        }
+    };
     // Resizes while no channel was open were not observed; resync on mount.
     ui.members.narrow.set(narrow());
     let resize = window_event_listener(leptos::ev::resize, move |_| {
@@ -355,6 +393,7 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
             ui.members.narrow.set(now);
             ui.members.drawer.set(false);
         }
+        grow();
     });
     on_cleanup(move || {
         resize.remove();
@@ -401,6 +440,24 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
         },
         || None,
     );
+    let last_row = move |event: &web_sys::KeyboardEvent| {
+        let rows = list.with_untracked(Vec::len);
+        if event.key() != "End" || budget.get_untracked() >= rows {
+            return false;
+        }
+        budget.set(rows);
+        request_animation_frame(move || {
+            if let Some(view) = scroller.get_untracked()
+                && let Ok(items) = view.query_selector_all("[data-rove]")
+                && let Some(last) = items.item(items.length().saturating_sub(1))
+                && let Some(last) = last.dyn_ref::<web_sys::HtmlElement>()
+            {
+                let _ = last.focus();
+            }
+        });
+        event.prevent_default();
+        true
+    };
     // Opening the drawer moves focus into it; closing returns focus to the toggle.
     let close_button = NodeRef::<leptos::html::Button>::new();
     Effect::new(move |_| {
@@ -437,7 +494,8 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
                 <button node_ref=close_button type="button" class="icon-button member-drawer-close" aria-label=move || crate::i18n::t("Close member list")
                     on:click=move |_| close()><Icon kind=Glyph::Close/></button>
             </header>
-            <div class="member-panel-scroll" data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>
+            <div node_ref=scroller class="member-panel-scroll" data-rove-list on:scroll=move |_| grow()
+                on:keydown=move |e| if !last_row(&e) {super::keyboard::rove(&e);}>
                 <Show when=move || list.with(Vec::is_empty)>
                     <p class="px-2 py-4 text-sm text-white/60" role="status">{move ||
                         if ui.socket_status.get() == super::chat::ConnectionStatus::Connected { crate::i18n::t("Loading members…") }
@@ -452,12 +510,19 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
                         let find = find.clone();
                         Memo::new(move |_| groups.with(|g| find(g).map(|i| g[i].1.clone()).unwrap_or_default()))
                     };
+                    let shown = {
+                        let find = find.clone();
+                        Memo::new(move |_| groups.with(|g| {
+                            let before: usize = find(g).map_or(0, |i| g[..i].iter().map(|(_, m)| m.len()).sum());
+                            budget.get().saturating_sub(before)
+                        }))
+                    };
                     let title = Signal::derive(move || groups.with(|g| match find(g).map(|i| &g[i].0) {
                         Some(Section::Role(role)) => role.name.clone(),
                         Some(Section::Online) => crate::i18n::t("Online").to_owned(),
                         _ => crate::i18n::t("Offline").to_owned(),
                     }));
-                    view! {<Group ui guild title heading=format!("member-group-{key}") members roving/>}
+                    view! {<Group ui guild title heading=format!("member-group-{key}") members shown roving/>}
                 }/>
             </div>
         </aside>

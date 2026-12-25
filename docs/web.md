@@ -94,9 +94,13 @@ and admin):
 
 ```sh
 trunk build --release --locked --public-url /app/ --dist dist-app
+cargo run -p thiscord-frontend --example compress_assets --features release-tools --locked --release -- dist-app
 ```
 
-Install `frontend/dist-app` contents into `app` beside the backend executable, or
+The second command writes `.br` and `.gz` siblings (about 20 seconds) and fails
+when the WASM module is over its size budget. It is optional: without the siblings
+the backend serves the plain files. CI and
+release images run it. Install `frontend/dist-app` contents into `app` beside the backend executable, or
 set `APP_DIST_DIR` to the bundle's absolute directory (a Linux path in WSL). An
 explicitly configured missing/invalid directory fails startup; without
 configuration or an adjacent bundle the backend stays API-only. Keep bundle files
@@ -120,8 +124,15 @@ Response headers on `/app`:
   asset and localhost entries. No third-party scripts, styles, fonts or frames are
   allowed; inline `style` attributes are blocked exactly as on desktop. AudioWorklet
   or worker modules must be bundle files (`'self'`), not `blob:` URLs.
-- `Cache-Control: no-store` for HTML (it names the current hashed assets),
-  `no-cache` (revalidate) for other files.
+- `Cache-Control: no-store` for HTML (it names the current hashed assets);
+  `public, max-age=31536000, immutable` for files that `index.html` names and whose
+  names carry Trunk's content hash, so a repeat visit does not even revalidate the
+  WASM module; `public, max-age=86400, stale-while-revalidate=604800` for fonts,
+  images and the manifest, whose names are fixed but whose old copies still work;
+  `no-cache` (revalidate) for all other files.
+- `Content-Encoding: br` or `gzip` when the browser accepts it and the bundle has a
+  precompressed sibling, with `Vary: accept-encoding`. Nothing is compressed per
+  request, and small transfers do not depend on a CDN.
 - `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Cross-Origin-Opener-Policy: same-origin`, and
   `Permissions-Policy: microphone=(self), camera=(self), display-capture=(self)`.
@@ -262,8 +273,8 @@ full-screen with a scrolling section bar. From 768 px the desktop layout applies
 ### Web app manifest
 
 `frontend/assets/web/manifest.webmanifest` (start URL and scope `/app/`,
-standalone display) and the 512 px `icons/icon.png` are copied into the bundle
-root. The relative manifest link is harmless in the desktop app. There is no
+standalone display) and its icons (`assets/web/icon-192.png`, which browsers fetch on a first visit, and
+the 512 px `icons/icon.png`) are copied into the bundle root. The relative manifest link is harmless in the desktop app. There is no
 service worker or offline support.
 
 ### Local development

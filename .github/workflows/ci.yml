@@ -165,6 +165,10 @@ jobs:
         env:
           BINARYEN_CORES: "1"
         run: trunk build --release --locked --public-url /app/ --dist dist-app
+      - name: Compress the web client and check its size budget
+        run: |
+          cargo clippy -p thiscord-frontend --example compress_assets --features release-tools --release --locked -- -D warnings
+          cargo run -p thiscord-frontend --example compress_assets --features release-tools --release --locked -- frontend/dist-app
       - uses: actions/upload-artifact@v4
         with:
           name: web-app-assets
@@ -227,6 +231,7 @@ jobs:
           cargo test -p thiscord-frontend --lib --features screen-share --locked screen::
           cargo test -p thiscord-frontend --lib --features screen-share --locked video_feedback::
           cargo test -p thiscord-frontend --lib --features screen-share --locked audio::media_runtime::
+          cargo test -p thiscord-frontend --lib --features screen-share --locked audio::transport::cpu_load_tests::
           cargo test -p thiscord-frontend --test hotpath_allocations --features screen-share --locked
       - name: Lint screen diagnostics
         run: cargo clippy -p thiscord-frontend --example screen_encode_probe --example screen_gpu_probe --example screen_preview_probe --example screen_pipeline_probe --example media_hotpath_bench --test hotpath_allocations --features screen-share --locked -- -D warnings
@@ -275,6 +280,7 @@ jobs:
           cargo clippy -p thiscord-frontend --lib --bin thiscord-voice-bot --features voice-bot --locked -- -D warnings
           cargo test -p thiscord-frontend --lib --features voice-bot --locked bot::
           cargo test -p thiscord-frontend --lib --features voice-bot --locked virtual_devices::
+          cargo test -p thiscord-frontend --test voice_under_load --features voice-bot --locked
       - name: Scripting bot SDK and examples (no desktop or DSP)
         run: |
           cargo clippy -p thiscord-frontend --lib --example bot_echo --example bot_music --example bot_manage --features scripting-bot --locked -- -D warnings

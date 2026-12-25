@@ -1,9 +1,9 @@
 //! Unread and mention indicators for servers on the rail
 //! (`docs/navigation.md`). The open server's counts come live from its chat
 //! subscription; other servers are read with `ChatRequest::Unread` at launch,
-//! after a message alert and on a slow timer: one request at a time, at most
-//! once per [`MIN_INTERVAL_MS`] per server, so busy servers cannot cause a
-//! request storm.
+//! after a message alert or an unread hint from the notification socket, and when
+//! that socket reconnects: one request at a time, at most once per
+//! [`MIN_INTERVAL_MS`] per server, so busy servers cannot cause a request storm.
 use super::Ui;
 use leptos::prelude::*;
 use std::{
@@ -18,8 +18,6 @@ use thiscord_shared::{
 
 /// Each server's counts are read at most this often.
 const MIN_INTERVAL_MS: f64 = 15_000.0;
-/// Background servers are re-read this often while the app is visible.
-const POLL_MS: u64 = 120_000;
 /// Alert bursts within this delay share one request.
 const SETTLE_MS: u32 = 2_000;
 /// Pause between two requests, so filling many servers leaves the shared
@@ -118,7 +116,7 @@ pub(super) fn read(guild: GuildId, channel: ChannelId) {
     });
 }
 
-/// A message alert arrived for `guild`; the open server updates live.
+/// A message alert or unread hint arrived for `guild`; the open server updates live.
 pub(super) fn changed(ui: Ui, guild: GuildId) {
     if open_server(ui) != Some(guild) {
         refresh(ui, guild);
@@ -235,20 +233,18 @@ pub(super) fn host(ui: Ui) {
             }
         }
     });
-    if let Ok(handle) = set_interval_with_handle(
-        move || {
-            if document().hidden() {
-                return;
-            }
+    // Hints were missed while the notification socket was down.
+    Effect::new(move |before: Option<(bool, bool)>| {
+        let connected = ui.notifications.connected.get();
+        let (was_connected, seen) = before.unwrap_or_default();
+        if connected && !was_connected && seen {
             for guild in ui
                 .guilds
                 .with_untracked(|g| g.iter().map(|g| g.id).collect::<Vec<_>>())
             {
-                changed(ui, guild);
+                untrack(|| changed(ui, guild));
             }
-        },
-        std::time::Duration::from_millis(POLL_MS),
-    ) {
-        on_cleanup(move || handle.clear());
-    }
+        }
+        (connected, seen || connected)
+    });
 }

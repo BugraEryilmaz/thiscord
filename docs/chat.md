@@ -71,17 +71,32 @@ cache, and the list renders all of them as keyed reactive rows. It is not
 virtualized. A virtual window (spacers, height estimates, measured rows and
 custom anchors) was removed after repeated scroll bugs. In the desktop WebView
 with 500 resident messages, a full list scrolled as smoothly as the window
-(p95 frame 10 ms either way), at a memory cost (about 29,000 DOM nodes and
-58 MB WASM memory versus 1,200 and 15–23 MB) that only paging back nine times
-reaches. Scroll anchoring is the browser's (`overflow-anchor`): the message being
+(p95 frame 10 ms either way), at a memory cost that only paging back nine times
+reaches ([client performance](client-performance.md) has current numbers). Each
+row holds only what it shows: a menu's panel exists only while it is open, and only
+rows within half a list height of the view have an action toolbar. The list looks for
+those (a binary search over the rows' positions), mounts their toolbars and unmounts
+others once nothing has moved for 0.6 s, so opening, scrolling and arriving messages never
+wait for them; an IntersectionObserver would check all 500 rows in every frame.
+A row that is pointed at, tapped or focused gets its toolbar at once, and every
+near row does before Tab or another navigation key acts. A toolbar whose button has the
+focus stays until the focus moves on. A conversation that opens at its newest message
+renders the rows that fit the window in the first frame and the ones above in the next. Message text is written as
+plain elements and text nodes (`message_content.rs`), never parsed as HTML; one
+listener on the document reveals spoilers and opens links for all of them. Scroll anchoring is the browser's (`overflow-anchor`): the message being
 read stays in place when content above it changes. The app adds three rules,
 applied synchronously from ResizeObservers on the list and its rows, so they
 land in the same frame as the layout change: follow the live edge while at the
 bottom, keep the row being read in place when older pages arrive (browsers do
 not anchor at scroll offset 0, exactly where the history button sits), and
 center a jump target. They write the scroll offset only when it must move, so
-they do not interrupt wheel scrolling. Image and video previews fetch when they
-come within 800 pixels of the visible list.
+they do not interrupt wheel scrolling. The browser's anchoring causes scroll events too.
+If the layout changed and the user has not just used the wheel, a finger, the scroll bar or
+a key on the list, the browser moved it (`frontend/src/live_edge.rs`), so a channel or
+private conversation opened while messages arrive keeps following them.
+Scrolling to within one view height of the oldest loaded message requests the next page,
+so reading back does not stop at each one; the button remains for a page that failed.
+Image and video previews fetch when they come within 800 pixels of the visible list.
 Image and video previews reserve their box while they load, so rows keep their
 height when they first render. The server reads each PNG, JPEG, GIF and WebP
 upload's displayed size from its header (EXIF orientation applied, pixels never
@@ -94,11 +109,21 @@ content below it, so anything wrapping row content, such as the spoiler cover,
 must keep the reserved box: chat cards give their cover the card's width.
 Jump to latest overlays the list instead of resizing it.
 Edits update existing row state.
-Following live chat evicts the oldest rows and preserves a cursor to reload them.
+Following live chat evicts the oldest rows, 50 at a time once 500 are resident (a
+removal at the top makes the browser lay out the list again, so not once per
+message), and preserves a cursor to reload them.
 Paging back evicts the newest rows; when a full window is being read, newer live
 messages also wait outside that window. Jump to latest obtains a fresh socket
 snapshot before acknowledging reads. Reconnect snapshots cancel stale history
 requests. Only the selected channel has a resident cache.
+The newest 50 messages of the eight channels left last are remembered in memory
+(`frontend/src/recent.rs`). Reopening one shows them in its first frame; the
+subscription's snapshot then replaces them, keeping the rows found in both, so
+nothing moves unless something changed. Until then the composer, reads and older
+pages stay disabled. Everything remembered is dropped on sign-out, on every new
+socket connection, on `revoked` and on any subscription error, and a channel whose
+own access was lost is never remembered. Private conversations do the same, limited
+to those the latest friends snapshot still lists.
 Read acknowledgements require focus and the bottom of the view. Jump to latest
 marks the channel read.
 
@@ -422,6 +447,19 @@ same epochs; private and ringing calls always recheck the database. Measurements
 also wake presence delivery; unchanged snapshots are not resent. Initial history
 and its event cursor are read under a shared channel lock that excludes channel writes. Reconnect subscribes again
 and reloads a fresh snapshot, recovering missed sends, edits and deletions.
+
+The client sends its first `subscribe` right after `connect`, without waiting for
+`authenticated`: the server reads it once it has checked the session, so a launch or
+reconnect costs one round trip less. A socket starts with nothing subscribed, so
+nothing is sent while no server is open.
+The client's writer sleeps until the selection, typing state or a deadline needs a
+frame (`frontend/src/outbox.rs`); it does not poll. Browsing about three channels a second
+never waits; a held key requests one every 300 ms, more slowly the closer it comes to the
+server's limit of 30 frames in ten seconds, and the selection it ends on within 0.4 s.
+
+A client that opens the chat or friends socket with `compressed=1`
+(`thiscord_shared::frames`) receives frames of 1,200 bytes or more as binary messages:
+the same JSON, compressed on its own with raw DEFLATE. Other clients receive text.
 
 Heartbeats use the socket every ten seconds; clients abandon silent connections
 after 25 seconds and reconnect with exponential backoff plus jitter (1-30 seconds).

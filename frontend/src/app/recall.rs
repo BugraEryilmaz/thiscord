@@ -156,6 +156,41 @@ fn untouched(ui: Ui, start: Selection) -> bool {
         && ui.page.get_untracked() == "servers"
 }
 
+/// The account that was signed in here last. It names no one and grants nothing:
+/// it only tells a launch which requests to make before the session is checked.
+const LAST_ACCOUNT_KEY: &str = "thiscord.last-account.v1";
+
+pub(super) fn last_account() -> Option<AccountId> {
+    storage()?.get_item(LAST_ACCOUNT_KEY).ok()??.parse().ok()
+}
+pub(super) fn remember_account(account: Option<AccountId>) {
+    let Some(storage) = storage() else {
+        return;
+    };
+    let _ = match account {
+        Some(id) => storage.set_item(LAST_ACCOUNT_KEY, &id.to_string()),
+        None => storage.remove_item(LAST_ACCOUNT_KEY),
+    };
+}
+/// The server `account` had open last on this device.
+pub(super) fn last_server(account: AccountId) -> Option<GuildId> {
+    match load(Some(account)).last? {
+        Place::Server { guild } => Some(guild),
+        _ => None,
+    }
+}
+
+/// The server this launch will reopen if it is still listed.
+pub(super) fn opening_server(ui: Ui) -> Option<GuildId> {
+    let Phase::Servers(start) = PHASE.get() else {
+        return None;
+    };
+    match read(ui).last {
+        Some(Place::Server { guild }) if untouched(ui, start) => Some(guild),
+        _ => None,
+    }
+}
+
 /// The session's server list loaded: reopen the last server, or wait for the
 /// conversation list. A server that can no longer be opened falls back to
 /// Home without an error.

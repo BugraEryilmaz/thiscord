@@ -18,11 +18,16 @@ pub(crate) struct Credentials {
     pub channel_id: ChannelId,
     pub resume_token: Option<String>,
 }
-pub(crate) struct Session {
+/// Sends to the server without waiting, from the call loop or its desk.
+#[derive(Clone)]
+pub(crate) struct Signals {
     commands: mpsc::Sender<ClientEvent>,
-    pub events: mpsc::Receiver<Result<Message, Failure>>,
     recovering: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
+}
+pub(crate) struct Session {
+    pub signals: Signals,
+    pub events: mpsc::Receiver<Result<Message, Failure>>,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -65,14 +70,31 @@ impl Session {
             }
         });
         Self {
-            commands,
+            signals: Signals {
+                commands,
+                recovering,
+                wake,
+            },
             events: incoming,
-            recovering,
-            wake,
             stop: Some(stop),
             task,
         }
     }
+    pub async fn close(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = timeout(Duration::from_millis(600), &mut self.task).await;
+        self.task.abort();
+    }
+}
+impl std::ops::Deref for Session {
+    type Target = Signals;
+    fn deref(&self) -> &Signals {
+        &self.signals
+    }
+}
+impl Signals {
     pub fn recovering(&self) -> bool {
         self.recovering.load(Ordering::Acquire)
     }
@@ -97,13 +119,6 @@ impl Session {
         }
         // If the worker ended, its ordered terminal result is in events. A send
         // racing that result must not turn Replaced/Revoked into a fresh Join.
-    }
-    pub async fn close(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = timeout(Duration::from_millis(600), &mut self.task).await;
-        self.task.abort();
     }
 }
 impl Drop for Session {

@@ -7,3 +7,8 @@ build-dir = "{cargo-cache-home}/thiscord"
 [env]
 # Leptos macro-heavy debug builds can exceed rustc's default Windows stack.
 RUST_MIN_STACK = "16777216"
+
+# Leptos view types nest deeply; one erased type per view makes the WASM module
+# much smaller and faster to build.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg=erase_components"]

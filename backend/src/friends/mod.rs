@@ -6,6 +6,7 @@ mod typing;
 use crate::{
     auth::{self, Failure},
     db::DbPool,
+    frames::Socket,
 };
 pub use attachments::start_cleanup as start_attachment_cleanup;
 use axum::{
@@ -13,7 +14,7 @@ use axum::{
     extract::{
         ConnectInfo, DefaultBodyLimit, RawQuery, State, WebSocketUpgrade,
         rejection::JsonRejection,
-        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
+        ws::{Message, rejection::WebSocketUpgradeRejection},
     },
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response as HttpResponse},
@@ -209,19 +210,31 @@ async fn upgrade(
     };
     // Web client: cookie-derived bearer, used only when the frame token is empty.
     let upgrade_token = auth::bearer(&headers);
-    let retains = query
-        .as_deref()
-        .is_some_and(|q| q.split('&').any(|p| p == RETAINED_HISTORY_QUERY));
+    let wants = |option: &str| {
+        query
+            .as_deref()
+            .is_some_and(|q| q.split('&').any(|p| p == option))
+    };
+    let accepts = Accepts {
+        retained_history: wants(RETAINED_HISTORY_QUERY),
+        changes: wants(CHANGES_QUERY),
+    };
     ws.max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
         .on_upgrade(move |socket| async move {
+            let socket = Socket::new(socket, query.as_deref());
             // A planned restart ends the socket; the client reconnects as after
             // any drop and re-reads its bounded live window.
             tokio::select! {
-                _ = serve(socket, pool, upgrade_token, retains, ticket) => {}
+                _ = serve(socket, pool, upgrade_token, accepts, ticket) => {}
                 _ = shutdown.drained() => {}
             }
         })
+}
+/// What this client understands beyond whole snapshots.
+struct Accepts {
+    retained_history: bool,
+    changes: bool,
 }
 fn frame(message: Message) -> Option<ClientEvent> {
     let Message::Text(text) = message else {
@@ -230,25 +243,19 @@ fn frame(message: Message) -> Option<ClientEvent> {
     let frame: ClientFrame = serde_json::from_str(&text).ok()?;
     (frame.version == VERSION).then_some(frame.event)
 }
-async fn send(socket: &mut WebSocket, event: ServerEvent) -> Result<(), ()> {
+async fn send(socket: &mut Socket, event: ServerEvent) -> Result<(), ()> {
     let data = serde_json::to_string(&ServerFrame {
         version: VERSION,
         event,
     })
     .map_err(|_| ())?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        socket.send(Message::Text(data.into())),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())
+    socket.json(data).await
 }
 async fn serve(
-    mut socket: WebSocket,
+    mut socket: Socket,
     pool: DbPool,
     upgrade_token: String,
-    retains: bool,
+    accepts: Accepts,
     mut ticket: crate::limits::Ticket,
 ) {
     let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await
@@ -288,6 +295,8 @@ async fn serve(
     let mut before = None;
     let typing = typing::LeaseOwner::new();
     let mut last = None;
+    // With `accepts.changes`: the client's current snapshot, history included.
+    let mut held = None::<Snapshot>;
     let mut last_sent = Instant::now();
     let mut last_seen = Instant::now();
     let mut window = Instant::now();
@@ -367,11 +376,19 @@ async fn serve(
                 let (snapshot,epoch,hidden)=cached.as_mut().unwrap();
                 store::live(snapshot,session.account_id,hidden);
                 let Some(_delivery)=epoch.clone().deliver() else {break;};
-                if last.as_ref()!=Some(&*snapshot) || history.pending(snapshot) || last_sent.elapsed()>=REFRESH {
+                // Clients that accept changes miss nothing between them; others
+                // also get an unchanged snapshot now and then.
+                let refresh=!accepts.changes && last_sent.elapsed()>=REFRESH;
+                if last.as_ref()!=Some(&*snapshot) || history.pending(snapshot) || refresh {
                     last_sent=Instant::now();
                     last=Some(snapshot.clone());
-                    let outgoing=history.outgoing(snapshot,retains);
-                    if send(&mut socket,ServerEvent::Snapshot {snapshot:Box::new(outgoing)}).await.is_err() {break;}
+                    let outgoing=history.outgoing(snapshot,accepts.retained_history && !accepts.changes);
+                    let event=match held.as_ref().and_then(|held|outgoing.changes_since(held)) {
+                        Some(changes)=>ServerEvent::Changes {changes:Box::new(changes)},
+                        None=>ServerEvent::Snapshot {snapshot:Box::new(outgoing.clone())},
+                    };
+                    if send(&mut socket,event).await.is_err() {break;}
+                    held=accepts.changes.then_some(outgoing);
                 }
             }
         }

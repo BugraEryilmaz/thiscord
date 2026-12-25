@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use thiscord_shared::{AccountId, MessageId, Timestamp, chat::ChatMessage, pagination::PageCursor};
 
 pub const RESIDENT_LIMIT: usize = 500;
+/// Rows a full window drops at once while following live messages. Removing the
+/// first row moves every row below it, so the browser repaints the whole list;
+/// doing that for each message of a busy channel is what a full window cost most.
+pub const LIVE_EVICTION: usize = 50;
 /// Consecutive messages by one author within this window share a header.
 pub const GROUP_WINDOW_SECONDS: i64 = 7 * 60;
 
@@ -22,7 +26,6 @@ pub fn groups_with(
 struct Entry<T> {
     value: T,
     revision: i32,
-    sequence: i64,
     cursor: PageCursor,
 }
 
@@ -53,6 +56,12 @@ pub enum Merge {
 
 impl<T> MessageCache<T> {
     /// Resident rows in channel order, oldest first.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
     pub fn ordered(&self) -> impl Iterator<Item = (MessageId, &T)> {
         self.order.values().map(|id| (*id, &self.by_id[id].value))
     }
@@ -69,11 +78,65 @@ impl<T> MessageCache<T> {
         self.order.last_key_value().map_or(0, |(seq, _)| *seq)
     }
 
-    /// The resident row immediately before `id` in channel order.
-    pub fn previous(&self, id: MessageId) -> Option<(MessageId, &T)> {
-        let sequence = self.by_id.get(&id)?.sequence;
-        let (_, previous) = self.order.range(..sequence).next_back()?;
-        Some((*previous, &self.by_id[previous].value))
+    /// Tells every row whether it shares the header of the row above it
+    /// ([`groups_with`]), from its author and time.
+    pub fn regroup(
+        &self,
+        author: impl Fn(&T) -> (Option<AccountId>, Timestamp),
+        mut set: impl FnMut(&T, bool),
+    ) {
+        let mut previous = None;
+        for (_, row) in self.ordered() {
+            let (id, at) = author(row);
+            set(
+                row,
+                previous.is_some_and(|(author, sent)| groups_with(author, sent, id, at)),
+            );
+            previous = Some((id, at));
+        }
+    }
+
+    /// The newest `limit` rows, oldest first, and where the page before them ends.
+    pub fn newest(&self, limit: usize) -> (Vec<&T>, Option<PageCursor>) {
+        let skip = self.order.len().saturating_sub(limit);
+        let mut rows = self.order.values().skip(skip).map(|id| &self.by_id[id]);
+        let older = if skip == 0 {
+            self.older.clone()
+        } else {
+            rows.clone().next().map(|entry| entry.cursor.clone())
+        };
+        (rows.by_ref().map(|entry| &entry.value).collect(), older)
+    }
+
+    /// Makes the cache equal to an authoritative page, keeping the rows it still
+    /// contains. `update` sees every kept row, whatever its revision.
+    pub fn refresh(
+        &mut self,
+        messages: Vec<ChatMessage>,
+        create: impl Fn(ChatMessage) -> T,
+        update: impl Fn(&mut T, ChatMessage),
+    ) {
+        let mut kept = std::mem::take(&mut self.by_id);
+        self.order.clear();
+        self.newer = false;
+        for message in messages {
+            let (id, revision) = (message.id, message.revision);
+            let cursor = PageCursor::new(message.created_at, id.as_uuid());
+            self.order.insert(message.sequence, id);
+            let value = match kept.remove(&id) {
+                Some(mut entry) => {
+                    update(&mut entry.value, message);
+                    entry.value
+                }
+                None => create(message),
+            };
+            let entry = Entry {
+                value,
+                revision,
+                cursor,
+            };
+            self.by_id.insert(id, entry);
+        }
     }
 
     /// Newest resident row matching `predicate`.
@@ -123,13 +186,17 @@ impl<T> MessageCache<T> {
                 message.id,
                 Entry {
                     revision: message.revision,
-                    sequence: message.sequence,
                     cursor: PageCursor::new(message.created_at, message.id.as_uuid()),
                     value: create(message),
                 },
             );
         }
-        while self.by_id.len() > RESIDENT_LIMIT {
+        let keep = match mode {
+            _ if self.by_id.len() <= RESIDENT_LIMIT => return,
+            Merge::Older => RESIDENT_LIMIT,
+            Merge::Live { .. } => RESIDENT_LIMIT - LIVE_EVICTION,
+        };
+        while self.by_id.len() > keep {
             let (_, id) = match mode {
                 Merge::Older => {
                     self.newer = true;
@@ -186,7 +253,9 @@ mod tests {
     #[test]
     fn long_session_is_bounded_and_evicted_history_remains_reachable() {
         let mut cache = MessageCache::default();
+        let mut evictions = 0;
         for sequence in 1..=10_000 {
+            let before = cache.by_id.len();
             merge(
                 &mut cache,
                 vec![message(sequence)],
@@ -194,20 +263,25 @@ mod tests {
             );
             assert!(cache.by_id.len() <= RESIDENT_LIMIT);
             assert_eq!(cache.by_id.len(), cache.order.len());
+            evictions += usize::from(cache.by_id.len() < before);
         }
+        // Following a busy channel shifts the list once per chunk, not per message.
+        assert!(evictions <= 10_000 / LIVE_EVICTION, "{evictions} evictions");
+        assert!(cache.by_id.len() >= RESIDENT_LIMIT - LIVE_EVICTION);
         assert_eq!(cache.latest_sequence(), 10_000);
+        let oldest = *cache.order.first_key_value().unwrap().0;
         assert_eq!(
             cache.older.as_ref().unwrap().position(),
-            (message(9501).created_at, message(9501).id.as_uuid())
+            (message(oldest).created_at, message(oldest).id.as_uuid())
         );
-        assert!(cache.get(message(9500).id).is_none());
+        assert!(cache.get(message(oldest - 1).id).is_none());
         assert!(!cache.newer);
         // An event for an evicted row must not reintroduce it or displace a resident row.
         let mut edited = message(20);
         edited.revision = 2;
         merge(&mut cache, vec![edited], Merge::Live { follow: true });
         assert!(cache.get(message(20).id).is_none());
-        assert_eq!(cache.by_id.len(), RESIDENT_LIMIT);
+        assert_eq!(*cache.order.first_key_value().unwrap().0, oldest);
     }
 
     #[test]
@@ -288,6 +362,51 @@ mod tests {
     }
 
     #[test]
+    fn a_page_shown_again_keeps_its_rows_and_becomes_the_current_page() {
+        let mut cache = MessageCache::default();
+        merge(&mut cache, (1..=120).map(message).collect(), Merge::Older);
+        let (rows, older) = cache.newest(50);
+        assert_eq!(rows.first().unwrap().sequence, 71);
+        assert_eq!(rows.len(), 50);
+        let first = message(71);
+        assert_eq!(
+            older.unwrap().position(),
+            (first.created_at, first.id.as_uuid())
+        );
+        assert!(cache.newest(500).1.is_none());
+
+        // Shown again from that page; meanwhile 80 vanished, 90 changed without
+        // a new revision and two messages arrived.
+        let mut shown = MessageCache::default();
+        merge(&mut shown, (71..=120).map(message).collect(), Merge::Older);
+        let created = Cell::new(0);
+        let current = (73..=122)
+            .filter(|n| *n != 80)
+            .map(|n| {
+                let mut m = message(n);
+                if n == 90 {
+                    m.username = "renamed".into();
+                }
+                m
+            })
+            .collect();
+        shown.refresh(
+            current,
+            |m| {
+                created.set(created.get() + 1);
+                m
+            },
+            |old, m| *old = m,
+        );
+        assert_eq!(created.get(), 2);
+        assert_eq!(shown.ordered().count(), 49);
+        assert_eq!(shown.latest_sequence(), 122);
+        assert!(shown.get(message(80).id).is_none());
+        assert!(shown.get(message(71).id).is_none());
+        assert_eq!(shown.get(message(90).id).unwrap().username, "renamed");
+    }
+
+    #[test]
     fn eviction_drops_row_state() {
         struct Row(Rc<Cell<usize>>);
         impl Drop for Row {
@@ -297,6 +416,7 @@ mod tests {
         }
         let dropped = Rc::new(Cell::new(0));
         let mut cache = MessageCache::default();
+        // Resident rows stay alive; every evicted one is dropped at once.
         for sequence in 1..=2000 {
             cache.merge(
                 [message(sequence)],
@@ -305,26 +425,36 @@ mod tests {
                 |_, _| {},
             );
         }
-        assert_eq!(dropped.get(), 1500);
+        assert_eq!(dropped.get(), 2000 - cache.by_id.len());
         drop(cache);
         assert_eq!(dropped.get(), 2000);
     }
 
     #[test]
-    fn previous_and_latest_follow_channel_order_not_arrival() {
+    fn grouping_and_latest_follow_channel_order_not_arrival() {
         let mut cache = MessageCache::default();
-        merge(&mut cache, vec![message(5), message(3)], Merge::Older);
-        merge(&mut cache, vec![message(4)], Merge::Older);
-        assert_eq!(
-            cache.previous(message(5).id).map(|(id, _)| id),
-            Some(message(4).id)
-        );
-        assert_eq!(
-            cache.previous(message(4).id).map(|(id, _)| id),
-            Some(message(3).id)
-        );
-        assert!(cache.previous(message(3).id).is_none());
-        assert!(cache.previous(message(9).id).is_none());
+        let by = |sequence: i64, author: u8| {
+            let mut message = message(sequence);
+            message.author_id = Some(
+                format!("00000000-0000-0000-0000-{author:012}")
+                    .parse()
+                    .unwrap(),
+            );
+            message
+        };
+        let grouped = |cache: &MessageCache<ChatMessage>| {
+            let rows = std::cell::RefCell::new(vec![]);
+            cache.regroup(
+                |m| (m.author_id, m.created_at),
+                |m, follows| rows.borrow_mut().push((m.sequence, follows)),
+            );
+            rows.into_inner()
+        };
+        merge(&mut cache, vec![by(5, 1), by(3, 1)], Merge::Older);
+        assert_eq!(grouped(&cache), [(3, false), (5, true)]);
+        // A row arriving in between regroups the row after it.
+        merge(&mut cache, vec![by(4, 2)], Merge::Older);
+        assert_eq!(grouped(&cache), [(3, false), (4, false), (5, false)]);
         let order: Vec<_> = cache.ordered().map(|(id, _)| id).collect();
         assert_eq!(order, [3, 4, 5].map(|s| message(s).id));
         assert_eq!(cache.latest_where(|m| m.sequence < 5), Some(message(4).id));

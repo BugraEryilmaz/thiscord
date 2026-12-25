@@ -1,6 +1,9 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 use tauri::Manager;
 use thiscord_frontend::voice_overlay::{self as layout, Area};
@@ -24,6 +27,10 @@ pub struct OverlayState {
     /// Set before showing and cleared after hiding, so snapshots (which query
     /// the audio worker) are only built while the overlay can be seen.
     visible: AtomicBool,
+    /// Ends a hidden overlay window's wait for its next snapshot.
+    shown: tokio::sync::Notify,
+    /// Ends the visibility loop's wait (see [`changed`]).
+    changed: tokio::sync::Notify,
     /// "You’re muted" from the levels each snapshot already reads.
     muted_speech: Mutex<thiscord_frontend::voice_cues::MutedSpeech>,
 }
@@ -42,6 +49,12 @@ impl OverlayState {
             unlocked: settings.enabled && self.unlocked.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Call when something that decides whether the overlay shows may have changed: a
+/// call began, the main window gained or lost focus, or the overlay's settings.
+pub fn changed(app: &tauri::AppHandle) {
+    app.state::<OverlayState>().changed.notify_one();
 }
 
 fn load(app: &tauri::AppHandle) -> Result<OverlaySettings, String> {
@@ -101,6 +114,7 @@ fn update(
         .lock()
         .map_err(|_| "Overlay settings unavailable")? = next.clone();
     state.revision.fetch_add(1, Ordering::Relaxed);
+    changed(app);
     Ok(next)
 }
 
@@ -241,6 +255,7 @@ pub fn start(app: &tauri::AppHandle) -> tauri::Result<()> {
             if visible != show {
                 if show {
                     state.visible.store(true, Ordering::Relaxed);
+                    state.shown.notify_waiters();
                     let _ = window.show();
                 } else {
                     let _ = window.hide();
@@ -275,7 +290,17 @@ pub fn start(app: &tauri::AppHandle) -> tauri::Result<()> {
                     .is_ok()
                     .then_some(interactive);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let in_call = voice.is_some_and(|s| s.channel_id.is_some());
+            let changed = state.changed.notified();
+            if show {
+                // The cursor may reach a button at any time.
+                let _ = tokio::time::timeout(Duration::from_millis(50), changed).await;
+            } else if in_call && settings.enabled {
+                // A call's roster and connection change without a notification.
+                let _ = tokio::time::timeout(Duration::from_millis(500), changed).await;
+            } else {
+                changed.await;
+            }
         }
     });
     Ok(())
@@ -329,6 +354,7 @@ pub async fn action(app: tauri::AppHandle, action: OverlayAction) -> Result<(), 
             }
         }
     }
+    changed(&app);
     Ok(())
 }
 
@@ -413,13 +439,20 @@ pub async fn overlay_enable(app: tauri::AppHandle, enabled: bool) -> Result<(), 
     .map(|_| ())
 }
 
-/// `None` while the overlay is hidden: the WebView keeps its last snapshot and
-/// no audio-worker status is computed for a roster nobody can see.
+/// While the overlay is hidden this waits until it shows (`None` after a minute):
+/// the WebView keeps its last snapshot, and neither it nor the audio worker works
+/// for a roster nobody can see.
 #[tauri::command]
 pub async fn overlay_snapshot(app: tauri::AppHandle) -> Result<Option<OverlaySnapshot>, String> {
     let state = app.state::<OverlayState>();
+    // Registered before looking, so that showing in between is not missed.
+    let mut shown = std::pin::pin!(state.shown.notified());
+    shown.as_mut().enable();
     if !state.visible.load(Ordering::Relaxed) {
-        return Ok(None);
+        let _ = tokio::time::timeout(Duration::from_secs(60), shown).await;
+        if !state.visible.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
     }
     let settings = state.settings();
     let layout = state.layout(&settings);

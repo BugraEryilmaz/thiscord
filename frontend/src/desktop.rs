@@ -150,6 +150,7 @@ fn main() {
                         "window_focus",
                         serde_json::json!({"focused":false}),
                     );
+                    native_overlay::changed(window.app_handle());
                     engine.notify(thiscord_frontend::audio::Command::Pressed(false));
                 }
                 tauri::WindowEvent::Focused(true) => {
@@ -157,6 +158,7 @@ fn main() {
                         "window_focus",
                         serde_json::json!({"focused":true}),
                     );
+                    native_overlay::changed(window.app_handle());
                 }
                 _ => {}
             }

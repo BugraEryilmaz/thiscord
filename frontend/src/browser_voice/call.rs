@@ -16,8 +16,9 @@ use thiscord_frontend::browser_call::{
     self as rules, Activity, Answering, Backoff, Failure, FailureKind, Gate, PLAYBACK_SLOTS,
     SendRoute,
 };
+use thiscord_frontend::browser_lag::{self, Lag};
 use thiscord_frontend::ice_recovery::{self, IceRecovery};
-use thiscord_shared::{ChannelId, GuildId, RequestId, audio::AudioSettings, voice::*};
+use thiscord_shared::{ChannelId, GuildId, RequestId, voice::*};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -103,7 +104,6 @@ pub(super) struct Call {
     pub live: RefCell<Option<Live>>,
     abort: RefCell<Option<futures_util::future::AbortHandle>>,
     closed: Cell<bool>,
-    activation: Cell<Activity>,
     local_speaking: Cell<Activity>,
     remote: RefCell<[Activity; PLAYBACK_SLOTS]>,
     pub local_level: Cell<f32>,
@@ -117,10 +117,6 @@ pub(super) struct Call {
     /// Latest `getStats` connection measurements.
     pub stats: Cell<Option<ConnectionStats>>,
     pub sounds: super::soundboard::Sounds,
-    /// Activation threshold and the (gate open, speaking) pair the last
-    /// `apply` used, so the 20 ms gate tick re-applies only on a change.
-    threshold: Cell<f32>,
-    applied_gate: Cell<(bool, bool)>,
     /// Next periodic refresh of per-stream gains from the tick; commands that
     /// change roster, volumes or settings apply them immediately.
     gains_at: Cell<f64>,
@@ -145,7 +141,6 @@ impl Call {
             live: RefCell::new(None),
             abort: RefCell::new(None),
             closed: Cell::new(false),
-            activation: Cell::default(),
             local_speaking: Cell::default(),
             remote: RefCell::new([Activity::default(); PLAYBACK_SLOTS]),
             local_level: Cell::new(0.0),
@@ -155,8 +150,6 @@ impl Call {
             sent_route: Cell::new(None),
             stats: Cell::new(None),
             sounds: Default::default(),
-            threshold: Cell::new(AudioSettings::default().activation_threshold),
-            applied_gate: Cell::new((false, false)),
             gains_at: Cell::new(0.0),
         })
     }
@@ -256,16 +249,7 @@ impl Call {
     /// volume-key formatting) on routine ticks.
     fn apply_with(&self, gains: bool) {
         let settings = super::settings();
-        self.threshold.set(settings.activation_threshold);
         let time = now();
-        self.applied_gate.set((
-            self.activation
-                .get()
-                .active(rules::ACTIVATION_HOLD_MS, time),
-            self.local_speaking
-                .get()
-                .active(rules::SPEAKING_HANGOVER_MS, time),
-        ));
         let pressed = super::pressed_now();
         let hidden = web_sys::window()
             .and_then(|w| w.document())
@@ -279,25 +263,18 @@ impl Call {
         let graph = running && microphone.as_ref().is_some_and(|m| m.metered());
         let route = microphone
             .as_ref()
-            .map_or(SendRoute::Raw, |m| m.route(running, settings.input_gain));
-        // Hidden tabs run timers about once per second, too coarse to gate
-        // speech, and a stopped meter cannot open the gate: both fail open.
+            .map_or(SendRoute::Raw, |m| m.route(running, &settings));
+        // Hidden tabs run timers about once per second, too coarse for a level.
         let metered = !hidden && graph;
-        let voice_open = !metered
-            || self
-                .activation
-                .get()
-                .active(rules::ACTIVATION_HOLD_MS, now());
         let gate = Gate {
             can_speak: live.as_ref().is_some_and(|l| l.publishing),
             server_muted: own.is_some_and(|m| m.server_muted),
             server_deafened: own.is_some_and(|m| m.server_deafened),
             pressed,
-            voice_open,
         };
         let sending = gate.sending(&settings);
         if let Some(microphone) = &microphone {
-            microphone.set_boost(settings.input_gain);
+            microphone.set_processing(&settings);
             microphone.set_sending(sending, route);
         }
         // Without a meter the indicator follows the send gate alone.
@@ -305,7 +282,7 @@ impl Call {
             || self
                 .local_speaking
                 .get()
-                .active(rules::SPEAKING_HANGOVER_MS, now());
+                .active(rules::SPEAKING_HANGOVER_MS, time);
         self.transmitting.set(sending && speaking);
         let deafened = settings.deafened || own.is_some_and(|m| m.server_deafened);
         self.output.set_master(settings.output_volume, deafened);
@@ -378,8 +355,8 @@ impl Call {
                         .borrow()
                         .as_ref()
                         .and_then(|live| live.sender.clone());
-                    let route =
-                        microphone.route(call.output.running(), super::settings().input_gain);
+                    let route = microphone.route(call.output.running(), &super::settings());
+                    microphone.set_processing(&super::settings());
                     if let Some(sender) = sender {
                         let track = microphone.track(route);
                         let _ = JsFuture::from(sender.replace_track(Some(track))).await;
@@ -398,9 +375,7 @@ impl Call {
             }
         });
     }
-    /// Voice activation, every `GATE_MS`: reads the boosted level and applies
-    /// the send gate only when it opens or closes (or the indicator changes).
-    fn gate_tick(&self) {
+    fn tick(&self, stats: Option<media::Stats>) {
         let time = now();
         let level = self
             .microphone
@@ -409,23 +384,14 @@ impl Call {
             .and_then(|m| m.level())
             .unwrap_or(0.0);
         self.local_level.set(level);
-        let threshold = self.threshold.get();
-        let mut activation = self.activation.get();
-        activation.observe(level, threshold, rules::ACTIVATION_HOLD_MS, time);
-        self.activation.set(activation);
         let mut speaking = self.local_speaking.get();
-        speaking.observe(level, threshold, rules::SPEAKING_HANGOVER_MS, time);
-        self.local_speaking.set(speaking);
-        let gate = (
-            activation.active(rules::ACTIVATION_HOLD_MS, time),
-            speaking.active(rules::SPEAKING_HANGOVER_MS, time),
+        speaking.observe(
+            level,
+            super::settings().activation_threshold,
+            rules::SPEAKING_HANGOVER_MS,
+            time,
         );
-        if gate != self.applied_gate.get() {
-            self.apply_with(false);
-        }
-    }
-    fn tick(&self, stats: Option<media::Stats>) {
-        let time = now();
+        self.local_speaking.set(speaking);
         self.output.check(time);
         // Remote speaking: WebAudio meters while the graph runs (every tick),
         // else `getStats` inbound `audioLevel` (every stats pass).
@@ -846,7 +812,7 @@ async fn negotiate(
         {
             let track_sender = transceiver.sender();
             // `apply` swaps tracks when the route changes.
-            let route = microphone.route(call.output.running(), super::settings().input_gain);
+            let route = microphone.route(call.output.running(), &super::settings());
             JsFuture::from(track_sender.replace_track(Some(microphone.track(route))))
                 .await
                 .map_err(|_| Failure::final_("Cannot attach the microphone"))?;
@@ -898,13 +864,12 @@ async fn negotiate(
     answer_gathered(pc, !opus_only, !h264_only).await
 }
 
-/// Creates, rewrites and applies the answer, then waits for gathering (the SFU
-/// does not trickle candidates). Shared by the first answer and ICE restarts.
-async fn answer_gathered(
+/// Creates, rewrites and applies the answer.
+async fn answer(
     pc: &RtcPeerConnection,
     strip_red: bool,
     restrict_video: bool,
-) -> Result<String, Failure> {
+) -> Result<(), Failure> {
     let answer: RtcSessionDescriptionInit = JsFuture::from(pc.create_answer())
         .await
         .map_err(|_| Failure::final_("Cannot create a voice answer"))?
@@ -927,6 +892,17 @@ async fn answer_gathered(
     JsFuture::from(pc.set_local_description(&answer))
         .await
         .map_err(|_| Failure::final_("Cannot set the voice answer"))?;
+    Ok(())
+}
+
+/// Answers, then waits for gathering (the SFU does not trickle candidates).
+/// Shared by the first answer and ICE restarts.
+async fn answer_gathered(
+    pc: &RtcPeerConnection,
+    strip_red: bool,
+    restrict_video: bool,
+) -> Result<String, Failure> {
+    answer(pc, strip_red, restrict_video).await?;
     // Woken by the gathering-state event, not a poll.
     super::ice_gathered(pc, 8_000).await;
     let local = pc
@@ -937,6 +913,33 @@ async fn answer_gathered(
         return Err(Failure::temporary("ICE gathering timed out"));
     }
     Ok(serde_json::json!({"type": "answer", "sdp": sdp}).to_string())
+}
+
+/// Replaces the buffers of streams that stayed late (`browser_lag`): accepts the
+/// server's last offer with other sources for them, then as it was. The last
+/// answer equals the one the server has, so nothing is sent; tracks and
+/// transport stay.
+async fn catch_up(
+    pc: &RtcPeerConnection,
+    mids: &[String],
+    strip_red: bool,
+    restrict_video: bool,
+) -> Result<(), Failure> {
+    let Some((other, offer)) = pc.remote_description().and_then(|offer| {
+        let offer = offer.sdp();
+        browser_lag::with_other_sources(&offer, mids).map(|other| (other, offer))
+    }) else {
+        return Ok(());
+    };
+    for sdp in [other, offer] {
+        let description = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+        description.set_sdp(&sdp);
+        JsFuture::from(pc.set_remote_description(&description))
+            .await
+            .map_err(|_| Failure::temporary("Cannot renew received audio"))?;
+        answer(pc, strip_red, restrict_video).await?;
+    }
+    Ok(())
 }
 
 /// Applies an ICE restart offer with its fresh relay credentials and returns
@@ -979,26 +982,24 @@ async fn run(
     // An ICE restart renegotiates in its own task; its answer lands here.
     let restarted: Rc<RefCell<Option<RestartAnswer>>> = Rc::default();
     let mut restarting = false;
+    // One negotiation at a time: renewing late audio or restarting ICE.
+    let negotiating = Rc::new(futures_util::lock::Mutex::new(()));
+    let mut lag = Lag::default();
+    // Elsewhere it is unverified that a stream keeps its sound through this.
+    let replaceable = media::chromium();
     let mut online = web_sys::window().is_none_or(|w| w.navigator().on_line());
     let answered = now();
     let mut heard = now();
     let mut next_tick = now();
-    let mut next_gate = now();
     let mut next_stats = now();
-    // `getStats` runs in its own task so a slow report never delays the gate,
-    // signaling or the tick; its result is consumed by the next tick.
+    // `getStats` runs in its own task so a slow report never delays signaling or
+    // the tick; its result is consumed by the next tick.
     let fetched: Rc<RefCell<Option<FetchedStats>>> = Rc::default();
     let fetching = Rc::new(Cell::new(false));
     let mut sequence = 0_u64;
     loop {
-        let wait = (next_tick.min(next_gate) - now()).clamp(0.0, TICK_MS) as u32;
+        let wait = (next_tick - now()).clamp(0.0, TICK_MS) as u32;
         let incoming = socket::next(&inbox, wait).await;
-        // A due gate runs before parsing or handling a signaling message, so
-        // JSON work never delays a voice-activation change by a full message.
-        if now() >= next_gate {
-            next_gate = now() + rules::GATE_MS;
-            call.gate_tick();
-        }
         let mut failure = None;
         match incoming {
             Some(Incoming::Text(text)) => {
@@ -1014,8 +1015,9 @@ async fn run(
                             ice.offered(now() as u64);
                             let (pc, strip_red, restrict_video) =
                                 (live.pc.clone(), live.strip_red, live.restrict_video);
-                            let restarted = restarted.clone();
+                            let (restarted, negotiating) = (restarted.clone(), negotiating.clone());
                             wasm_bindgen_futures::spawn_local(async move {
+                                let _turn = negotiating.lock().await;
                                 let result = restart_answer(
                                     pc,
                                     sdp,
@@ -1071,10 +1073,6 @@ async fn run(
                 }
                 Err(failure) => return failure.into(),
             }
-        }
-        if now() >= next_gate {
-            next_gate = now() + rules::GATE_MS;
-            call.gate_tick();
         }
         if now() < next_tick {
             continue;
@@ -1187,7 +1185,30 @@ async fn run(
                 });
             }
         }
-        let (stats, video_stats) = fetched.borrow_mut().take().unwrap_or_default();
+        let (mut stats, video_stats) = fetched.borrow_mut().take().unwrap_or_default();
+        if let Some(stats) = &mut stats
+            && !restarting
+            && replaceable
+        {
+            let mids = lag.observe(std::mem::take(&mut stats.buffers), now());
+            if !mids.is_empty()
+                && let Some(live) = call.live.borrow().as_ref()
+            {
+                let (pc, strip_red, restrict_video) =
+                    (live.pc.clone(), live.strip_red, live.restrict_video);
+                let negotiating = negotiating.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _turn = negotiating.lock().await;
+                    if catch_up(&pc, &mids, strip_red, restrict_video)
+                        .await
+                        .is_err()
+                    {
+                        // Half negotiated: the next tick joins again.
+                        pc.close();
+                    }
+                });
+            }
+        }
         video::tick(call, video_stats);
         call.tick(stats);
     }

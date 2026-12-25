@@ -7,7 +7,15 @@ async fn notification(app: &Router, token: &str, request: Value, expected: Statu
     body
 }
 async fn socket(address: std::net::SocketAddr, token: &str, kinds: Value) -> Socket {
-    let mut request = format!("ws://{address}{SOCKET_PATH}")
+    socket_with(address, token, kinds, "").await
+}
+async fn socket_with(
+    address: std::net::SocketAddr,
+    token: &str,
+    kinds: Value,
+    query: &str,
+) -> Socket {
+    let mut request = format!("ws://{address}{SOCKET_PATH}{query}")
         .into_client_request()
         .unwrap();
     request
@@ -69,6 +77,52 @@ async fn server(app: &Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<
         address,
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
     )
+}
+
+/// A client that opts in learns that a server's unread counts changed even when no
+/// alert is due, and never about a channel it cannot read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn unread_hints_cover_what_raises_no_alert_and_follow_channel_access() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = database();
+    let (app, owner, guest, guest_id, mut state, channel) = setup(&db).await;
+    let guild = state["guild"]["id"].clone();
+    let (address, server) = server(&app).await;
+    let kinds = json!(["guild_message"]);
+    let mute = json!({"action":"snooze","target":{"type":"channel","guild_id":guild,"channel_id":channel},"duration":"forever"});
+    notification(&app, &guest, mute, StatusCode::OK).await;
+    let query = format!("?{}", thiscord_shared::notifications::UNREAD_QUERY);
+    let mut current = socket_with(address, &guest, kinds.clone(), &query).await;
+    let mut released = socket(address, &guest, kinds.clone()).await;
+    let mut author = socket_with(address, &owner, kinds, &query).await;
+    let hint = json!({"type":"unread","guild_id":guild});
+    let send = |content: &str| json!({"action":"send","guild_id":guild,"channel_id":channel,"client_id":Uuid::new_v4(),"content":content});
+
+    let sent = chat(&app, &owner, send("muted"), StatusCode::OK).await["message"].clone();
+    assert_eq!(next(&mut current).await, hint);
+    // From the cached authorization.
+    let second = chat(&app, &owner, send("muted too"), StatusCode::OK).await["message"].clone();
+    assert_eq!(next(&mut current).await, hint);
+    let delete = json!({"action":"delete","guild_id":guild,"channel_id":channel,"message_id":second["id"],"revision":second["revision"]});
+    chat(&app, &owner, delete, StatusCode::OK).await;
+    assert_eq!(next(&mut current).await, hint);
+    // The deletion changed the author's other devices' lists too, nobody's alerts.
+    assert_eq!(next(&mut author).await, hint);
+    let read =
+        json!({"action":"read","guild_id":guild,"channel_id":channel,"through":sent["sequence"]});
+    chat(&app, &guest, read.clone(), StatusCode::OK).await;
+    assert_eq!(next(&mut current).await, hint);
+    // Reading again changes nothing.
+    chat(&app, &guest, read, StatusCode::OK).await;
+    quiet(&mut current).await;
+    quiet(&mut author).await;
+
+    change(&app, &owner, &mut state, json!({"action":"set_override","channel_id":channel,"target":{"kind":"member","id":guest_id},"allow":[],"deny":["view_channel"]}), StatusCode::OK).await;
+    chat(&app, &owner, send("hidden"), StatusCode::OK).await;
+    quiet(&mut current).await;
+    quiet(&mut released).await;
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

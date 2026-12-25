@@ -115,6 +115,8 @@ pub(super) fn prepare(settings: &AudioSettings, microphone: bool) -> Result<Devi
     let thread = thread::Builder::new()
         .name("thiscord-virtual-audio".into())
         .spawn(move || {
+            // Stands in for a device callback, which the system runs at audio priority.
+            let _ = priority::promote();
             let source = SOURCE.get().unwrap();
             let mut position = 0u64;
             let mut noise = 19u32;

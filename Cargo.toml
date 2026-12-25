@@ -17,7 +17,7 @@ rtc-srtp = { path = "vendor/rtc-srtp" }
 deep_filter = { path = "vendor/deep-filter/libDF" }
 
 [workspace.package]
-version = "0.1.72"
+version = "0.1.73"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -37,6 +37,13 @@ debug = "line-tables-only"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The browser UI (frontend/index.html): every visitor downloads and compiles it,
+# and its hot paths are DOM calls, so size matters more than loop speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
 
 # Functional audio checks need optimized inference, but not production link-time
 # optimization. Installers and performance benchmarks still use release.

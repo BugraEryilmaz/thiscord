@@ -13,6 +13,7 @@ pub mod bot_credentials;
 pub mod bots;
 pub mod browser_audio;
 pub mod browser_call;
+pub mod browser_lag;
 pub mod browser_video;
 pub mod camera_choice;
 pub mod changelog;
@@ -24,13 +25,16 @@ pub mod groups;
 pub mod huddles;
 pub mod ice_recovery;
 pub mod invites;
+pub mod live_edge;
 pub mod localization;
 pub mod mentions;
 pub mod message_links;
 pub mod navigation;
 pub mod notification_queue;
 pub mod notification_sound;
+pub mod outbox;
 pub mod recall;
+pub mod recent;
 pub mod rich_chat;
 pub mod safety;
 #[cfg(all(not(target_arch = "wasm32"), feature = "screen-share"))]
@@ -49,6 +53,9 @@ pub mod web_notifications;
 pub mod web_shortcuts;
 pub mod window_geometry;
 pub mod zoom;
+
+#[cfg(test)]
+mod style_tests;
 
 pub mod audio_quality;
 pub mod media_layout;

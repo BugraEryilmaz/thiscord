@@ -22,6 +22,10 @@ pub(super) fn Host() -> impl IntoView {
         if let Some(element) = active.get_value() {
             let _ = element.remove_attribute("aria-describedby");
         }
+        // Every click, key and wheel event clears: do nothing without a tooltip.
+        if active.get_value().is_none() && !visible.get_untracked() {
+            return;
+        }
         active.set_value(None);
         visible.set(false);
         if let (Some(node), Some(parent)) = (tooltip.get_untracked(), original_parent.get_value()) {
@@ -118,23 +122,30 @@ pub(super) fn Host() -> impl IntoView {
         });
     });
     // Labels can change while shown (live stream quality); follow them.
-    let live = set_interval_with_handle(
-        move || {
-            if !visible.try_get_untracked().unwrap_or(false) {
-                return;
+    let shown = Memo::new(move |_| visible.get());
+    Effect::new(move |_| {
+        if !shown.get() {
+            return;
+        }
+        let live = set_interval_with_handle(
+            move || {
+                if let Some(label) = active
+                    .try_get_value()
+                    .flatten()
+                    .and_then(|e| e.get_attribute("data-tip"))
+                    && text.try_get_untracked().is_some_and(|t| t != label)
+                {
+                    text.set(label);
+                }
+            },
+            std::time::Duration::from_millis(400),
+        );
+        on_cleanup(move || {
+            if let Ok(live) = live {
+                live.clear();
             }
-            if let Some(label) = active
-                .try_get_value()
-                .flatten()
-                .and_then(|e| e.get_attribute("data-tip"))
-                && text.try_get_untracked().is_some_and(|t| t != label)
-            {
-                text.set(label);
-            }
-        },
-        std::time::Duration::from_millis(400),
-    )
-    .ok();
+        });
+    });
     let over = window_event_listener(leptos::ev::mouseover, move |e| show(trigger(e.target())));
     let focus = window_event_listener(leptos::ev::focusin, move |e| show(trigger(e.target())));
     let out = window_event_listener(leptos::ev::mouseout, move |e| {
@@ -154,9 +165,6 @@ pub(super) fn Host() -> impl IntoView {
     let fullscreen = window_event_listener(leptos::ev::fullscreenchange, move |_| clear());
     let wheel = window_event_listener(leptos::ev::wheel, move |_| clear());
     on_cleanup(move || {
-        if let Some(live) = live {
-            live.clear();
-        }
         over.remove();
         focus.remove();
         out.remove();
