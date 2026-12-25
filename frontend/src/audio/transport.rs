@@ -164,6 +164,9 @@ pub async fn probe() -> Result<String, String> {
     }
     result
 }
+#[cfg(all(test, target_os = "windows"))]
+#[path = "cpu_load_tests.rs"]
+mod cpu_load_tests;
 #[cfg(test)]
 #[path = "transport_red_tests.rs"]
 mod red_tests;

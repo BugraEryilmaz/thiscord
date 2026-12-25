@@ -421,7 +421,7 @@ impl AudioEngine {
             .name("thiscord-audio-control".into())
             .spawn(move || {
                 diagnostics::event("worker_started", worker_probe.snapshot());
-                let priority = priority::promote_worker();
+                let priority = priority::promote();
                 diagnostics::event("worker_priority", match &priority {
                     Ok(class) => serde_json::json!({"class":class}),
                     Err(error) => serde_json::json!({"error":error}),

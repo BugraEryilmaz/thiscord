@@ -123,7 +123,10 @@ without boost; voice activation then fails open. The client swaps tracks with
 Controls: server mute/deafen from the roster override self controls. Voice
 activation uses the boosted peak with the saved threshold and a 500 ms hold. It
 fails open (transmits while unmuted) when the tab is hidden, because timers run
-about once per second there, or when the AudioContext is not running. Remote
+about once per second there, when the AudioContext is not running, and for three
+seconds after any level read that came more than 100 ms late (`GateClock`): a busy
+computer delays the page's main thread, but not the browser's audio threads, and
+speech must not be cut while it does. Remote
 speaking rings use a pass-through `AnalyserNode` in each slot before its gain
 (threshold 0.02 peak, 250 ms hangover), because Chromium reports inbound-rtp
 `audioLevel` as 0 for tracks that play only through WebAudio; `getStats`
@@ -410,6 +413,18 @@ with packets times speakers. Within a batch the worker skips its per-iteration m
 ends, and every packet of the batch shares one arrival-age clock read. The worker joins the MMCSS "Audio" class on Windows
 and user-interactive QoS on macOS; it is deliberately not realtime because it also
 opens devices and prepares models. `worker_priority` in diagnostics records the result.
+
+A call runs on its own two to four threads (`audio/media_runtime.rs`, `calls()`) in the
+same scheduling class: signaling, the microphone's send loop, the WebRTC driver with
+its sockets and the received tracks. Together with the device callbacks (MMCSS) and
+the audio worker, no step between microphone, network and speakers waits for a
+processor behind the UI, screen capture, HTTP requests or another program. Tasks the
+call spawns stay on these threads, so blocking or heavy work it needs is handed to the
+app's runtime. `call_thread_priority` in diagnostics records the result. Windows has an
+automated check (`cpu_load_tests.rs`): two encrypted peers on two processors that eight
+other threads keep busy. In three runs ordinary threads delivered packets up to 32, 35
+and 673 ms late (and lost 29 of 150 in the last); call threads took at most 0.5 ms.
+Linux keeps its default policy: raising it needs rtkit.
 
 Native audio startup wakes immediately when the media connection becomes ready;
 it does not wait for the next 500 ms maintenance tick. The WebView polls voice

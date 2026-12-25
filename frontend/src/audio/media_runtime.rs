@@ -1,16 +1,52 @@
-//! Bounded UDP burst capacity for native media. Windows' default receive buffer
-//! can lose a 4K video batch on loopback before the WebRTC driver is scheduled.
+//! The threads a native call runs on, and bounded UDP burst capacity for its media:
+//! Windows' default receive buffer can lose a 4K video batch on loopback before the
+//! WebRTC driver is scheduled.
 use std::{
     future::Future,
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use webrtc::runtime::{
     AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, Runtime,
 };
+
+/// Runs a whole desktop call: signaling, the microphone's send loop, the WebRTC
+/// driver with its sockets, and received tracks. Every packet crosses these threads,
+/// so they share the audio worker's scheduling class ([`super::priority`]) instead of
+/// waiting for a processor behind the app's other work or another program. Tasks
+/// spawned from here stay here; blocking or heavy work belongs on the app's runtime.
+pub fn calls() -> tokio::runtime::Handle {
+    static CALLS: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    CALLS
+        .get_or_init(|| {
+            call_threads(|| {
+                let class = super::priority::promote();
+                super::diagnostics::event(
+                    "call_thread_priority",
+                    match class {
+                        Ok(class) => serde_json::json!({"class":class}),
+                        Err(error) => serde_json::json!({"error":error}),
+                    },
+                );
+            })
+        })
+        .handle()
+        .clone()
+}
+fn call_threads(start: impl Fn() + Send + Sync + 'static) -> tokio::runtime::Runtime {
+    // Video of the same call must not hold up its audio: never a single thread.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("thiscord-call")
+        .on_thread_start(start)
+        .enable_all()
+        .build()
+        .expect("threads for the call")
+}
 
 #[derive(Debug)]
 pub struct MediaRuntime(Arc<dyn Runtime>);
@@ -67,6 +103,70 @@ impl Runtime for MediaRuntime {
     }
     fn name(&self) -> &'static str {
         "tokio-media"
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+pub(super) mod cpu_load {
+    //! A processor kept busy by other programs, on two cores only so that the
+    //! rest of the machine (and other tests) are unaffected.
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+
+    const CORES: usize = 0b11;
+    fn pin() {
+        // SAFETY: only restricts the calling thread to existing processors.
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), CORES) };
+    }
+    /// Eight spinning threads of ordinary priority until dropped.
+    pub struct Load(Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+    impl Load {
+        pub fn start() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let threads = (0..8)
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        pin();
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            Self(stop, threads)
+        }
+    }
+    impl Drop for Load {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            for thread in self.1.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+    /// Call threads on the busy cores, with or without their priority.
+    pub fn runtime(promoted: bool) -> tokio::runtime::Runtime {
+        call_threads(move || {
+            pin();
+            if promoted {
+                super::super::priority::promote().unwrap();
+            }
+        })
+    }
+    /// The audio worker's side: calls `send` every 20 ms, as encoded frames are.
+    pub fn every_20_ms(count: u32, mut send: impl FnMut(u32) + Send + 'static) {
+        std::thread::spawn(move || {
+            pin();
+            super::super::priority::promote().unwrap();
+            let start = std::time::Instant::now();
+            for n in 0..count {
+                let due = start + Duration::from_millis(20) * n;
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                send(n);
+            }
+        });
     }
 }
 

@@ -291,7 +291,7 @@ pub fn mask_spoilers(text: &str) -> std::borrow::Cow<'_, str> {
         _ => std::borrow::Cow::Borrowed(text),
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: MessageId,
     pub client_id: ClientMessageId,

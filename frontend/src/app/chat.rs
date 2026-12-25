@@ -9,11 +9,13 @@ use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use std::collections::HashSet;
 use thiscord_frontend::chat_history::{Merge, MessageCache};
-use thiscord_frontend::outbox::{ChatFrame, ChatOutbox, PING_MS, Step};
+use thiscord_frontend::outbox::{ChatFrame, ChatOutbox, Step};
+use thiscord_frontend::recent::Recent;
 use thiscord_frontend::rich_chat::{RichChat, SnapshotStatus};
 use thiscord_shared::{
     ChannelId, GuildId, MessageId,
     chat::*,
+    pagination::PageCursor,
     permissions::{Permission, Permissions},
 };
 use wasm_bindgen::{JsCast, closure::Closure};
@@ -29,9 +31,16 @@ mod thread;
 pub(super) use attachments::DownloadHost;
 pub(super) use attachments::{Permit as AttachmentPermit, transfer as attachment_transfer};
 pub(super) use thread::{
-    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, StatusPill,
-    Target, Thread,
+    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, RowWatch,
+    StatusPill, Target, Thread,
 };
+
+/// What a channel showed when it closed: its newest messages and the page before.
+type Remembered = (Vec<ChatMessage>, Option<PageCursor>);
+/// Messages kept per channel, as many as the server sends for a newly opened one.
+const REMEMBERED: usize = 50;
+/// Channels left open recently in this session.
+pub(super) type RecentChannels = StoredValue<Recent<(GuildId, ChannelId), Remembered>>;
 
 /// A resident message and what its row derives from the list around it.
 #[derive(Clone)]
@@ -39,15 +48,12 @@ struct Row {
     message: ArcRwSignal<ChatMessage>,
     /// Shares the author header of the row above it.
     follows: ArcRwSignal<bool>,
-    /// In or close to the visible part of the list, so its actions exist.
-    near: ArcRwSignal<bool>,
 }
 impl Row {
     fn new(message: ChatMessage) -> Self {
         Self {
             message: ArcRwSignal::new(message),
             follows: ArcRwSignal::new(false),
-            near: ArcRwSignal::new(false),
         }
     }
 }
@@ -57,12 +63,6 @@ impl std::ops::Deref for Row {
         &self.message
     }
 }
-
-/// The observer behind [`Row::near`] and the callback it borrows.
-type RowObserver = (
-    web_sys::IntersectionObserver,
-    Closure<dyn FnMut(js_sys::Array)>,
-);
 
 /// A message row and its offset from the top of the visible list.
 #[derive(Clone, PartialEq)]
@@ -82,7 +82,7 @@ pub(super) struct Chat {
     online: RwSignal<Vec<OnlineMember>>,
     permissions: RwSignal<Permissions>,
     rows: NodeRef<leptos::html::Ul>,
-    row_observer: StoredValue<Option<RowObserver>, LocalStorage>,
+    watch: RowWatch,
     /// The last scroll offset the app wrote, to tell its writes from the user's.
     programmatic_top: RwSignal<Option<i32>>,
     /// The row being read, kept in place while content above it changes.
@@ -98,6 +98,8 @@ pub(super) struct Chat {
     rows_generation: RwSignal<u64>,
     history_loading: RwSignal<bool>,
     ready: RwSignal<bool>,
+    /// Showing the rows from the last visit until the server sends the current page.
+    remembered: RwSignal<bool>,
     bottom: RwSignal<bool>,
     typing: RwSignal<bool>,
     last_read: RwSignal<i64>,
@@ -200,55 +202,6 @@ impl Chat {
             offset: row.get_bounding_client_rect().top() - top,
         })
     }
-    /// Tracks whether `row` is near the visible part of the list. Rows further
-    /// away have no action buttons; half a screen of margin keeps the rows that
-    /// Tab, Shift+Tab or a screen reader reaches next complete.
-    fn watch_row(self, row: &web_sys::Element) {
-        self.row_observer.update_value(|observer| {
-            if observer.is_none() {
-                *observer = self.observe_rows();
-            }
-            if let Some((observer, _)) = observer {
-                observer.observe(row);
-            }
-        });
-    }
-    fn observe_rows(self) -> Option<RowObserver> {
-        let changed = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            if !self.alive() {
-                return;
-            }
-            let focused = document().active_element();
-            for entry in entries.iter() {
-                let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
-                let (row, near) = (entry.target(), entry.is_intersecting());
-                // Buttons in use keep their focus when their row scrolls away.
-                if !row.is_connected()
-                    || (!near && focused.as_ref().is_some_and(|f| row.contains(Some(f))))
-                {
-                    continue;
-                }
-                let state = row
-                    .get_attribute("data-message-id")
-                    .and_then(|id| id.parse::<MessageId>().ok())
-                    .and_then(|id| {
-                        self.messages
-                            .with_untracked(|cache| cache.get(id).map(|row| row.near.clone()))
-                    });
-                if let Some(state) = state
-                    && state.get_untracked() != near
-                {
-                    state.set(near);
-                }
-            }
-        });
-        let options = web_sys::IntersectionObserverInit::new();
-        options.set_root(self.list.get_untracked().as_ref().map(AsRef::as_ref));
-        options.set_root_margin("50% 0px");
-        web_sys::IntersectionObserver::new_with_options(changed.as_ref().unchecked_ref(), &options)
-            .ok()
-            .map(|observer| (observer, changed))
-    }
     /// Remembers the row being read before content above it can change.
     fn remember(self) {
         if !self.bottom.get_untracked() && !self.searching.get_untracked() {
@@ -338,9 +291,7 @@ impl Chat {
                 attachments::revoke_message(self.thread, message.id);
             }
         }
-        let delivered: HashSet<_> = messages.iter().map(|m| m.client_id).collect();
-        self.pending
-            .update(|p| p.retain(|p| !delivered.contains(&p.id)));
+        self.settled_sends(&messages);
         self.messages.update(|cache| {
             if replace {
                 self.rows_generation.update(|g| *g += 1);
@@ -351,15 +302,7 @@ impl Chat {
             cache.merge(messages.clone(), mode, Row::new, |row, message| {
                 row.set(message)
             });
-            // Only rows whose neighbour changed are told about it.
-            cache.regroup(
-                |row| row.with_untracked(|m| (m.author_id, m.created_at)),
-                |row, follows| {
-                    if row.follows.get_untracked() != follows {
-                        row.follows.set(follows);
-                    }
-                },
-            );
+            regroup(cache);
             for row in cache.values() {
                 // MessageCache updates bodies only on revision advances; target
                 // previews carry their own independently compared revision.
@@ -373,6 +316,59 @@ impl Chat {
         });
         // The rows' ResizeObserver misses a prepend that evicts rows of the same
         // total height; settle after the list update regardless.
+        request_animation_frame(move || self.settle());
+    }
+    /// Sends contained in `messages` are no longer pending.
+    fn settled_sends(self, messages: &[ChatMessage]) {
+        let delivered: HashSet<_> = messages.iter().map(|m| m.client_id).collect();
+        self.pending
+            .update(|p| p.retain(|p| !delivered.contains(&p.id)));
+    }
+    /// Shows what this channel showed when it closed, if that was recent.
+    fn recall(self) {
+        let page = self
+            .ui
+            .recent_channels
+            .try_update_value(|recent| recent.take(&(self.guild, self.channel)))
+            .flatten();
+        if let Some((messages, older)) = page {
+            self.remembered.set(true);
+            if self.ui.socket_status.get_untracked() == ConnectionStatus::Connected {
+                self.thread.status.set("Connected".into());
+            }
+            self.messages.update_untracked(|m| m.older = older);
+            self.merge_batch(messages, Merge::Older);
+        }
+    }
+    /// The counterpart of [`Self::recall`], when the channel closes. Rows cleared
+    /// by an access change, or not at the live edge, are not worth keeping.
+    fn remember_channel(self) {
+        let page = self.messages.try_with_untracked(|cache| {
+            let (rows, older) = cache.newest(REMEMBERED);
+            let rows: Vec<_> = rows.into_iter().map(|row| row.get_untracked()).collect();
+            (!rows.is_empty() && !cache.newer).then_some((rows, older))
+        });
+        if let Some(page) = page.flatten() {
+            self.ui
+                .recent_channels
+                .update_value(|recent| recent.put((self.guild, self.channel), page));
+        }
+    }
+    /// The server's current page replaces remembered rows. Rows in both stay in
+    /// place, so nothing moves or flashes unless something changed.
+    fn confirm(self, history: History) {
+        self.remembered.set(false);
+        self.remember();
+        self.settled_sends(&history.messages);
+        self.messages.update(|cache| {
+            cache.refresh(history.messages, Row::new, |row, message| {
+                if row.with_untracked(|current| *current != message) {
+                    row.set(message);
+                }
+            });
+            cache.older = history.older;
+            regroup(cache);
+        });
         request_animation_frame(move || self.settle());
     }
     fn merge(self, message: ChatMessage) {
@@ -426,6 +422,7 @@ impl Chat {
             .update(|generation| *generation += 1);
         self.history_loading.set(false);
         self.ready.set(false);
+        self.remembered.set(false);
         self.messages.set(MessageCache::default());
         self.keep.set(None);
         self.reveal.set(None);
@@ -551,6 +548,18 @@ impl Chat {
     }
 }
 
+/// Tells rows whose neighbour changed whether they still share its header.
+fn regroup(cache: &MessageCache<Row>) {
+    cache.regroup(
+        |row| row.with_untracked(|m| (m.author_id, m.created_at)),
+        |row, follows| {
+            if row.follows.get_untracked() != follows {
+                row.follows.set(follows);
+            }
+        },
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionStatus {
     Connecting,
@@ -569,7 +578,7 @@ impl ConnectionStatus {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Subscription {
     guild: Option<GuildId>,
     channel: Option<ChannelId>,
@@ -630,6 +639,7 @@ pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
         if let Some(previous) = abort.get_value() {
             previous.abort();
         }
+        ui.recent_channels.update_value(Recent::clear);
         ui.unread.set(vec![]);
         ui.voice_roster.set(vec![]);
         ui.members.clear();
@@ -709,6 +719,31 @@ pub(super) fn ChatHost(ui: Ui) -> impl IntoView {
     });
 }
 
+thread_local! {
+    /// A socket opened while the session is still being checked, and when.
+    static EARLY: std::cell::RefCell<Option<(WebSocket, f64)>> = const { std::cell::RefCell::new(None) };
+}
+fn open() -> Result<WebSocket, String> {
+    let base = crate::account_client::socket_base();
+    // Older servers ignore the query; current ones then announce restarts.
+    WebSocket::open(&format!("{base}{SOCKET_PATH}?{RESTART_NOTICE_QUERY}"))
+        .map_err(|_| crate::i18n::t("Cannot open chat connection").into())
+}
+/// Starts connecting before the token is known; the token is the first frame.
+pub(super) fn open_early() {
+    EARLY.set(open().ok().map(|socket| (socket, now())));
+}
+pub(super) fn discard_early() {
+    EARLY.take();
+}
+/// The early socket while the server still waits for its first frame (5 s).
+fn take_early() -> Option<WebSocket> {
+    use gloo_net::websocket::State;
+    let (socket, at) = EARLY.take()?;
+    let usable = matches!(socket.state(), State::Connecting | State::Open);
+    (usable && now() - at < 3_500.0).then_some(socket)
+}
+
 /// One chat socket session. A restart notice stores its retry hint in `restart`.
 async fn connected(
     ui: Ui,
@@ -716,11 +751,11 @@ async fn connected(
     restart: &std::cell::Cell<Option<u64>>,
     wake: &Wake,
 ) -> Result<(), String> {
-    use std::{cell::Cell, rc::Rc};
-    let base = crate::account_client::socket_base();
-    // Older servers ignore the query; current ones then announce restarts.
-    let socket = WebSocket::open(&format!("{base}{SOCKET_PATH}?{RESTART_NOTICE_QUERY}"))
-        .map_err(|_| crate::i18n::t("Cannot open chat connection"))?;
+    use std::cell::Cell;
+    let socket = match take_early() {
+        Some(socket) => socket,
+        None => open()?,
+    };
     let (mut sink, mut stream) = socket.split();
     sink.send(Message::Text(
         serde_json::to_string(&ClientFrame {
@@ -735,8 +770,7 @@ async fn connected(
     ))
     .await
     .map_err(|_| crate::i18n::t("Connection failed"))?;
-    let authenticated = Rc::new(Cell::new(false));
-    let sent = Rc::new(Cell::new(None::<(u64, Subscription)>));
+    let sent = Cell::new(None::<(u64, Subscription)>);
     let reader = async {
         loop {
             let incoming = futures_util::future::select(
@@ -755,8 +789,8 @@ async fn connected(
             }
             match frame.event {
                 ServerEvent::Authenticated {} => {
-                    authenticated.set(true);
-                    wake.notify();
+                    // Access may have changed while no socket was open.
+                    ui.recent_channels.update_value(Recent::clear);
                     ui.socket_status.set(ConnectionStatus::Connected);
                 }
                 ServerEvent::Pong {} => {}
@@ -771,6 +805,7 @@ async fn connected(
                     leptos::task::spawn_local(super::servers::refresh(ui));
                 }
                 ServerEvent::Revoked {} => {
+                    ui.recent_channels.update_value(Recent::clear);
                     ui.unread.set(vec![]);
                     ui.members.clear();
                     if let Some(chat) = ui.active_chat.get_untracked() {
@@ -871,15 +906,13 @@ async fn connected(
         }
     };
     let writer = async {
-        let mut outbox = ChatOutbox::new(now());
+        // The subscription follows the token without waiting for a reply: the
+        // server reads it once it has checked the session.
+        let mut outbox = ChatOutbox::new(now(), Subscription::default());
         let mut serial = 0;
         loop {
             if !window().navigator().on_line() {
                 return Err("Offline".to_string());
-            }
-            if !authenticated.get() {
-                wake.wait(PING_MS).await;
-                continue;
             }
             let wanted = desired(ui);
             let typing = untrack(|| track_typing(ui)) && wanted.channel.is_some();
@@ -943,10 +976,14 @@ async fn connected(
 fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
     match event {
         ServerEvent::Ready { history } => {
-            chat.reset();
-            chat.bottom.set(true);
-            chat.messages.update_untracked(|m| m.older = history.older);
-            chat.merge_batch(history.messages, Merge::Older);
+            if chat.remembered.get_untracked() {
+                chat.confirm(history);
+            } else {
+                chat.reset();
+                chat.bottom.set(true);
+                chat.messages.update_untracked(|m| m.older = history.older);
+                chat.merge_batch(history.messages, Merge::Older);
+            }
             chat.ready.set(true);
             chat.mark_first_unread();
             chat.load_pins();
@@ -983,6 +1020,7 @@ fn deliver(chat: Chat, event: ServerEvent) -> Result<(), String> {
             return Err("Access changed; reconnecting".into());
         }
         ServerEvent::Error { error } => {
+            chat.ui.recent_channels.update_value(Recent::clear);
             chat.access_generation.update(|g| *g += 1);
             chat.pending.set(vec![]);
             chat.reset();
@@ -1011,11 +1049,8 @@ fn observe_size(element: &web_sys::Element, callback: impl FnMut() + 'static) {
 fn MessageRow(chat: Chat, id: MessageId, row: Row, composer: Composer) -> impl IntoView {
     // These arena handles belong to the keyed row, not the chat panel. The cache
     // retains only the Arcs; evicted rows release their state.
-    let Row {
-        message,
-        follows,
-        near,
-    } = row;
+    let Row { message, follows } = row;
+    let near = RwSignal::new(false);
     let message = RwSignal::from(message);
     let divider = Memo::new(move |_| chat.first_unread.get() == Some(id));
     // Follow-ups from the same author share the previous row's header.
@@ -1046,7 +1081,7 @@ fn MessageRow(chat: Chat, id: MessageId, row: Row, composer: Composer) -> impl I
             avatar=Signal::derive(move || message.with(|m| m.author_avatar_id))
             author=Signal::derive(move || message.with(|m| m.author_id.map(|id| id.to_string())))
             created_at=message.with_untracked(|m| m.created_at)
-            mentioned watch=chat
+            mentioned rows=chat.watch near
             highlighted=Signal::derive(move || chat.highlight.get() == Some(id))
             editing=Signal::derive(move || composer.editing.get() == Some(id))>
             // A message never becomes a reply, or gains attachments, later.
@@ -1149,7 +1184,7 @@ pub(super) fn ChatPanel(
         online: RwSignal::new(vec![]),
         permissions,
         rows: NodeRef::new(),
-        row_observer: StoredValue::new_local(None),
+        watch: RowWatch::new(thread.list),
         programmatic_top: RwSignal::new(None),
         keep: RwSignal::new(None),
         reveal: RwSignal::new(None),
@@ -1159,6 +1194,7 @@ pub(super) fn ChatPanel(
         rows_generation: RwSignal::new(0),
         history_loading: RwSignal::new(false),
         ready: RwSignal::new(false),
+        remembered: RwSignal::new(false),
         bottom: RwSignal::new(true),
         typing: RwSignal::new(false),
         last_read: RwSignal::new(0),
@@ -1169,6 +1205,7 @@ pub(super) fn ChatPanel(
         unread_on_open: RwSignal::new(unread_count()),
         first_unread: RwSignal::new(None),
     };
+    chat.recall();
     // The channel list's count can arrive with the new subscription; keep the
     // latest value until the first history snapshot consumes it.
     Effect::new(move |_| {
@@ -1219,11 +1256,6 @@ pub(super) fn ChatPanel(
             }
         });
     }
-    on_cleanup(move || {
-        if let Some((observer, _)) = chat.row_observer.try_update_value(Option::take).flatten() {
-            observer.disconnect();
-        }
-    });
     ui.active_chat.set(Some(chat));
     Effect::new(move |_| {
         if chat.ready.get()
@@ -1235,6 +1267,7 @@ pub(super) fn ChatPanel(
         }
     });
     on_cleanup(move || {
+        chat.remember_channel();
         // Only the epoch: the thread may already have closed itself.
         if ui.chat_epoch.try_get_untracked() == Some(epoch) {
             ui.active_chat.set(None);
@@ -1291,7 +1324,7 @@ pub(super) fn ChatPanel(
             // scroller, or reaching the live edge would shift the content.
             <div class="relative flex min-h-0 flex-1 flex-col" style:display=move ||if list_hidden.get(){"none"}else{""}>
             <div node_ref=chat.list role="region" tabindex="0" aria-label=move || crate::i18n::t("Messages") class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain p-4"
-                style:padding-bottom=move || chat.messages.with(|m| m.newer).then_some("3.5rem") on:scroll=move |_|chat.scrolled()>
+                style:padding-bottom=move || chat.messages.with(|m| m.newer).then_some("3.5rem") on:scroll=move |_|chat.scrolled() on:focusout=move |e|chat.watch.focus_left(&e)>
                 <div class="h-10">
                     <Show when=move || chat.messages.with(|m| m.older.is_some())>
                         <button class="text-sm text-brand underline" disabled=move || chat.history_loading.get()

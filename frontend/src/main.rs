@@ -36,6 +36,14 @@ fn main() {
 #[cfg(all(target_arch = "wasm32", not(feature = "welcome")))]
 fn main() {
     console_error_panic_hook::set_once();
+    // The static start screen from index.html; what mounts below replaces it before
+    // the browser paints again.
+    if let Some(boot) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("boot"))
+    {
+        boot.remove();
+    }
     // Overlay and banner windows are transparent; style.css keys on this class.
     let transparent = || {
         if let Some(root) = web_sys::window()

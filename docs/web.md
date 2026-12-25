@@ -271,8 +271,8 @@ full-screen with a scrolling section bar. From 768 px the desktop layout applies
 ### Web app manifest
 
 `frontend/assets/web/manifest.webmanifest` (start URL and scope `/app/`,
-standalone display) and the 512 px `icons/icon.png` are copied into the bundle
-root. The relative manifest link is harmless in the desktop app. There is no
+standalone display) and its icons (`assets/web/icon-192.png`, which browsers fetch on a first visit, and
+the 512 px `icons/icon.png`) are copied into the bundle root. The relative manifest link is harmless in the desktop app. There is no
 service worker or offline support.
 
 ### Local development

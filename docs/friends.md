@@ -19,6 +19,9 @@ appear in the list), with server invitations above them (see
 Messages, the direct-message sidebar and individual conversations show unread
 message bubbles. Zero counts are hidden; counts above 99 display `99+`.
 Muting sounds/banners does not hide unread counts.
+While a conversation's newest message is on screen in a focused window, arriving
+messages are acknowledged at once and the lists show no count for it, so its row
+neither flashes a badge nor changes place for the moment until the server knows.
 The direct-message sidebar and Messages list conversations with unread
 messages first (muted ones excluded), then by how often you open or write in
 them on this device, fixed for the session; see
@@ -139,6 +142,18 @@ The server then sends history only when it changed and on the first snapshot aft
 connect or `select`; other snapshots carry `conversation_id` with `history: null`.
 Older clients do not send the query and still receive history in every snapshot;
 older servers ignore it and always send history, which the new client accepts.
+
+With `changes=1` (`CHANGES_QUERY`) only the first snapshot of a socket is whole.
+Afterwards the server compares each snapshot with the one that socket holds and
+sends `changes`: the friend and group rows that differ, the messages that joined or
+changed with the number that left the page, and the small remaining fields. A new
+message costs one message instead of the whole list and page. `Snapshot::changes_since`
+and `Snapshot::apply` in the shared crate are the two ends of this and are tested
+against each other. A snapshot is sent whole again when a friend or group joined,
+left or moved, and after a reconnect. Such sockets get no ten-second refresh of an
+unchanged snapshot: `pong` shows that the connection is alive, and the client
+re-checks a call it is waiting for with each one. Every read behind these frames
+authenticates and authorizes exactly as before.
 
 Socket delivery captures account/session authorization epochs before database work
 and validates them when admitting bounded sends. Removal drains both accounts'

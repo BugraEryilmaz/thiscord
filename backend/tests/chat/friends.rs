@@ -170,7 +170,10 @@ async fn search_matches_partial_display_names_and_usernames() {
 }
 
 pub(super) async fn socket(address: std::net::SocketAddr, token: &str) -> Socket {
-    let mut request = format!("ws://{address}{FRIENDS_SOCKET_PATH}")
+    socket_with(address, token, "").await
+}
+async fn socket_with(address: std::net::SocketAddr, token: &str, query: &str) -> Socket {
+    let mut request = format!("ws://{address}{FRIENDS_SOCKET_PATH}{query}")
         .into_client_request()
         .unwrap();
     request
@@ -281,6 +284,141 @@ async fn commits_and_call_expiry_push_snapshots_before_periodic_refresh() {
         s["calls"].as_array().is_some_and(|c| c.is_empty())
     })
     .await;
+    server.abort();
+}
+
+/// The next frame other than a heartbeat reply, or `None` if none comes in time.
+async fn next_event(socket: &mut Socket, wait: std::time::Duration) -> Option<Value> {
+    tokio::time::timeout(wait, async {
+        loop {
+            if let WsMessage::Text(text) = socket.next().await.unwrap().unwrap() {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                if body["event"]["type"] != "pong" {
+                    return body["event"].clone();
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+/// A client that accepts changes always ends with what a whole snapshot says,
+/// receives only the difference, and nothing while nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn changes_replace_repeated_snapshots() {
+    use std::time::Duration;
+    use thiscord_shared::friends::{CHANGES_QUERY, Changes, Snapshot};
+    let _lock = TEST_LOCK.lock().await;
+    let db = database();
+    let (alice_id, alice) = user(&db, "changes_alice");
+    let (bob_id, bob) = user(&db, "changes_bob");
+    let (carol_id, carol) = user(&db, "changes_carol");
+    let app = api::router(
+        Some(db.pool.clone()),
+        vec!["http://localhost:1420".parse().unwrap()],
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    for (id, token) in [(bob_id, &bob), (carol_id, &carol)] {
+        let add = json!({"action":"add","account_id":id});
+        social(&app, &alice, add, StatusCode::OK).await;
+        let accept = json!({"action":"accept","account_id":alice_id});
+        social(&app, token, accept, StatusCode::OK).await;
+    }
+    let mut b = socket_with(address, &bob, &format!("?{CHANGES_QUERY}")).await;
+    let first = next_event(&mut b, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(first["type"], "snapshot");
+    let mut held: Snapshot = serde_json::from_value(first["snapshot"].clone()).unwrap();
+    let conversation = first["snapshot"]["friends"][0]["conversation_id"].clone();
+    let send = |content: &str| json!({"action":"send","conversation_id":conversation,"client_id":Uuid::new_v4(),"content":content});
+    for n in 0..20 {
+        social(&app, &alice, send(&format!("Earlier {n}")), StatusCode::OK).await;
+    }
+    // Applies events until the predicate holds; returns the last one.
+    async fn follow(
+        socket: &mut Socket,
+        held: &mut Snapshot,
+        done: impl Fn(&Snapshot) -> bool,
+    ) -> Value {
+        loop {
+            let event = next_event(socket, Duration::from_secs(3))
+                .await
+                .expect("expected a change");
+            assert_eq!(event["type"], "changes", "{event}");
+            let changes: Changes = serde_json::from_value(event["changes"].clone()).unwrap();
+            held.apply(changes);
+            if done(held) {
+                return event;
+            }
+        }
+    }
+    follow(&mut b, &mut held, |s| s.friends[0].unread_count == 20).await;
+
+    // Opening the conversation brings its page, not the friends again.
+    let select = json!({"type":"select","conversation_id":conversation});
+    event(&mut b, select).await;
+    let opened = follow(&mut b, &mut held, |s| s.history.is_some()).await;
+    assert!(opened["changes"].get("friends").is_none());
+    assert_eq!(held.history.as_ref().unwrap().messages.len(), 20);
+
+    // One message is one message, and an edit replaces it in place.
+    let sent = social(&app, &alice, send("Newest"), StatusCode::OK).await["message"].clone();
+    let count = |n: usize| move |s: &Snapshot| s.history.as_ref().unwrap().messages.len() == n;
+    let arrived = follow(&mut b, &mut held, count(21)).await;
+    assert_eq!(
+        arrived["changes"]["history"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let edit = json!({"action":"edit","conversation_id":conversation,"message_id":sent["id"],"revision":1,"content":"Edited"});
+    social(&app, &alice, edit, StatusCode::OK).await;
+    follow(&mut b, &mut held, |s| {
+        s.history.as_ref().unwrap().messages[20].content == "Edited"
+    })
+    .await;
+
+    // What was put together equals what a client without changes is sent.
+    let mut whole = socket(address, &bob).await;
+    event(
+        &mut whole,
+        json!({"type":"select","conversation_id":conversation}),
+    )
+    .await;
+    let whole = snapshot(&mut whole, |s| s["conversation_id"] == conversation).await;
+    assert!(serde_json::from_value::<Snapshot>(whole).unwrap() == held);
+
+    // Nothing changes: nothing is sent, also after the ten-second database check.
+    let quiet = async {
+        for _ in 0..2 {
+            event(&mut b, json!({"type":"ping"})).await;
+            if let Some(event) = next_event(&mut b, Duration::from_secs(6)).await {
+                return Some(event);
+            }
+        }
+        None
+    };
+    assert_eq!(quiet.await, None);
+
+    // A changed list is sent whole; losing the friendship drops the conversation.
+    let remove = json!({"action":"remove","account_id":bob_id});
+    social(&app, &alice, remove, StatusCode::OK).await;
+    let mut gone = false;
+    while let Some(event) = next_event(&mut b, Duration::from_secs(3)).await {
+        gone = event["type"] == "revoked"
+            || event["snapshot"]["friends"]
+                .as_array()
+                .is_some_and(|f| f.is_empty());
+        if gone {
+            break;
+        }
+    }
+    assert!(gone, "the removed friend must disappear");
     server.abort();
 }
 

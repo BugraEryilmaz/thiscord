@@ -480,7 +480,8 @@ pub async fn voice_join(
     let (stop, stopped) = oneshot::channel();
     let current_channel = Arc::new(Mutex::new(channel_id));
     let task_channel = current_channel.clone();
-    let task = tokio::spawn(async move {
+    // Everything the call spawns from here on runs on its prioritized threads.
+    let task = thiscord_frontend::audio::media_runtime::calls().spawn(async move {
         let mut runtime = Runtime {
             join_id,
             app: app.clone(),
@@ -1267,9 +1268,9 @@ async fn run(
     let mut remote_tick = tokio::time::interval(Duration::from_millis(100));
     remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let sound_state = app.state::<crate::native_soundboard::SoundboardState>();
-    // Load local per-person soundboard levels once, off the async worker.
+    // Load local per-person soundboard levels once, off the call's threads.
     let volumes_app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
         volumes_app
             .state::<crate::native_soundboard::SoundboardState>()
             .load_volumes(&volumes_app)
@@ -1515,7 +1516,7 @@ async fn run(
                             let connection = attempt.connection.clone();
                             remote_jobs.spawn(async move {
                                 let result = crate::native_remote_audio::execute(app, connection, command).await;
-                                let chunks = tokio::task::spawn_blocking(move || crate::native_remote_audio::encode(result)).await
+                                let chunks = tauri::async_runtime::spawn_blocking(move || crate::native_remote_audio::encode(result)).await
                                     .unwrap_or_else(|_| crate::native_remote_audio::encode(Err("Audio response task failed".into())));
                                 (request_id, chunks)
                             });

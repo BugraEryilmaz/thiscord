@@ -13,13 +13,26 @@
     <link data-trunk rel="tailwind-css" href="style.css" />
     <link data-trunk rel="copy-dir" href="assets/brand" data-target-path="brand-assets" />
     <!-- Display face shared with the website; style.css loads it from welcome-assets/. -->
-    <link data-trunk rel="copy-file" href="welcome/assets/bricolage-grotesque.ttf" data-target-path="welcome-assets" />
+    <link data-trunk rel="copy-file" href="welcome/assets/bricolage-grotesque-bold.woff2" data-target-path="welcome-assets" />
+    <link data-trunk rel="copy-file" href="welcome/assets/bricolage-grotesque-bold-ext.woff2" data-target-path="welcome-assets" />
     <link data-trunk rel="copy-file" href="assets/web/manifest.webmanifest" />
     <link data-trunk rel="copy-file" href="icons/icon.png" />
+    <link data-trunk rel="copy-file" href="assets/web/icon-192.png" />
     <link data-trunk rel="icon" href="assets/brand/favicon.png" />
     <!-- Relative to the bundle root: /app/ for the web client, / for the desktop app. -->
     <link rel="manifest" href="manifest.webmanifest" />
-    <link rel="apple-touch-icon" href="icon.png" />
+    <link rel="apple-touch-icon" href="icon-192.png" />
+    <link rel="preload" href="welcome-assets/bricolage-grotesque-bold.woff2" as="font" type="font/woff2" crossorigin />
   </head>
-  <body></body>
+  <body>
+    <!-- Painted before the app is downloaded and started; main.rs removes it. Same
+         look as the app's own start screen, which follows it. -->
+    <div id="boot">
+      <i id="voice-overlay"></i><i id="notifications"></i>
+      <main class="flex min-h-dvh flex-col items-center justify-center gap-4 text-white/60" aria-busy="true">
+        <span class="brand-mark h-12 w-12 animate-pulse text-brand" aria-hidden="true"></span>
+        <p role="status">Loading Thiscord…</p>
+      </main>
+    </div>
+  </body>
 </html>

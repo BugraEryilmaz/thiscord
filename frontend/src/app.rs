@@ -113,6 +113,7 @@ struct Ui {
     voice_roster: RwSignal<Vec<thiscord_shared::voice::ChannelRoster>>,
     socket_status: RwSignal<chat::ConnectionStatus>,
     chat_epoch: RwSignal<u64>,
+    recent_channels: chat::RecentChannels,
     active_chat: RwSignal<Option<chat::Chat>>,
     chat_jump: RwSignal<Option<(thiscord_shared::ChannelId, thiscord_shared::MessageId)>>,
     /// Unsent composer text per channel or conversation, in memory for this session only.
@@ -155,6 +156,9 @@ async fn apply(ui: Ui, response: AccountResponse) {
         AccountResponse::Session { session } => {
             let persistence = client::persist(Some(&session.token)).await;
             servers::reset_session(ui);
+            if client::web_app() {
+                recall::remember_account(Some(session.account.id));
+            }
             ui.token.set(Some(session.token));
             ui.account.set(Some(session.account));
             ui.page.set("servers");
@@ -196,6 +200,7 @@ async fn clear_local(ui: Ui) {
     ui.active_stream.set(None);
     ui.can_create_server.set(false);
     ui.instance_access.set(None);
+    recall::remember_account(None);
     ui.token.set(None);
     ui.account.set(None);
     ui.sessions.set(vec![]);
@@ -630,6 +635,8 @@ async fn restore_desktop(ui: Ui, restoring: RwSignal<Restore>, retry: RestoreRet
         }
     };
     let mut attempt = 0;
+    // The chat connects while the session is renewed; the new token follows on it.
+    chat::open_early();
     loop {
         retry.now.set_value(false);
         let request = Box::pin(client::send_once::<_, AccountResponse>(
@@ -756,6 +763,7 @@ pub fn App() -> impl IntoView {
         voice_roster: RwSignal::new(vec![]),
         socket_status: RwSignal::new(chat::ConnectionStatus::Offline),
         chat_epoch: RwSignal::new(0),
+        recent_channels: StoredValue::new(Default::default()),
         active_chat: RwSignal::new(None),
         chat_jump: RwSignal::new(None),
         drafts: StoredValue::new(Default::default()),
@@ -797,6 +805,7 @@ pub fn App() -> impl IntoView {
     } else {
         Restore::Done
     });
+    message_content::install(ui);
     if client::desktop() {
         window::install_zoom();
     }
@@ -825,9 +834,24 @@ pub fn App() -> impl IntoView {
         window_event_listener(leptos::ev::hashchange, move |_| {
             invites::receive_fragment(ui)
         });
+        // Someone was signed in here last time: ask for what comes next as well.
+        let expected = recall::last_account();
+        if let Some(account) = expected {
+            servers::launch(account);
+        }
         leptos::task::spawn_local(async move {
-            match client::restore_cookie_session().await {
+            let restored = client::restore_cookie_session().await;
+            let account = restored
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|a| a.id);
+            if account.is_none() || account != expected {
+                servers::discard_launch();
+            }
+            match restored {
                 Ok(Some(account)) => {
+                    recall::remember_account(Some(account.id));
                     servers::reset_session(ui);
                     ui.token.set(Some(String::new()));
                     ui.account.set(Some(account));

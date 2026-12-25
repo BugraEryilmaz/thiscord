@@ -90,6 +90,49 @@ impl<T> MessageCache<T> {
         }
     }
 
+    /// The newest `limit` rows, oldest first, and where the page before them ends.
+    pub fn newest(&self, limit: usize) -> (Vec<&T>, Option<PageCursor>) {
+        let skip = self.order.len().saturating_sub(limit);
+        let mut rows = self.order.values().skip(skip).map(|id| &self.by_id[id]);
+        let older = if skip == 0 {
+            self.older.clone()
+        } else {
+            rows.clone().next().map(|entry| entry.cursor.clone())
+        };
+        (rows.by_ref().map(|entry| &entry.value).collect(), older)
+    }
+
+    /// Makes the cache equal to an authoritative page, keeping the rows it still
+    /// contains. `update` sees every kept row, whatever its revision.
+    pub fn refresh(
+        &mut self,
+        messages: Vec<ChatMessage>,
+        create: impl Fn(ChatMessage) -> T,
+        update: impl Fn(&mut T, ChatMessage),
+    ) {
+        let mut kept = std::mem::take(&mut self.by_id);
+        self.order.clear();
+        self.newer = false;
+        for message in messages {
+            let (id, revision) = (message.id, message.revision);
+            let cursor = PageCursor::new(message.created_at, id.as_uuid());
+            self.order.insert(message.sequence, id);
+            let value = match kept.remove(&id) {
+                Some(mut entry) => {
+                    update(&mut entry.value, message);
+                    entry.value
+                }
+                None => create(message),
+            };
+            let entry = Entry {
+                value,
+                revision,
+                cursor,
+            };
+            self.by_id.insert(id, entry);
+        }
+    }
+
     /// Newest resident row matching `predicate`.
     pub fn latest_where(&self, mut predicate: impl FnMut(&T) -> bool) -> Option<MessageId> {
         self.order
@@ -310,6 +353,51 @@ mod tests {
         );
         assert_eq!(cache.latest_sequence(), 500);
         assert!(cache.newer);
+    }
+
+    #[test]
+    fn a_page_shown_again_keeps_its_rows_and_becomes_the_current_page() {
+        let mut cache = MessageCache::default();
+        merge(&mut cache, (1..=120).map(message).collect(), Merge::Older);
+        let (rows, older) = cache.newest(50);
+        assert_eq!(rows.first().unwrap().sequence, 71);
+        assert_eq!(rows.len(), 50);
+        let first = message(71);
+        assert_eq!(
+            older.unwrap().position(),
+            (first.created_at, first.id.as_uuid())
+        );
+        assert!(cache.newest(500).1.is_none());
+
+        // Shown again from that page; meanwhile 80 vanished, 90 changed without
+        // a new revision and two messages arrived.
+        let mut shown = MessageCache::default();
+        merge(&mut shown, (71..=120).map(message).collect(), Merge::Older);
+        let created = Cell::new(0);
+        let current = (73..=122)
+            .filter(|n| *n != 80)
+            .map(|n| {
+                let mut m = message(n);
+                if n == 90 {
+                    m.username = "renamed".into();
+                }
+                m
+            })
+            .collect();
+        shown.refresh(
+            current,
+            |m| {
+                created.set(created.get() + 1);
+                m
+            },
+            |old, m| *old = m,
+        );
+        assert_eq!(created.get(), 2);
+        assert_eq!(shown.ordered().count(), 49);
+        assert_eq!(shown.latest_sequence(), 122);
+        assert!(shown.get(message(80).id).is_none());
+        assert!(shown.get(message(71).id).is_none());
+        assert_eq!(shown.get(message(90).id).unwrap().username, "renamed");
     }
 
     #[test]

@@ -121,6 +121,8 @@ pub(super) struct Call {
     /// `apply` used, so the 20 ms gate tick re-applies only on a change.
     threshold: Cell<f32>,
     applied_gate: Cell<(bool, bool)>,
+    /// Whether the page reads the level often enough to gate speech.
+    gate_clock: Cell<rules::GateClock>,
     /// Next periodic refresh of per-stream gains from the tick; commands that
     /// change roster, volumes or settings apply them immediately.
     gains_at: Cell<f64>,
@@ -157,6 +159,7 @@ impl Call {
             sounds: Default::default(),
             threshold: Cell::new(AudioSettings::default().activation_threshold),
             applied_gate: Cell::new((false, false)),
+            gate_clock: Cell::default(),
             gains_at: Cell::new(0.0),
         })
     }
@@ -281,8 +284,9 @@ impl Call {
             .as_ref()
             .map_or(SendRoute::Raw, |m| m.route(running, settings.input_gain));
         // Hidden tabs run timers about once per second, too coarse to gate
-        // speech, and a stopped meter cannot open the gate: both fail open.
-        let metered = !hidden && graph;
+        // speech, a page short of processor time reads the level too late, and a
+        // stopped meter cannot open the gate: all of them fail open.
+        let metered = !hidden && graph && self.gate_clock.get().on_time(now());
         let voice_open = !metered
             || self
                 .activation
@@ -409,6 +413,10 @@ impl Call {
             .and_then(|m| m.level())
             .unwrap_or(0.0);
         self.local_level.set(level);
+        let mut clock = self.gate_clock.get();
+        let was_on_time = clock.on_time(time);
+        let on_time = clock.read(time);
+        self.gate_clock.set(clock);
         let threshold = self.threshold.get();
         let mut activation = self.activation.get();
         activation.observe(level, threshold, rules::ACTIVATION_HOLD_MS, time);
@@ -420,7 +428,7 @@ impl Call {
             activation.active(rules::ACTIVATION_HOLD_MS, time),
             speaking.active(rules::SPEAKING_HANGOVER_MS, time),
         );
-        if gate != self.applied_gate.get() {
+        if gate != self.applied_gate.get() || on_time != was_on_time {
             self.apply_with(false);
         }
     }

@@ -11,6 +11,8 @@ source="$(cd "${1:?Usage: client-bench-backend.sh BUNDLE_DIR [PORT]}" && pwd)"
 port=${2:-3910}
 bin=${BACKEND:-$HOME/.cache/thiscord-target/release/thiscord-backend}
 db=thiscord_perfcheck
+# Under WSL a browser on Windows reaches this address, but not the VM's loopback, over UDP.
+media="$(hostname -I | cut -d' ' -f1):0"
 work=$(mktemp -d); pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"' EXIT
 # WSL reads bundles on Windows drives slowly; measure from the Linux disk.
@@ -23,6 +25,7 @@ serve() { # PORT DATABASE [ARGUMENTS]
     BACKEND_BIND=127.0.0.1:$port ALLOWED_ORIGINS=http://localhost:$port \
     PUBLIC_BACKEND_URL=http://localhost:$port APP_DIST_DIR="$work/app" \
     MAIL_MODE=file MAIL_DIRECTORY="$work/mail" RUST_LOG=warn DATABASE_POOL_SIZE=5 \
+    THISCORD_VOICE_BIND="$media" \
         "$bin" "$@"
 }
 ready() { for _ in $(seq 100); do curl -sf -o /dev/null "http://127.0.0.1:$1/app/" && return; sleep .1; done; echo "Backend on $1 did not start" >&2; exit 1; }

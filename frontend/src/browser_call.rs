@@ -509,6 +509,34 @@ pub fn send_route(graph: bool, running: bool, input_gain: f32) -> SendRoute {
 /// Voice-activation level sampling. The analyser window (2048 samples, about
 /// 43 ms) spans two samples, so short onsets cannot fall between reads.
 pub const GATE_MS: f64 = 20.0;
+/// Level reads this far apart mean the page is short of processor time.
+const LATE_GATE_MS: f64 = 100.0;
+/// How long the page must read the level on time before it may close the gate again.
+const LATE_GATE_HOLD_MS: f64 = 3_000.0;
+
+/// Whether voice activation can be trusted to open in time. The page reads the
+/// microphone level on its main thread, which a busy computer may delay past the
+/// start of a word, while the browser's audio threads keep running. Then the gate
+/// fails open, as in hidden tabs: speech is sent unmeasured instead of cut.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GateClock {
+    read: Option<f64>,
+    late: Option<f64>,
+}
+impl GateClock {
+    /// Records a level read; returns whether reads are on time.
+    pub fn read(&mut self, now_ms: f64) -> bool {
+        if self.read.is_some_and(|at| now_ms - at > LATE_GATE_MS) {
+            self.late = Some(now_ms);
+        }
+        self.read = Some(now_ms);
+        self.on_time(now_ms)
+    }
+    pub fn on_time(&self, now_ms: f64) -> bool {
+        self.late.is_none_or(|at| now_ms - at > LATE_GATE_HOLD_MS)
+    }
+}
+
 /// `getStats` cadence. While WebAudio meters drive speaking rings, stats only
 /// feed connection diagnostics, which the UI reads every 500 ms; otherwise
 /// inbound `audioLevel` is the speaking fallback and needs a faster pass.
@@ -524,6 +552,28 @@ pub fn resume_delay_ms(failures: u32, jitter: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_page_opens_the_gate_until_it_keeps_up_again() {
+        let mut clock = GateClock::default();
+        let mut now = 0.0;
+        for _ in 0..50 {
+            assert!(clock.read(now));
+            // Ordinary timer jitter and a dropped frame or two.
+            now += GATE_MS + 45.0;
+        }
+        now += 400.0;
+        assert!(!clock.read(now));
+        let stalled = now;
+        while now < stalled + LATE_GATE_HOLD_MS {
+            now += GATE_MS;
+            assert_eq!(clock.read(now), now > stalled + LATE_GATE_HOLD_MS);
+        }
+        assert!(clock.read(now + GATE_MS));
+        // Every further stall starts over.
+        assert!(!clock.read(now + 1_000.0));
+        assert!(!clock.on_time(now + 1_000.0 + LATE_GATE_HOLD_MS));
+    }
 
     fn offer() -> String {
         let mut sdp =

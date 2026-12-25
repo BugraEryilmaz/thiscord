@@ -12,6 +12,9 @@ use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 /// between the two ends an idle wait at once.
 const ACTIVE_POLL_MS: f64 = 500.0;
 const IDLE_POLL_MS: f64 = 2000.0;
+/// In the web client nothing outside this page changes the status: joining a call
+/// or starting a test ends the wait, and this only bounds it.
+const WEB_IDLE_POLL_MS: f64 = 60_000.0;
 /// Every Nth status poll (2 s at the active 500 ms cadence) requests the full
 /// quality report for the connection tooltip and diagnostics; the others fetch
 /// only live levels, speaking state and volumes.
@@ -378,7 +381,12 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                     .audio_status
                     .with(|s| s.as_ref().is_some_and(|s| s.running))
         });
-        let poll_ms = |active: bool| if active { ACTIVE_POLL_MS } else { IDLE_POLL_MS };
+        let idle_ms = if browser_voice(ui) {
+            WEB_IDLE_POLL_MS
+        } else {
+            IDLE_POLL_MS
+        };
+        let poll_ms = move |active: bool| if active { ACTIVE_POLL_MS } else { idle_ms };
         let (voice_wake, audio_wake) = (Wake::default(), Wake::default());
         for (active, wake) in [
             (in_call, voice_wake.clone()),

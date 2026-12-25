@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::message_content::{Markup, markup};
 impl Chat {
     fn action(self, request: ChatRequest) {
         let outcome = self.perform(request);
@@ -359,7 +360,7 @@ pub(super) fn Actions(
     message: RwSignal<ChatMessage>,
     composer: Composer,
     /// Whether the row is close enough to the visible list to need its toolbar.
-    near: ArcRwSignal<bool>,
+    near: RwSignal<bool>,
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     let own = move || {
@@ -390,8 +391,12 @@ pub(super) fn Actions(
             .with(|p| p.contains(&Permission::ManageMessages))
     };
     let has_more = move || !own() || can_edit() || can_delete() || can_pin();
+    let actions = Memo::new(move |_| {
+        near.get() && message.with(|m| !m.deleted) && (can_send() || has_more())
+    });
+    let reactions = Memo::new(move |_| message.with(|m| !m.deleted && !m.reactions.is_empty()));
     view! {
-        <Show when=move ||near.get() && message.with(|m|!m.deleted) && (can_send() || has_more())>
+        {move ||actions.get().then(||view! {
             <div class="message-actions" role="group" aria-label=crate::i18n::fixed("Message actions")>
                 <Show when=can_send>
                     <button type="button" class="icon-button" aria-label=crate::i18n::fixed("Reply") data-tip=crate::i18n::fixed("Reply")
@@ -446,13 +451,13 @@ pub(super) fn Actions(
                     </ActionPopover>
                 </Show>
             </div>
-        </Show>
-        <Show when=move ||message.with(|m|!m.deleted && !m.reactions.is_empty())>
+        })}
+        {move ||reactions.get().then(||view! {
             <div class="message-reactions">
                 <For each=move ||message.with(|m|m.reactions.iter().filter(|r|r.count > 0).map(|r|r.emoji.clone()).collect::<Vec<_>>()) key=|emoji|emoji.clone()
                     children=move |emoji|view! {<ReactionButton chat message busy emoji count=true/>}/>
             </div>
-        </Show>
+        })}
     }
 }
 /// Device preference: whether the pinned-messages bar is expanded.
@@ -532,7 +537,7 @@ fn PinnedMessage(chat: Chat, id: MessageId) -> impl IntoView {
                     }><Icon kind=Glyph::Close/></button>
                 </Show>
             </div>
-            <div class="pl-7 text-sm text-content">{move ||message.with(|m|super::super::message_content::render(m.as_ref().map(|m|m.content.as_str()).unwrap_or_default(),chat.ui,Some(chat.guild)))}</div>
+            <div class="pl-7 text-sm text-content" use:markup=Markup::new(Signal::derive(move ||message.with(|m|m.as_ref().map(|m|m.content.clone()).unwrap_or_default())),chat.ui,Some(chat.guild))></div>
             <For each=move ||message.with(|m|m.as_ref().map(|m|m.attachments.clone()).unwrap_or_default()) key=|a|a.id children=move |attachment|view!{
                 <button class="ml-7 mt-2 block max-w-full truncate text-sm text-link hover:underline" title=move ||crate::i18n::t("Jump to pinned message") on:click=move |_|chat.jump(id)>{attachment.filename}</button>
             }/>

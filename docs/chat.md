@@ -75,7 +75,10 @@ with 500 resident messages, a full list scrolled as smoothly as the window
 reaches ([client performance](client-performance.md) has current numbers). Each
 row holds only what it shows: its action toolbar mounts when an
 IntersectionObserver reports the row within half a list height of the view and
-unmounts when it leaves, and a menu's panel exists only while it is open. Scroll anchoring is the browser's (`overflow-anchor`): the message being
+unmounts when it leaves (once its focus has moved on, if one of its buttons was in
+use), and a menu's panel exists only while it is open. Message text is written as
+plain elements and text nodes (`message_content.rs`), never parsed as HTML; one
+listener on the document reveals spoilers and opens links for all of them. Scroll anchoring is the browser's (`overflow-anchor`): the message being
 read stays in place when content above it changes. The app adds three rules,
 applied synchronously from ResizeObservers on the list and its rows, so they
 land in the same frame as the layout change: follow the live edge while at the
@@ -103,6 +106,14 @@ Paging back evicts the newest rows; when a full window is being read, newer live
 messages also wait outside that window. Jump to latest obtains a fresh socket
 snapshot before acknowledging reads. Reconnect snapshots cancel stale history
 requests. Only the selected channel has a resident cache.
+The newest 50 messages of the eight channels left last are remembered in memory
+(`frontend/src/recent.rs`). Reopening one shows them in its first frame; the
+subscription's snapshot then replaces them, keeping the rows found in both, so
+nothing moves unless something changed. Until then the composer, reads and older
+pages stay disabled. Everything remembered is dropped on sign-out, on every new
+socket connection, on `revoked` and on any subscription error, and a channel whose
+own access was lost is never remembered. Private conversations do the same, limited
+to those the latest friends snapshot still lists.
 Read acknowledgements require focus and the bottom of the view. Jump to latest
 marks the channel read.
 
@@ -427,6 +438,10 @@ also wake presence delivery; unchanged snapshots are not resent. Initial history
 and its event cursor are read under a shared channel lock that excludes channel writes. Reconnect subscribes again
 and reloads a fresh snapshot, recovering missed sends, edits and deletions.
 
+The client sends its first `subscribe` right after `connect`, without waiting for
+`authenticated`: the server reads it once it has checked the session, so a launch or
+reconnect costs one round trip less. A socket starts with nothing subscribed, so
+nothing is sent while no server is open.
 The client's writer sleeps until the selection, typing state or a deadline needs a
 frame (`frontend/src/outbox.rs`); it does not poll. A budget (8 frames at once, then
 one per 550 ms) keeps very fast channel switching below the server's limit of 30

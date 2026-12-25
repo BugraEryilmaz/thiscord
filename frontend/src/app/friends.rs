@@ -1,6 +1,6 @@
 use super::chat::{
-    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, StatusPill,
-    Target, Thread,
+    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, RowWatch,
+    StatusPill, Target, Thread,
 };
 use super::{
     Field, Ui,
@@ -14,7 +14,10 @@ use futures_util::{
 };
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
-use thiscord_frontend::outbox::{FriendsFrame, FriendsOutbox, Step};
+use thiscord_frontend::{
+    outbox::{FriendsFrame, FriendsOutbox, Step},
+    recent::Recent,
+};
 use thiscord_shared::{
     MessageId,
     friends::*,
@@ -45,6 +48,14 @@ pub(super) struct State {
     /// A group this device just created or joined, with the time: a snapshot read
     /// before that commit must not close it again.
     fresh_group: RwSignal<Option<(ConversationId, f64)>>,
+    /// Newest messages of conversations left open recently in this session.
+    recent: StoredValue<Recent<ConversationId, History>>,
+    /// The conversation whose newest message is on screen in a focused window:
+    /// what arrives there is read at once. The lists show no unread count for it,
+    /// or the row would jump to the top and back with every message.
+    reading: StoredValue<Option<ConversationId>>,
+    /// Whether the server still counts unread messages in `reading`.
+    unconfirmed: StoredValue<bool>,
 }
 impl State {
     pub fn new() -> Self {
@@ -77,6 +88,9 @@ impl State {
             }),
             picker: RwSignal::new(None),
             fresh_group: RwSignal::new(None),
+            recent: StoredValue::new(Default::default()),
+            reading: StoredValue::new(None),
+            unconfirmed: StoredValue::new(false),
             members_open: RwSignal::new(
                 window()
                     .inner_width()
@@ -349,6 +363,7 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
         if let Some(a) = abort.get_value() {
             a.abort();
         }
+        ui.friends.recent.update_value(Recent::clear);
         ui.friends.snapshot.set(Default::default());
         ui.friends.before.set(None);
         ui.friends.typing_at.set(0.0);
@@ -476,17 +491,105 @@ fn track_selection(
     let selected = ui.friends.selected.get().filter(|_| home);
     (selected, ui.friends.before.get())
 }
+/// Applies a new snapshot: closes what is no longer accessible and shows the rest.
+fn show(ui: Ui, mut snapshot: Snapshot) {
+    let state = ui.friends;
+    state.connected.set(true);
+    // A late selection response must never appear in another DM.
+    if snapshot.conversation_id != state.selected.get_untracked() {
+        snapshot.history = None;
+    }
+    let listed = |id: ConversationId| {
+        snapshot
+            .friends
+            .iter()
+            .any(|f| f.conversation_id == id && f.relationship == Relationship::Friend)
+            || snapshot.groups.iter().any(|g| g.conversation_id == id)
+    };
+    state
+        .recent
+        .update_value(|recent| recent.retain(|id| listed(*id)));
+    if state
+        .selected
+        .get_untracked()
+        .is_some_and(|id| !listed(id) && !state.fresh(id))
+    {
+        state.selected.set(None);
+    }
+    let mut unconfirmed = false;
+    if let Some(id) = state.reading.get_value() {
+        let friends = snapshot.friends.iter_mut();
+        let groups = snapshot.groups.iter_mut();
+        for count in friends
+            .filter(|f| f.conversation_id == id)
+            .map(|f| &mut f.unread_count)
+            .chain(
+                groups
+                    .filter(|g| g.conversation_id == id)
+                    .map(|g| &mut g.unread_count),
+            )
+        {
+            unconfirmed = *count > 0;
+            *count = 0;
+        }
+    }
+    state.unconfirmed.set_value(unconfirmed);
+    // The account's own status, set on this or another device.
+    super::status::apply(ui, snapshot.own_status.clone());
+    // Servers without `CHANGES_QUERY` repeat unchanged snapshots.
+    super::wake::set_changed(state.snapshot, snapshot);
+    follow_call(ui);
+}
+/// Joins the call this device started or accepted once the server lists it, and
+/// leaves it once it is gone. Also runs with heartbeats, for calls never listed.
+fn follow_call(ui: Ui) {
+    let state = ui.friends;
+    let Some(intent) = state.intent.get_untracked() else {
+        return;
+    };
+    let (call, group_call) = state.snapshot.with_untracked(|s| {
+        (
+            s.calls.iter().find(|c| c.id == intent).cloned(),
+            // A group call this device joined stays live while listed.
+            s.group_calls
+                .iter()
+                .find(|c| c.id == intent)
+                .map(|c| (c.id, c.conversation_id)),
+        )
+    });
+    if let Some(call) = call {
+        if call.state == CallState::Active {
+            join_call(ui, call);
+        }
+    } else if let Some((id, conversation)) = group_call {
+        join_room(ui, id, conversation);
+    } else if js_sys::Date::now() - state.intent_at.get_untracked() > 5000.0 {
+        let joined = state.joined.get_untracked();
+        state.intent.set(None);
+        state.joined.set(None);
+        if joined.is_some_and(|id| {
+            ui.voice
+                .get_untracked()
+                .channel_id
+                .is_some_and(|c| c.as_uuid() == id.as_uuid())
+        }) {
+            super::audio::leave(ui);
+        }
+    }
+}
 async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
     let base = account_client::socket_base();
-    // Older servers ignore the query and keep sending history in every snapshot.
+    // Older servers ignore the queries and keep sending whole snapshots.
     let (mut sink, mut stream) = WebSocket::open(&format!(
-        "{base}{FRIENDS_SOCKET_PATH}?{RETAINED_HISTORY_QUERY}"
+        "{base}{FRIENDS_SOCKET_PATH}?{RETAINED_HISTORY_QUERY}&{CHANGES_QUERY}"
     ))
     .map_err(|_| ())?
     .split();
     // History last received on this socket. The server omits an unchanged history
     // only after delivering it on the same socket for the same selection and page.
     let mut received: thiscord_frontend::direct_history::Received = None;
+    // The last snapshot exactly as the server sent it, which changes apply to.
+    let mut held = None::<Snapshot>;
     // Set by the reader: older servers close sockets sending unknown events.
     let accepts_activity = std::rc::Rc::new(std::cell::Cell::new(false));
     sink.send(Message::Text(
@@ -517,63 +620,21 @@ async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
             match frame.event {
                 ServerEvent::Snapshot { snapshot } => {
                     let mut snapshot = *snapshot;
-                    ui.friends.connected.set(true);
                     if accepts_activity.replace(snapshot.accepts_activity)
                         != snapshot.accepts_activity
                     {
                         wake.notify();
                     }
                     thiscord_frontend::direct_history::retain(&mut snapshot, &mut received);
-                    // A late selection response must never appear in another DM.
-                    if snapshot.conversation_id != ui.friends.selected.get_untracked() {
-                        snapshot.history = None;
-                    }
-                    let intent = ui.friends.intent.get_untracked();
-                    let active = snapshot
-                        .calls
-                        .iter()
-                        .find(|c| Some(c.id) == intent)
-                        .cloned();
-                    // A group call this device joined stays live while listed.
-                    let group_call = snapshot
-                        .group_calls
-                        .iter()
-                        .find(|c| Some(c.id) == intent)
-                        .map(|c| (c.id, c.conversation_id));
-                    if ui.friends.selected.get_untracked().is_some_and(|id| {
-                        !snapshot.friends.iter().any(|f| {
-                            f.conversation_id == id && f.relationship == Relationship::Friend
-                        }) && !snapshot.groups.iter().any(|g| g.conversation_id == id)
-                            && !ui.friends.fresh(id)
-                    }) {
-                        ui.friends.selected.set(None);
-                    }
-                    // The account's own status, set on this or another device.
-                    super::status::apply(ui, snapshot.own_status.clone());
-                    ui.friends.snapshot.set(snapshot);
-                    if let Some(call) = active {
-                        if call.state == CallState::Active {
-                            join_call(ui, call);
-                        }
-                    } else if let Some((id, conversation)) = group_call {
-                        join_room(ui, id, conversation);
-                    } else if intent.is_some()
-                        && js_sys::Date::now() - ui.friends.intent_at.get_untracked() > 5000.0
-                    {
-                        let joined = ui.friends.joined.get_untracked();
-                        ui.friends.intent.set(None);
-                        ui.friends.joined.set(None);
-                        if joined.is_some_and(|id| {
-                            ui.voice
-                                .get_untracked()
-                                .channel_id
-                                .is_some_and(|c| c.as_uuid() == id.as_uuid())
-                        }) {
-                            super::audio::leave(ui);
-                        }
-                    }
+                    held = Some(snapshot.clone());
+                    show(ui, snapshot);
                 }
-                ServerEvent::Pong {} => {}
+                ServerEvent::Changes { changes } => {
+                    let held = held.as_mut().ok_or(())?;
+                    held.apply(*changes);
+                    show(ui, held.clone());
+                }
+                ServerEvent::Pong {} => follow_call(ui),
                 _ => return Err(()),
             }
         }
@@ -581,7 +642,7 @@ async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
     let writer = async {
         // What this socket last shared; a new socket starts with nothing.
         let mut shared_activity = None;
-        let mut outbox = FriendsOutbox::new(now());
+        let mut outbox = FriendsOutbox::new(now(), (None, None));
         loop {
             let wanted = untrack(|| track_selection(ui));
             let typing_left = if wanted.0.is_some()
@@ -891,7 +952,9 @@ fn AddFriend(ui: Ui) -> impl IntoView {
 pub(super) struct Direct {
     pub(super) thread: Thread,
     pub(super) id: ConversationId,
-    pub(super) messages: RwSignal<Vec<DirectMessage>>,
+    /// In order; notifies only when a message joins or leaves the window.
+    pub(super) messages: RwSignal<Vec<DirectEntry>>,
+    rows: RowWatch,
     highlight: RwSignal<Option<MessageId>>,
     pending_jump: RwSignal<Option<MessageId>>,
     first_unread: RwSignal<Option<MessageId>>,
@@ -899,6 +962,44 @@ pub(super) struct Direct {
     bottom: RwSignal<bool>,
     /// Showing an older page instead of the live window.
     past: RwSignal<bool>,
+}
+/// A shown private message and whether it shares the header of the one above it.
+#[derive(Clone)]
+pub(super) struct DirectEntry {
+    pub(super) id: MessageId,
+    message: ArcRwSignal<DirectMessage>,
+    follows: ArcRwSignal<bool>,
+}
+impl DirectEntry {
+    fn new(message: DirectMessage) -> Self {
+        Self {
+            id: message.id,
+            message: ArcRwSignal::new(message),
+            follows: ArcRwSignal::new(false),
+        }
+    }
+}
+impl std::ops::Deref for DirectEntry {
+    type Target = ArcRwSignal<DirectMessage>;
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+/// Tells rows whose neighbour changed whether they still share its header.
+fn regroup(rows: &[DirectEntry]) {
+    // The author and time of the message above, unless that is a notice.
+    let mut previous = None;
+    for row in rows {
+        let (author, at, system) =
+            row.with_untracked(|m| (m.author_id, m.created_at, m.system.is_some()));
+        let follows = previous.is_some_and(|(before, sent)| {
+            thiscord_frontend::chat_history::groups_with(Some(before), sent, Some(author), at)
+        });
+        if row.follows.get_untracked() != follows {
+            row.follows.set(follows);
+        }
+        previous = (!system).then_some((author, at));
+    }
 }
 impl Direct {
     /// Back to the live window, following new messages.
@@ -920,6 +1021,39 @@ impl Direct {
             }
         });
     }
+    /// Makes the window show `messages`. Messages that stay keep their rows, and
+    /// their revision when an answer that arrives late carries an older one.
+    /// Returns whether anything changed.
+    fn show(self, messages: Vec<DirectMessage>) -> bool {
+        let mut edited = false;
+        let rows = self.messages.with_untracked(|current| {
+            let mut known: std::collections::HashMap<_, _> =
+                current.iter().map(|row| (row.id, row)).collect();
+            messages
+                .into_iter()
+                .map(|message| match known.remove(&message.id) {
+                    Some(row) => {
+                        if row.with_untracked(|old| {
+                            thiscord_frontend::direct_history::replaces(&message, old)
+                        }) {
+                            row.set(message);
+                            edited = true;
+                        }
+                        row.clone()
+                    }
+                    None => DirectEntry::new(message),
+                })
+                .collect::<Vec<_>>()
+        });
+        regroup(&rows);
+        let same = self
+            .messages
+            .with_untracked(|current| current.iter().map(|r| r.id).eq(rows.iter().map(|r| r.id)));
+        if !same {
+            self.messages.set(rows);
+        }
+        edited || !same
+    }
     /// A message the server confirmed; newer revisions win. A send also joins
     /// the window; an edit or deletion only updates a row that is shown.
     pub(super) fn merge(self, message: DirectMessage, sent: bool) {
@@ -927,20 +1061,22 @@ impl Direct {
         if message.deleted {
             self.thread.forget_downloads(message.id);
         }
-        self.messages.update(
-            |rows| match rows.iter_mut().find(|old| old.id == message.id) {
-                Some(old) => {
-                    if old.revision <= message.revision {
-                        *old = message;
-                    }
+        let known = self.messages.with_untracked(|rows| {
+            rows.iter().find(|row| row.id == message.id).map(|row| {
+                if row.with_untracked(|old| {
+                    thiscord_frontend::direct_history::replaces(&message, old)
+                }) {
+                    row.set(message.clone());
                 }
-                None if sent => {
-                    rows.push(message);
-                    rows.sort_by_key(|m| (m.created_at, m.id));
-                }
-                None => {}
-            },
-        );
+            })
+        });
+        if known.is_none() && sent {
+            self.messages.update(|rows| {
+                rows.push(DirectEntry::new(message));
+                rows.sort_by_key(|row| row.with_untracked(|m| (m.created_at, m.id)));
+                regroup(rows);
+            });
+        }
         if sent {
             self.thread.pending.update(|p| p.retain(|p| p.id != client));
             if self.bottom.get_untracked() {
@@ -975,6 +1111,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         thread,
         id,
         messages: RwSignal::new(vec![]),
+        rows: RowWatch::new(thread.list),
         highlight: RwSignal::new(None),
         pending_jump: RwSignal::new(None),
         first_unread: RwSignal::new(None),
@@ -1013,6 +1150,20 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             .unwrap_or(0),
     );
     let loading = RwSignal::new(false);
+    // Whether a page was shown, so an empty list means an empty conversation.
+    let loaded = RwSignal::new(false);
+    // Going back shows the last visit's messages until the current ones arrive.
+    if let Some(page) = ui
+        .friends
+        .recent
+        .try_update_value(|recent| recent.take(&id))
+        .flatten()
+    {
+        direct.show(page.messages);
+        older.set(page.older);
+        loaded.set(true);
+        direct.scroll_to_bottom();
+    }
     // A new session drops uploads, sends and previews; a friends-socket
     // reconnect, which rechecks private access, reloads previews.
     Effect::new(move |_| {
@@ -1027,8 +1178,24 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         }
         connected
     });
+    let session = ui.token.get_untracked();
     on_cleanup(move || {
         ui.friends.typing_at.set(0.0);
+        ui.friends.reading.set_value(None);
+        // Only while still accessible, in the same session and at the live edge.
+        let accessible =
+            untrack(|| ui.friends.title(id, None)).is_some() && ui.token.get_untracked() == session;
+        let messages = messages.with_untracked(|rows| {
+            rows.iter()
+                .map(|row| row.get_untracked())
+                .collect::<Vec<_>>()
+        });
+        if accessible && !past.get_untracked() && !messages.is_empty() {
+            let older = older.get_untracked();
+            ui.friends
+                .recent
+                .update_value(|recent| recent.put(id, History { messages, older }));
+        }
     });
     let list = thread.list;
     Effect::new(move |_| {
@@ -1045,26 +1212,27 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
     let recheck = RwSignal::new(0_u32);
     let session = ui.token.get_untracked();
     let acknowledge = move || {
-        if search.active.get_untracked()
-            || reading.try_get_value() != Some(false)
-            || !bottom.get_untracked()
-            || past.get_untracked()
-            || !ui.friends.connected.get_untracked()
-            || !ui.friends.snapshot.with_untracked(|s| {
+        let attentive = !search.active.get_untracked()
+            && bottom.get_untracked()
+            && !past.get_untracked()
+            && ui.friends.connected.get_untracked()
+            && ui.friends.selected.get_untracked() == Some(id)
+            && ui.navigation.get_untracked().current().guild.is_none()
+            && ui.page.get_untracked() == "servers"
+            && ui.token.get_untracked() == session
+            && !document().hidden()
+            && document().has_focus().unwrap_or(false);
+        ui.friends.reading.set_value(attentive.then_some(id));
+        let unread = ui.friends.unconfirmed.get_value()
+            || ui.friends.snapshot.with_untracked(|s| {
                 s.friends
                     .iter()
                     .any(|f| f.conversation_id == id && f.unread_count > 0)
                     || s.groups
                         .iter()
                         .any(|g| g.conversation_id == id && g.unread_count > 0)
-            })
-            || ui.friends.selected.get_untracked() != Some(id)
-            || ui.navigation.get_untracked().current().guild.is_some()
-            || ui.page.get_untracked() != "servers"
-            || ui.token.get_untracked() != session
-            || document().hidden()
-            || !document().has_focus().unwrap_or(false)
-        {
+            });
+        if !attentive || !unread || reading.try_get_value() != Some(false) {
             return;
         }
         let Some(through) = messages.with_untracked(|m| m.last().map(|m| m.id)) else {
@@ -1147,16 +1315,10 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                 .then(|| s.history.clone())
                 .flatten()
         });
-        if let Some(mut history) = history {
+        if let Some(history) = history {
             loading.set(false);
-            messages.with_untracked(|current| {
-                thiscord_frontend::direct_history::preserve_revisions(
-                    &mut history.messages,
-                    current,
-                );
-            });
-            let changed = messages.with_untracked(|m| *m != history.messages);
-            older.set(history.older);
+            loaded.set(true);
+            super::wake::set_changed(older, history.older);
             let mut remaining = unread_on_open.get_value();
             if remaining > 0 && !history.messages.is_empty() {
                 // Same rule as the server count: the friend's undeleted messages.
@@ -1182,16 +1344,16 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
             if thread.pending.with_untracked(|p| p.iter().any(delivered)) {
                 thread.pending.update(|p| p.retain(|p| !delivered(p)));
             }
-            if changed {
-                // The live window is a complete bounded snapshot, so reconnect
-                // cannot leave a gap after more than one page of missed messages.
-                for message in history.messages.iter().filter(|m| m.deleted) {
-                    thread.forget_downloads(message.id);
-                }
-                messages.set(history.messages);
-                if bottom.get_untracked() && !search.active.get_untracked() {
-                    direct.scroll_to_bottom();
-                }
+            // The live window is a complete bounded snapshot, so reconnect
+            // cannot leave a gap after more than one page of missed messages.
+            for message in history.messages.iter().filter(|m| m.deleted) {
+                thread.forget_downloads(message.id);
+            }
+            if direct.show(history.messages)
+                && bottom.get_untracked()
+                && !search.active.get_untracked()
+            {
+                direct.scroll_to_bottom();
             }
             if let Some(target) = pending_jump.get_untracked() {
                 pending_jump.set(None);
@@ -1281,15 +1443,15 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         <For each=move ||{let (connected,channel)=ui.voice.with(|v|(v.connected,v.channel_id));ui.friends.snapshot.with(|s|s.calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id).chain(s.group_calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id)).filter(|c|connected && channel.is_some_and(|ch|ch.as_uuid()==c.as_uuid())).collect::<Vec<_>>())} key=|c|*c children=move |call|view!{
             <div class="private-call-media"><super::screen::ScreenViewer ui=ui guild=thiscord_shared::GuildId::from_uuid(call.as_uuid()) channel=thiscord_shared::ChannelId::from_uuid(call.as_uuid()) compact=true/></div>
         }/>
-        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());bottom.set(node.scroll_height()-node.scroll_top()-node.client_height()<80);}>
+        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());super::wake::set_changed(bottom,node.scroll_height()-node.scroll_top()-node.client_height()<80);} on:focusout=move |e|direct.rows.focus_left(&e)>
             <Show when=move ||older.get().is_some()><button class="mb-4 text-sm text-brand disabled:opacity-50" disabled=move ||loading.get() on:click=move |_| {
                 let before=older.get_untracked();if loading.get_untracked(){return;}pending_jump.set(None);highlight.set(None);loading.set(true);past.set(true);ui.friends.before.set(before.clone());
 
-                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {mut history})=>{messages.with_untracked(|current|thiscord_frontend::direct_history::preserve_revisions(&mut history.messages,current));past.set(true);older.set(history.older);messages.set(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>thread.fail(e),_=>{}}});
+                leptos::task::spawn_local(async move {let result=request(ui,&Request::History {conversation_id:id,before:before.clone(),limit:Default::default()}).await;if loading.is_disposed(){return;}loading.set(false);if ui.friends.before.get_untracked()!=before{return;}match result {Ok(Response::History {history})=>{past.set(true);older.set(history.older);direct.show(history.messages);request_animation_frame(move ||if let Some(n)=list.get_untracked(){n.set_scroll_top(0);});},Err(e)=>thread.fail(e),_=>{}}});
             }>{move ||if loading.get(){crate::i18n::t("Loading…")}else{crate::i18n::t("Older messages")}}</button></Show>
             <Show when=move ||past.get()><button class="mb-4 ml-4 text-sm text-brand" on:click=move |_|direct.latest()>{move || crate::i18n::t("Jump to latest")}</button></Show>
             <p class="text-sm text-white/60" role="status">{move ||if loading.get(){crate::i18n::t("Loading…")}else{""}}</p>
-            <Show when=move ||messages.with(Vec::is_empty) && thread.pending.with(Vec::is_empty) && !loading.get()><div class="private-empty empty-state"><span class="empty-state-icon"><Icon kind=Glyph::Lock/></span><h3 class="empty-state-title">{move || crate::i18n::t("Start a conversation")}</h3><p class="mt-2 text-sm text-white/60">{move ||if is_group(){crate::i18n::t("Only members of this group can access this conversation.")}else{crate::i18n::t("Only you and your friend can access this conversation.")}}</p></div></Show>
+            <Show when=move ||loaded.get() && messages.with(Vec::is_empty) && thread.pending.with(Vec::is_empty) && !loading.get()><div class="private-empty empty-state"><span class="empty-state-icon"><Icon kind=Glyph::Lock/></span><h3 class="empty-state-title">{move || crate::i18n::t("Start a conversation")}</h3><p class="mt-2 text-sm text-white/60">{move ||if is_group(){crate::i18n::t("Only members of this group can access this conversation.")}else{crate::i18n::t("Only you and your friend can access this conversation.")}}</p></div></Show>
             <Show when=move ||older.get().is_none() && !messages.with(Vec::is_empty)>
                 <div class="conversation-start">
                     <Show when=is_group fallback=move ||view!{<crate::avatar::Avatar class="size-16 text-2xl" name=Signal::derive(move ||friend.get().map(|f|f.person.display_name).unwrap_or_default()) avatar_id=Signal::derive(move ||friend.get().and_then(|f|f.person.avatar_id))/>}>
@@ -1299,7 +1461,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                     <p>{move ||if is_group(){if group.with(|g|g.as_ref().is_some_and(|g|g.name.trim().is_empty())){thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your group with {}.", group_title())}else{thiscord_frontend::localized_format!(crate::i18n::language(), "Welcome to {}. This is the beginning of the group.", group_title())}}else{thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your private conversation with {}.", friend.get().map(|f|f.person.display_name).unwrap_or_default())}}</p>
                 </div>
             </Show>
-            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().map(|m|(language,m.clone())).collect::<Vec<_>>())} key=|(language,m)|(*language,m.id) children=move |(_,m)|view!{<DirectRow direct composer message=m people=people.into()/>}/></ol>
+            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().map(|row|(language,row.clone())).collect::<Vec<_>>())} key=|(language,row)|(*language,row.id) children=move |(_,row)|view!{<DirectRow direct composer row people=people.into()/>}/></ol>
             <PendingRows room/>
         </div>
         <ComposerBox room composer typing hidden=search.active
@@ -1311,7 +1473,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
 fn DirectRow(
     direct: Direct,
     composer: Composer,
-    message: DirectMessage,
+    row: DirectEntry,
     people: Signal<
         std::collections::HashMap<
             thiscord_shared::AccountId,
@@ -1319,49 +1481,28 @@ fn DirectRow(
         >,
     >,
 ) -> impl IntoView {
-    if let Some(system) = message.system.clone() {
-        return system_row(&message, &system).into_any();
+    if let Some(system) = row.with_untracked(|m| m.system.clone()) {
+        return row.with_untracked(|m| system_row(m, &system).into_any());
     }
-    let Direct {
-        thread,
-        id,
-        messages,
-        ..
-    } = direct;
+    let Direct { thread, id, .. } = direct;
     let ui = thread.ui;
-    let message_id = message.id;
-    let initial = StoredValue::new(message);
-    let message = Memo::new(move |_| {
-        messages
-            .with(|rows| rows.iter().find(|m| m.id == message_id).cloned())
-            .unwrap_or_else(|| initial.get_value())
-    });
+    let DirectEntry {
+        id: message_id,
+        message,
+        follows,
+    } = row;
+    let message = RwSignal::from(message);
+    let near = RwSignal::new(false);
+    let created_at = message.with_untracked(|m| m.created_at);
     let own = ui
         .account
         .get_untracked()
-        .is_some_and(|a| a.id == initial.with_value(|m| m.author_id));
+        .is_some_and(|a| message.with_untracked(|m| m.author_id == a.id));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
     let divider = Memo::new(move |_| direct.first_unread.get() == Some(message_id));
-    let grouped = Memo::new(move |_| {
-        !divider.get()
-            && messages
-                .with(|rows| {
-                    let index = rows.iter().position(|m| m.id == message_id)?;
-                    let previous = rows.get(index.checked_sub(1)?)?;
-                    if previous.system.is_some() {
-                        return Some(false);
-                    }
-                    let current = &rows[index];
-                    Some(thiscord_frontend::chat_history::groups_with(
-                        Some(previous.author_id),
-                        previous.created_at,
-                        Some(current.author_id),
-                        current.created_at,
-                    ))
-                })
-                .unwrap_or(false)
-    });
+    let grouped = Memo::new(move |_| follows.get() && !divider.get());
+    let actions = Memo::new(move |_| near.get() && message.with(|m| !m.deleted));
     let name = Signal::derive(move || {
         if own {
             ui.account
@@ -1421,17 +1562,20 @@ fn DirectRow(
     view! {
         <MessageFrame id=message_id divider grouped name color={None::<String>} avatar
             author=Signal::derive(move || Some(message.with(|m| m.author_id.to_string())))
-            created_at=initial.with_value(|m| m.created_at)
-            mentioned=false
+            created_at mentioned=false rows=direct.rows near
             highlighted=Signal::derive(move || direct.highlight.get() == Some(message_id))
             editing=Signal::derive(move || composer.editing.get() == Some(message_id))>
             <MessageText thread id=message_id
                 content=Signal::derive(move || message.with(|m| m.content.clone()))
                 deleted=Signal::derive(move || message.with(|m| m.deleted))
-                edited_at=Signal::derive(move || message.with(|m| m.edited_at))
-                created_at=initial.with_value(|m| m.created_at)/>
-            <Show when=move ||!message.with(|m| m.deleted)>
-                <Attachments thread message=message_id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
+                edited_at=Signal::derive(move || message.with(|m| m.edited_at)) created_at/>
+            // A message never gains attachments later.
+            {message.with_untracked(|m| !m.attachments.is_empty()).then(|| view! {
+                <Show when=move || message.with(|m| !m.deleted)>
+                    <Attachments thread message=message_id attachments=Signal::derive(move || message.with(|m| m.attachments.clone()))/>
+                </Show>
+            })}
+            {move || actions.get().then(|| view! {
                 <div class="direct-actions" role="group" aria-label=crate::i18n::fixed("Message actions")><Show when=move ||own><button type="button" class="icon-button" aria-label=crate::i18n::fixed("Edit message") data-tip=crate::i18n::fixed("Edit") disabled=move ||busy.get() on:click=move |_| {
                     let (revision, content) = message.with_untracked(|m| (m.revision, m.content.clone()));
                     composer.begin_edit(message_id, revision, content);
@@ -1440,8 +1584,10 @@ fn DirectRow(
                     super::dialog::confirm(ui,super::dialog::Confirmation::new(crate::i18n::t("Delete this message?"),if ui.friends.group(id).is_some(){crate::i18n::t("The message and its attachments are deleted for everyone in the group. This cannot be undone.")}else{crate::i18n::t("The private message and its attachments are deleted for both of you. This cannot be undone.")},crate::i18n::t("Delete"),super::dialog::Action::tracked(delete,busy,error)));
                 }><Icon kind=Glyph::Trash/></button></Show>
                 <Show when=move ||!own><super::safety::ReportButton ui icon=true target=thiscord_shared::safety::ReportTarget::DirectMessage {conversation_id:id,message_id}/></Show></div>
-            </Show>
-            <p role="alert" class="text-xs text-red-200">{move ||crate::i18n::message(error.get())}</p>
+            })}
+            {move || (!error.with(String::is_empty)).then(|| view! {
+                <p role="alert" class="text-xs text-red-200">{move ||crate::i18n::message(error.get())}</p>
+            })}
         </MessageFrame>
     }.into_any()
 }

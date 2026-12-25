@@ -323,6 +323,9 @@ fn Row(
     }
 }
 
+/// Rows added at a time: more than a tall window shows.
+const FIRST_ROWS: usize = 40;
+
 #[component]
 fn Group(
     ui: Ui,
@@ -330,6 +333,8 @@ fn Group(
     title: Signal<String>,
     heading: String,
     members: Memo<Vec<GuildMember>>,
+    /// Rows of this group that exist yet (see `Panel`).
+    shown: Memo<usize>,
     roving: super::keyboard::Roving<thiscord_shared::AccountId>,
 ) -> impl IntoView {
     view! {
@@ -339,7 +344,7 @@ fn Group(
                     {move || format!("{} — {}", title.get(), members.with(Vec::len))}
                 </h3>
                 <ul role="list" class="space-y-0.5">
-                    <For each=move || members.get() key=row_key
+                    <For each=move || members.with(|m| m[..shown.get().min(m.len())].to_vec()) key=row_key
                         children=move |member| view! {<Row ui guild member roving/>}/>
                 </ul>
             </section>
@@ -405,6 +410,22 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
         },
         || None,
     );
+    // A few hundred rows would hold up the conversation that opens with them, so
+    // the list grows by a screenful per frame until it is complete.
+    let budget = RwSignal::new(FIRST_ROWS);
+    Effect::new(move |_| {
+        let target = list.with(Vec::len);
+        if budget.get() < target {
+            request_animation_frame(move || {
+                set_timeout(
+                    move || {
+                        budget.try_update(|rows| *rows += FIRST_ROWS);
+                    },
+                    std::time::Duration::ZERO,
+                );
+            });
+        }
+    });
     // Opening the drawer moves focus into it; closing returns focus to the toggle.
     let close_button = NodeRef::<leptos::html::Button>::new();
     Effect::new(move |_| {
@@ -456,12 +477,19 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
                         let find = find.clone();
                         Memo::new(move |_| groups.with(|g| find(g).map(|i| g[i].1.clone()).unwrap_or_default()))
                     };
+                    let shown = {
+                        let find = find.clone();
+                        Memo::new(move |_| groups.with(|g| {
+                            let before: usize = find(g).map_or(0, |i| g[..i].iter().map(|(_, m)| m.len()).sum());
+                            budget.get().saturating_sub(before)
+                        }))
+                    };
                     let title = Signal::derive(move || groups.with(|g| match find(g).map(|i| &g[i].0) {
                         Some(Section::Role(role)) => role.name.clone(),
                         Some(Section::Online) => crate::i18n::t("Online").to_owned(),
                         _ => crate::i18n::t("Offline").to_owned(),
                     }));
-                    view! {<Group ui guild title heading=format!("member-group-{key}") members roving/>}
+                    view! {<Group ui guild title heading=format!("member-group-{key}") members shown roving/>}
                 }/>
             </div>
         </aside>

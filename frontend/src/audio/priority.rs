@@ -1,15 +1,17 @@
-//! Scheduling class for the audio worker. It runs DSP, codecs and playback
-//! refills against device deadlines, so ordinary priority lets a busy game or
-//! WebView delay it into capture overflows and playback starvation.
+//! Scheduling class for the threads call audio passes through between the device
+//! callbacks and the network: the audio worker, which runs DSP, codecs and playback
+//! refills against device deadlines, and the call threads of `media_runtime`, which
+//! send and receive its packets. At ordinary priority a busy game or WebView delays
+//! them into capture overflows, late packets and playback starvation.
 //!
 //! This is deliberately not a realtime class: the worker also opens devices and
 //! prepares models. Windows MMCSS "Audio" and macOS user-interactive QoS both
 //! leave the system responsive if the thread overruns. Linux needs rtkit over
-//! D-Bus for an unprivileged boost, which is not a dependency, so the worker
-//! keeps its default policy there.
+//! D-Bus for an unprivileged boost, which is not a dependency, so they
+//! keep their default policy there.
 
 /// Applies once to the calling thread for its lifetime.
-pub(super) fn promote_worker() -> Result<&'static str, String> {
+pub(super) fn promote() -> Result<&'static str, String> {
     #[cfg(target_os = "windows")]
     {
         let mut task = 0u32;

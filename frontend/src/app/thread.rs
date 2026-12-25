@@ -8,10 +8,11 @@ use crate::app::{
     Draft, Ui,
     friends::Direct,
     icons::{Glyph, Icon},
+    message_content::{Markup, markup},
     wake::set_changed,
 };
 use leptos::{either::Either, prelude::*};
-use std::cell::Cell;
+use std::{cell::Cell, collections::HashMap};
 use thiscord_frontend::attachments::{Length, PendingSend as Pending, can_send, length};
 use thiscord_shared::{
     AttachmentId, ChannelId, ClientMessageId, GuildId, MessageId, Timestamp,
@@ -20,6 +21,7 @@ use thiscord_shared::{
     ids::ConversationId,
     permissions::Permission,
 };
+use wasm_bindgen::{JsCast, closure::Closure};
 
 /// Unresolved sends per conversation; the draft stays when the limit is hit.
 pub(super) const PENDING_LIMIT: usize = 20;
@@ -122,7 +124,6 @@ fn mouse_recent() -> bool {
 /// Whether focus may move to the composer without taking it from something
 /// that is using the keyboard: a field, a dialog, a menu or another widget.
 fn focus_free(target: Option<web_sys::EventTarget>) -> bool {
-    use wasm_bindgen::JsCast;
     if crate::app::audio::editable(target.clone()) || crate::app::dialog::modal_open() {
         return false;
     }
@@ -329,10 +330,12 @@ impl Room {
                 })
             }
             Self::Direct(direct) => direct.messages.with_untracked(|rows| {
-                rows.iter()
-                    .rev()
-                    .find(|m| m.author_id == me && !m.deleted && m.system.is_none())
-                    .map(|m| (m.id, m.revision, m.content.clone()))
+                rows.iter().rev().find_map(|row| {
+                    row.with_untracked(|m| {
+                        (m.author_id == me && !m.deleted && m.system.is_none())
+                            .then(|| (m.id, m.revision, m.content.clone()))
+                    })
+                })
             }),
         }
     }
@@ -347,8 +350,8 @@ impl Room {
             }),
             Self::Direct(direct) => direct.messages.with(|rows| {
                 rows.iter()
-                    .find(|m| m.id == id)
-                    .map(|m| (m.attachments.len(), m.deleted))
+                    .find(|row| row.id == id)
+                    .map(|row| row.with(|m| (m.attachments.len(), m.deleted)))
             }),
         }
     }
@@ -362,7 +365,7 @@ impl Room {
                 .with_untracked(|m| m.get(id).map(|m| m.with_untracked(|m| m.revision))),
             Self::Direct(direct) => direct
                 .messages
-                .with_untracked(|rows| rows.iter().any(|m| m.id == id))
+                .with_untracked(|rows| rows.iter().any(|row| row.id == id))
                 .then_some(started),
         }
     }
@@ -991,7 +994,7 @@ pub(in crate::app) fn PendingRows(
                     let failed = move || pending.with(|p| p.as_ref().is_some_and(|p| p.failed));
                     view! {
                         <li class="whitespace-pre-wrap break-words text-white/60">
-                            <div>{move || pending.with(|p| crate::app::message_content::render(p.as_ref().map(|p| p.content.as_str()).unwrap_or_default(), thread.ui, thread.target.guild()))}</div>
+                            <div use:markup=Markup::new(Signal::derive(move || pending.with(|p| p.as_ref().map(|p| p.content.clone()).unwrap_or_default())), thread.ui, thread.target.guild())></div>
                             <p class="text-xs">{move || pending.with(|p| p.as_ref().map(|p| p.filenames.join(", ")).unwrap_or_default())}</p>
                             {move || if failed() { crate::i18n::t("Failed to send") } else { crate::i18n::t("Sending…") }}
                             <Show when=failed>
@@ -1008,11 +1011,114 @@ pub(in crate::app) fn PendingRows(
     }
 }
 
-/// Lets the channel list track the row it renders (see `Row::near`).
-fn watch_row(row: web_sys::Element, chat: Option<Chat>) {
-    if let Some(chat) = chat {
-        chat.watch_row(&row);
+type RowObserver = (
+    web_sys::IntersectionObserver,
+    Closure<dyn FnMut(js_sys::Array)>,
+);
+#[derive(Default)]
+struct WatchedRows {
+    observer: Option<RowObserver>,
+    near: HashMap<MessageId, RwSignal<bool>>,
+    /// A row that scrolled away while one of its buttons was in use.
+    in_use: Option<MessageId>,
+}
+
+/// Tells the rows of one message list whether they are near its visible part.
+/// Rows further away have no action buttons; half a screen of margin keeps the
+/// rows that Tab, Shift+Tab or a screen reader reaches next complete.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct RowWatch {
+    list: NodeRef<leptos::html::Div>,
+    rows: StoredValue<WatchedRows, LocalStorage>,
+}
+impl RowWatch {
+    pub(in crate::app) fn new(list: NodeRef<leptos::html::Div>) -> Self {
+        let rows = StoredValue::new_local(WatchedRows::default());
+        on_cleanup(move || {
+            if let Some((observer, _)) = rows.try_update_value(|r| r.observer.take()).flatten() {
+                observer.disconnect();
+            }
+        });
+        Self { list, rows }
     }
+    fn add(self, element: &web_sys::Element, id: MessageId, near: RwSignal<bool>) {
+        self.rows.update_value(|rows| {
+            if rows.observer.is_none() {
+                rows.observer = self.observe();
+            }
+            if let Some((observer, _)) = &rows.observer {
+                observer.observe(element);
+            }
+            rows.near.insert(id, near);
+        });
+        on_cleanup(move || {
+            self.rows.try_update_value(|rows| {
+                // The same message may have a new row already.
+                if rows.near.get(&id) == Some(&near) {
+                    rows.near.remove(&id);
+                }
+            });
+        });
+    }
+    fn observe(self) -> Option<RowObserver> {
+        let changed = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            let focused = document().active_element();
+            for entry in entries.iter() {
+                let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
+                let (row, near) = (entry.target(), entry.is_intersecting());
+                if let Some(id) = message_id(&row)
+                    && row.is_connected()
+                {
+                    // Buttons in use keep their focus when their row scrolls away.
+                    let in_use = !near && focused.as_ref().is_some_and(|f| row.contains(Some(f)));
+                    self.show(id, near, in_use);
+                }
+            }
+        });
+        let options = web_sys::IntersectionObserverInit::new();
+        options.set_root(self.list.get_untracked().as_ref().map(AsRef::as_ref));
+        options.set_root_margin("50% 0px");
+        web_sys::IntersectionObserver::new_with_options(changed.as_ref().unchecked_ref(), &options)
+            .ok()
+            .map(|observer| (observer, changed))
+    }
+    fn show(self, id: MessageId, near: bool, in_use: bool) {
+        let state = self.rows.try_update_value(|rows| {
+            if in_use {
+                rows.in_use = Some(id);
+                return None;
+            }
+            if rows.in_use == Some(id) {
+                rows.in_use = None;
+            }
+            rows.near.get(&id).copied()
+        });
+        if let Some(state) = state.flatten()
+            && state.try_get_untracked() == Some(!near)
+        {
+            state.set(near);
+        }
+    }
+    /// For the list's `focusout`: a far row whose buttons were kept for their
+    /// focus loses them once focus moves on.
+    pub(in crate::app) fn focus_left(self, event: &web_sys::FocusEvent) {
+        let next = event
+            .related_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| e.closest("li[data-message-id]").ok().flatten())
+            .and_then(|row| message_id(&row));
+        if let Some(id) = self.rows.with_value(|rows| rows.in_use)
+            && next != Some(id)
+        {
+            self.show(id, false, false);
+        }
+    }
+}
+fn message_id(row: &web_sys::Element) -> Option<MessageId> {
+    row.get_attribute("data-message-id")?.parse().ok()
+}
+fn watch_row(row: web_sys::Element, (rows, id, near): (RowWatch, MessageId, RwSignal<bool>)) {
+    rows.add(&row, id, near);
 }
 
 /// Avatar, author, time and grouping around one message's content. Up to
@@ -1035,7 +1141,9 @@ pub(in crate::app) fn MessageFrame(
     #[prop(into)] mentioned: Signal<bool>,
     #[prop(into)] highlighted: Signal<bool>,
     #[prop(into)] editing: Signal<bool>,
-    #[prop(optional, into)] watch: Option<Chat>,
+    rows: RowWatch,
+    /// Set by `rows`: close enough to the visible list to need its buttons.
+    near: RwSignal<bool>,
     children: Children,
 ) -> impl IntoView {
     let stamp = created_at.to_rfc3339();
@@ -1049,7 +1157,7 @@ pub(in crate::app) fn MessageFrame(
         move || {
             if grouped.get() {
                 Either::Left(view! {
-                    <time class="message-hover-time" datetime=stamp.clone() title=full_time.clone()>{untrack(|| crate::i18n::clock(created_at))}</time>
+                    <time class="message-hover-time" datetime=stamp.clone() title=full_time.clone() prop:textContent=untrack(|| crate::i18n::clock(created_at))></time>
                 })
             } else {
                 Either::Right(view! {
@@ -1063,8 +1171,8 @@ pub(in crate::app) fn MessageFrame(
     let header = move || {
         (!grouped.get()).then(|| view! {
             <div class="flex flex-wrap items-baseline gap-x-2">
-                <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get()>{name}</button>
-                <time class="message-time" datetime=stamp.clone() title=full_time.clone()>{untrack(|| crate::i18n::message_time(created_at))}</time>
+                <button class="message-author" aria-haspopup="menu" data-context-user=author data-context-name=name style:color=move || color.get() prop:textContent=name></button>
+                <time class="message-time" datetime=stamp.clone() title=full_time.clone() prop:textContent=untrack(|| crate::i18n::message_time(created_at))></time>
             </div>
         })
     };
@@ -1082,7 +1190,7 @@ pub(in crate::app) fn MessageFrame(
         class
     };
     view! {
-        <li use:watch_row=watch class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
+        <li use:watch_row=(rows, id, near) class=move || if grouped.get() { "message-row message-grouped" } else { "message-row" } data-message-id=id.to_string()>
             {move || divider.get().then(|| view! {
                 <div class="unread-divider" role="separator"><span>{crate::i18n::fixed("New messages")}</span></div>
             })}
@@ -1107,18 +1215,21 @@ pub(in crate::app) fn MessageText(
     #[prop(into)] edited_at: Signal<Option<Timestamp>>,
     created_at: Timestamp,
 ) -> impl IntoView {
-    let edited = move || edited_at.with(Option::is_some) && !deleted.get();
-    // `None` once deleted. Reactions and pins also update the message; they must
-    // not render the text again, which would hide revealed spoilers.
-    let text = Memo::new(move |_| (!deleted.get()).then(|| content.get()));
+    let edited = Memo::new(move |_| edited_at.with(Option::is_some) && !deleted.get());
+    // Reactions and pins also update the message; they must not render the text
+    // again, which would hide revealed spoilers.
+    let text = Memo::new(move |_| {
+        if deleted.get() {
+            crate::i18n::fixed("Message deleted").to_owned()
+        } else {
+            content.get()
+        }
+    });
     view! {
-        <div class="message-text whitespace-pre-wrap break-words">
-            {move || text.with(|text| crate::app::message_content::render(
-                text.as_deref().unwrap_or_else(|| crate::i18n::fixed("Message deleted")),
-                thread.ui,
-                thread.target.guild(),
-            ))}
-            <Show when=edited><crate::app::edit_history::Edited ui=thread.ui scope=thread.target.edit_scope() message=id edited_at created_at content/></Show>
+        <div class="message-text whitespace-pre-wrap break-words" use:markup=Markup::new(text, thread.ui, thread.target.guild())>
+            {move || edited.get().then(|| view! {
+                <crate::app::edit_history::Edited ui=thread.ui scope=thread.target.edit_scope() message=id edited_at created_at content/>
+            })}
         </div>
     }
 }

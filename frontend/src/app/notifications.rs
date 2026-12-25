@@ -688,6 +688,17 @@ pub(super) fn Host(ui: Ui) -> impl IntoView {
                     {
                         ui.notifications.generation.set(Some(generation));
                     }
+                    // Browsers connect to one host one socket at a time: at launch the
+                    // conversation on screen goes first.
+                    for _ in 0..20 {
+                        if ui.friends.connected.get_untracked()
+                            || ui.socket_status.get_untracked()
+                                == super::chat::ConnectionStatus::Connected
+                        {
+                            break;
+                        }
+                        gloo_timers::future::TimeoutFuture::new(100).await;
+                    }
                     let mut seen = std::collections::VecDeque::<String>::new();
                     let mut delay = 1000;
                     loop {

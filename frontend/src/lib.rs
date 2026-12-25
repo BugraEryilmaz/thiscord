@@ -32,6 +32,7 @@ pub mod notification_queue;
 pub mod notification_sound;
 pub mod outbox;
 pub mod recall;
+pub mod recent;
 pub mod rich_chat;
 pub mod safety;
 #[cfg(all(not(target_arch = "wasm32"), feature = "screen-share"))]

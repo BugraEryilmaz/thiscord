@@ -89,45 +89,86 @@ async fn read(ui: Ui, command: PermissionRequest) -> Result<PermissionResponse, 
     }
 }
 
-/// The launch's request for the server it will reopen.
+type Answer = Result<PermissionResponse, String>;
+/// A read sent ahead of the moment its answer is needed.
 struct Early {
-    guild: GuildId,
     token: Option<String>,
     /// `Date.now()` when it was sent.
     at: f64,
-    answer: futures_util::future::Shared<
-        futures_util::future::LocalBoxFuture<'static, Result<PermissionResponse, String>>,
-    >,
+    answer: futures_util::future::Shared<futures_util::future::LocalBoxFuture<'static, Answer>>,
+}
+impl Early {
+    fn send(
+        token: Option<String>,
+        answer: impl std::future::Future<Output = Answer> + 'static,
+    ) -> Self {
+        use futures_util::FutureExt;
+        let answer = answer.boxed_local().shared();
+        let sent = answer.clone();
+        leptos::task::spawn_local(async move {
+            let _ = sent.await;
+        });
+        Self {
+            token,
+            at: js_sys::Date::now(),
+            answer,
+        }
+    }
+    /// Its answer, if it is recent, belongs to this session and succeeded.
+    async fn answer(self, ui: Ui) -> Option<PermissionResponse> {
+        if self.token != ui.token.get_untracked() || js_sys::Date::now() - self.at >= 10_000.0 {
+            return None;
+        }
+        self.answer.await.ok()
+    }
 }
 thread_local! {
-    static EARLY: std::cell::RefCell<Option<Early>> = const { std::cell::RefCell::new(None) };
+    static EARLY_LIST: std::cell::RefCell<Option<Early>> = const { std::cell::RefCell::new(None) };
+    static EARLY_HOME: std::cell::RefCell<Option<(GuildId, Early)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Web client: sends what a signed-in launch needs together with the check of
+/// its session, instead of after it. The browser attaches the same cookie to
+/// all of them, and nothing is shown before the session is confirmed.
+pub(super) fn launch(account: thiscord_shared::AccountId) {
+    let ask = |command| async move {
+        crate::account_client::api_request(&permissions_path(), &command, None).await
+    };
+    // What the session's token will be (see `restore_cookie_session`).
+    let token = Some(String::new());
+    EARLY_LIST.set(Some(Early::send(
+        token.clone(),
+        ask(PermissionRequest::ListGuilds {}),
+    )));
+    if let Some(id) = super::recall::last_server(account) {
+        let home = Early::send(token, ask(PermissionRequest::ViewGuild { guild_id: id }));
+        EARLY_HOME.set(Some((id, home)));
+    }
+    super::chat::open_early();
+}
+/// The session turned out to be missing or another account's.
+pub(super) fn discard_launch() {
+    EARLY_LIST.take();
+    EARLY_HOME.take();
+    super::chat::discard_early();
 }
 
 /// Asks for the server a launch will reopen while the server list is still on
 /// its way: one round trip less until the first messages.
 fn prefetch(ui: Ui, id: GuildId) {
-    use futures_util::FutureExt;
-    let answer = read(ui, PermissionRequest::ViewGuild { guild_id: id })
-        .boxed_local()
-        .shared();
-    EARLY.set(Some(Early {
-        guild: id,
-        token: ui.token.get_untracked(),
-        at: js_sys::Date::now(),
-        answer: answer.clone(),
-    }));
-    leptos::task::spawn_local(async move {
-        let _ = answer.await;
-    });
+    let asked = EARLY_HOME.with_borrow(|early| early.as_ref().is_some_and(|(at, _)| *at == id));
+    if !asked {
+        let answer = read(ui, PermissionRequest::ViewGuild { guild_id: id });
+        let home = Early::send(ui.token.get_untracked(), answer);
+        EARLY_HOME.set(Some((id, home)));
+    }
 }
 
-/// `ViewGuild`, or the answer [`prefetch`] asked for moments ago.
-async fn view(ui: Ui, id: GuildId) -> Result<PermissionResponse, String> {
-    if let Some(early) = EARLY.take()
-        && early.guild == id
-        && early.token == ui.token.get_untracked()
-        && js_sys::Date::now() - early.at < 10_000.0
-        && let Ok(home) = early.answer.await
+/// `ViewGuild`, or the answer asked for moments ago.
+async fn view(ui: Ui, id: GuildId) -> Answer {
+    if let Some((guild, early)) = EARLY_HOME.take()
+        && guild == id
+        && let Some(home) = early.answer(ui).await
     {
         return Ok(home);
     }
@@ -145,7 +186,14 @@ pub(super) async fn refresh(ui: Ui) {
     let generation = ui.server_refresh.get_untracked();
     let active =
         || ui.token.get_untracked() == token && ui.server_refresh.get_untracked() == generation;
-    let result = read(ui, PermissionRequest::ListGuilds {}).await;
+    let early = match EARLY_LIST.take() {
+        Some(early) => early.answer(ui).await,
+        None => None,
+    };
+    let result = match early {
+        Some(list) => Ok(list),
+        None => read(ui, PermissionRequest::ListGuilds {}).await,
+    };
     if !active() {
         return;
     }

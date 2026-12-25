@@ -63,9 +63,10 @@ pub struct ChatOutbox<S> {
     budget: Budget,
 }
 impl<S: Copy + PartialEq> ChatOutbox<S> {
-    pub fn new(now: f64) -> Self {
+    /// `initial` is what the server assumes before the first frame: nothing open.
+    pub fn new(now: f64, initial: S) -> Self {
         Self {
-            sent: None,
+            sent: Some(initial),
             wanted: None,
             pinged: now,
             typed: f64::NEG_INFINITY,
@@ -82,14 +83,8 @@ impl<S: Copy + PartialEq> ChatOutbox<S> {
                 now
             }
         };
-        let subscribe = (self.sent != Some(wanted)).then(|| {
-            // The first subscription of a socket is never held back.
-            if leaving && self.sent.is_some() {
-                since + LEAVE_MS
-            } else {
-                now
-            }
-        });
+        let due = if leaving { since + LEAVE_MS } else { now };
+        let subscribe = (self.sent != Some(wanted)).then_some(due);
         let typing = (typing && subscribe.is_none()).then_some(self.typed + TYPING_MS);
         let mut wait = self.pinged + PING_MS - now;
         for (due, frame) in [
@@ -140,9 +135,10 @@ pub struct FriendsOutbox<S> {
     budget: Budget,
 }
 impl<S: PartialEq> FriendsOutbox<S> {
-    pub fn new(now: f64) -> Self {
+    /// `initial` is what the server assumes before the first frame: nothing open.
+    pub fn new(now: f64, initial: S) -> Self {
         Self {
-            sent: None,
+            sent: Some(initial),
             typing: false,
             typed: now,
             pinged: now,
@@ -228,7 +224,7 @@ mod tests {
 
     #[test]
     fn an_idle_minute_wakes_only_for_heartbeats() {
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, wakeups) = run(&mut outbox, 60_000.0, &[], |_| (1, false), |_| false);
         assert_eq!(frames[0], (0.0, ChatFrame::Subscribe));
         assert_eq!(
@@ -242,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_new_channel_is_requested_the_moment_it_opens() {
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
             &mut outbox,
             2_000.0,
@@ -259,7 +255,7 @@ mod tests {
     #[test]
     fn switching_servers_skips_the_empty_state_but_leaving_is_sent() {
         // Server 1, nothing for 80 ms, then server 2.
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
             &mut outbox,
             3_000.0,
@@ -275,8 +271,12 @@ mod tests {
             frames,
             [(0.0, ChatFrame::Subscribe), (1_080.0, ChatFrame::Subscribe)]
         );
+        // A socket that starts with no server open has nothing to say.
+        let mut outbox = ChatOutbox::new(0.0, 0);
+        let (frames, _) = run(&mut outbox, 9_000.0, &[], |_| (0, true), |_| false);
+        assert_eq!(frames, []);
         // Going home and staying there does unsubscribe.
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
             &mut outbox,
             3_000.0,
@@ -291,7 +291,7 @@ mod tests {
     fn rapid_switching_stays_under_the_server_frame_limit() {
         // A new channel every 50 ms for 30 s: far beyond the server's limit.
         let wakes: Vec<f64> = (0..600).map(|i| f64::from(i) * 50.0).collect();
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
             &mut outbox,
             45_000.0,
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn typing_is_immediate_then_once_per_second_and_heartbeats_continue() {
         let wakes: Vec<f64> = (0..250).map(|i| f64::from(i) * 100.0).collect();
-        let mut outbox = ChatOutbox::new(0.0);
+        let mut outbox = ChatOutbox::new(0.0, 0);
         let (frames, _) = run(
             &mut outbox,
             25_000.0,
@@ -339,7 +339,10 @@ mod tests {
 
     #[test]
     fn friends_select_typing_and_activity_follow_their_deadlines() {
-        let mut outbox = FriendsOutbox::new(0.0);
+        // The list alone needs no request, a conversation open at launch does.
+        let mut outbox = FriendsOutbox::new(0.0, 1);
+        assert_eq!(outbox.next(0.0, 1, 0.0, false), Step::Wait(PING_MS));
+        let mut outbox = FriendsOutbox::new(0.0, 0);
         assert_eq!(
             outbox.next(0.0, 1, 0.0, true),
             Step::Send(FriendsFrame::Select)

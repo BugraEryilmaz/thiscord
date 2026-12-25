@@ -29,7 +29,9 @@ After sign-in or a restored session, the app reopens where the account last was
 on this device: the last server (at its remembered channel), the last direct or
 group conversation, or Home. The server is reopened once the session's server
 list has loaded and only if it is still listed (its `ViewGuild` request leaves
-together with the list's, to save a round trip); a conversation waits for the
+together with the list's, to save a round trip, and by the web client already with the
+check of its session: `thiscord.last-account.v1` holds the account ID that was signed
+in last until it signs out); a conversation waits for the
 friends snapshot and reopens only while that friend or group is still listed.
 Anything else, or a `ViewGuild` refusal, falls back to Home without an error.
 A pending invite link and anything that navigates before the lists load (your

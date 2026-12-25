@@ -15,16 +15,10 @@ pub fn before_including(at: Timestamp, id: MessageId) -> Option<PageCursor> {
     Some(PageCursor::new(at, format!("{next:032x}").parse().ok()?))
 }
 
-pub fn preserve_revisions(incoming: &mut [DirectMessage], current: &[DirectMessage]) {
-    for message in incoming {
-        if let Some(newer) = current.iter().find(|old| {
-            old.id == message.id
-                && old.conversation_id == message.conversation_id
-                && old.revision > message.revision
-        }) {
-            *message = newer.clone();
-        }
-    }
+/// Whether `incoming` replaces the shown `current` version of the same message:
+/// an answer that arrives late never undoes an edit or deletion.
+pub fn replaces(incoming: &DirectMessage, current: &DirectMessage) -> bool {
+    incoming.revision >= current.revision && incoming != current
 }
 
 /// The last history received on one friends socket, keyed by selection and page.
@@ -145,26 +139,20 @@ mod tests {
         let mut edited = original.clone();
         edited.revision = 2;
         edited.content = "edited".into();
-        let mut late = vec![original.clone()];
-        preserve_revisions(&mut late, &[edited.clone()]);
-        assert_eq!(late[0].content, "edited");
         let mut deleted = edited.clone();
         deleted.revision = 3;
         deleted.deleted = true;
         deleted.content.clear();
-        preserve_revisions(&mut late, &[deleted.clone()]);
-        assert!(late[0].deleted);
-        assert!(late[0].content.is_empty());
-        // A newer authoritative page still advances the row.
-        let mut fresh = vec![deleted];
-        preserve_revisions(&mut fresh, &[edited]);
-        assert_eq!(fresh[0].revision, 3);
-        // Page composition is unchanged; only overlapping revisions are merged.
-        let mut another = original.clone();
-        another.id = thiscord_shared::MessageId::from_uuid(another.client_id.as_uuid());
-        let mut page = vec![another];
-        preserve_revisions(&mut page, &[original]);
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].revision, 1);
+        // Only newer versions advance a row; the same one is no change.
+        let versions = [&original, &edited, &deleted];
+        for (i, incoming) in versions.iter().enumerate() {
+            for (j, current) in versions.iter().enumerate() {
+                assert_eq!(replaces(incoming, current), i > j);
+            }
+        }
+        // A profile change can alter a message without a new revision.
+        let mut same_revision = deleted.clone();
+        same_revision.edited_at = Some(original.created_at);
+        assert!(replaces(&same_revision, &deleted));
     }
 }

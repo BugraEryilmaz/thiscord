@@ -3,7 +3,7 @@
 Measurement tooling, not application code: page hooks are injected through the
 DevTools protocol. Start scripts/client-bench-backend.sh first (docs/client-performance.md).
 
-  python scripts/client-bench.py http://localhost:3910                  # everything, about a minute
+  python scripts/client-bench.py http://localhost:3910                  # everything, about three minutes
   python scripts/client-bench.py http://localhost:3910 --groups live    # one group
   python scripts/client-bench.py http://localhost:3910 --out DIR        # also keep JSON and screenshots
   python scripts/client-bench.py --table DIR [DIR...]                   # compare saved runs
@@ -12,29 +12,40 @@ Groups run in parallel, each in its own headless browser and, when it writes, on
 its own backend. Exits 1 when a check fails or a metric is over its budget.
 Needs Chrome/Chromium (CHROME overrides the path) and `pip install websocket-client`.
 """
-import argparse, base64, glob, json, os, shutil, socket, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, asyncio, base64, contextlib, glob, json, math, os, shutil, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.parse, urllib.request, uuid, wave
 
 PASSWORD = "hill-climb-password-1"
 # group -> port offset. Groups that run together have their own backend and database.
-GROUPS = {"load": 0, "switch": 0, "home": 1, "history": 2, "live": 1, "idle": 2, "checks": 3}
-# Run in two waves: more browsers at once would measure each other.
-WAVES = (("load", "live", "idle", "checks"), ("switch", "home", "history"))
+GROUPS = {"load": 0, "slow": 2, "switch": 0, "home": 1, "history": 2, "live": 1, "idle": 2, "checks": 3, "voice": 0}
+# Run in waves: more browsers at once would measure each other, and voice loads the processor.
+WAVES = (("load",), ("live", "idle", "checks"), ("switch", "home", "history"), ("slow",), ("voice",))
 
 # Upper bounds. Counts are properties of the client and hold on any machine. Times
 # are two to three times what the reference PC measures (docs/client-performance.md).
 BUDGETS = {
     "load.cold.kilobytes": 2700, "load.warm.kilobytes": 40, "load.warm.asset_requests": 5,
     "load.cold.painted_ms": 700, "load.warm.painted_ms": 350,
-    "load.slow_cold.painted_ms": 4500, "load.slow_warm.painted_ms": 2500,
-    "channel_switch.p50_ms": 100, "channel_switch.task_ms": 100, "channel_switch.request_ms": 8,
-    "server_switch.p50_ms": 130, "conversation_switch.p50_ms": 100, "older_page.p50_ms": 150,
-    "rows_500.dom_nodes": 45000, "rows_500.listeners": 2800, "rows_500.wasm_mb": 42,
+    "load.warm.socket_kilobytes": 150,
+    "slow.cold.first_paint_ms": 900, "slow.cold.painted_ms": 4500, "slow.warm.first_paint_ms": 500, "slow.warm.painted_ms": 2500,
+    "slow.channel_return.p95_ms": 100,
+    "channel_switch.p50_ms": 100, "channel_switch.p95_ms": 160, "channel_switch.task_ms": 100, "channel_switch.request_ms": 8,
+    "channel_return.p50_ms": 60, "channel_return.p95_ms": 100, "conversation_return.p95_ms": 100,
+    "server_switch.p50_ms": 130, "server_switch.p95_ms": 200, "conversation_switch.p50_ms": 100, "conversation_switch.p95_ms": 160,
+    "older_page.p50_ms": 150, "older_page.p95_ms": 220,
+    "rows_500.dom_nodes": 38000, "rows_500.listeners": 2800, "rows_500.wasm_mb": 42, "rows_500.nodes_per_row": 45,
     "leak.dom_nodes": 1500, "leak.listeners": 300, "leak.wasm_mb": 2,
     "scroll.p95_ms": 25, "scroll.script_ms": 2, "hover.task_ms": 9,
-    "message.script_ms": 9, "message.task_ms": 45, "presence.task_ms": 40, "typing_notice.task_ms": 15,
+    "message.script_ms": 9, "message.task_ms": 45, "message.received_kilobytes": 3,
+    "private_message.script_ms": 9, "private_message.task_ms": 30, "private_message.received_kilobytes": 3, "presence.task_ms": 40, "typing_notice.task_ms": 15,
     "keystroke.p95_ms": 25, "keystroke.script_ms": 2,
-    "idle.timers_per_s": 2.5, "idle.task_ms_per_s": 5, "idle.frames_sent_per_min": 24,
+    "idle.timers_per_s": 1.5, "idle.task_ms_per_s": 5, "idle.frames_sent_per_min": 24, "idle.received_kilobytes_per_min": 6,
+    "voice.quiet.delay_p95_ms": 200, "voice.stalled.delay_p95_ms": 200, "voice.quiet.concealed_percent": 2,
+    "voice.stalled.concealed_percent": 2, "voice.busy.concealed_percent": 5,
 }
+# Lower bounds.
+AT_LEAST = {"typing_notice.seen": 3, "voice.quiet.heard_percent": 100, "voice.stalled.heard_percent": 100, "voice.busy.heard_percent": 95,
+            "voice.quiet.shortest_speech_ms": 200, "voice.stalled.shortest_speech_ms": 200}
 
 HOOKS = r"""(() => {
   const T = window.__bench = {timers: 0, t: {}, wasm: null, sent: []};
@@ -44,7 +55,10 @@ HOOKS = r"""(() => {
   window.setTimeout = (f, ms, ...a) => timeout.call(window, counted(f), ms, ...a);
   window.setInterval = (f, ms, ...a) => interval.call(window, counted(f), ms, ...a);
   const send = WebSocket.prototype.send;
-  WebSocket.prototype.send = function (data) { T.sent.push([performance.now(), String(data).match(/"type":"(\w+)"/)?.[1]]); return send.call(this, data); };
+  WebSocket.prototype.send = function (data) {
+    this.__serial ??= T.sockets = (T.sockets || 0) + 1;
+    T.sent.push([performance.now(), String(data).match(/"type":"(\w+)"/)?.[1], this.__serial]); return send.call(this, data);
+  };
   addEventListener('TrunkApplicationStarted', e => { T.wasm = e.detail.wasm; T.t.started = performance.now(); });
   new MutationObserver(() => {
     if (!T.t.shell && document.querySelector('.app-shell')) T.t.shell = performance.now();
@@ -99,10 +113,65 @@ def p95(values): return round(sorted(values)[min(len(values) - 1, int(len(values
 def timing(values): return {"p50_ms": median(values), "p95_ms": p95(values)}
 
 
+class SlowLink:
+    """A phone-class network for HTTP and WebSockets alike, which DevTools throttling
+    is not: 20 Mbit/s and 20 ms each way, plus a round trip to connect."""
+    BYTES_PER_S, ONE_WAY_S = 2.5e6, .02
+
+    def __init__(self, port):
+        self.loop, self.ready = asyncio.new_event_loop(), threading.Event()
+        threading.Thread(target=self.run, args=(port,), daemon=True).start()
+        self.ready.wait(5)
+
+    def run(self, port):
+        asyncio.set_event_loop(self.loop)
+        self.loop.set_exception_handler(lambda *_: None)  # Browsers reset connections they no longer need.
+        async def accept(reader, writer):
+            with contextlib.suppress(OSError):
+                target_reader, target_writer = await asyncio.open_connection("127.0.0.1", port)
+                await asyncio.gather(self.carry(reader, target_writer, 2 * self.ONE_WAY_S), self.carry(target_reader, writer, 0))
+        server = self.loop.run_until_complete(asyncio.start_server(accept, "127.0.0.1", 0))
+        self.port = server.sockets[0].getsockname()[1]; self.ready.set()
+        self.loop.run_forever()
+
+    async def carry(self, reader, writer, connect):
+        queue, free = asyncio.Queue(64), self.loop.time() + connect
+        async def deliver():
+            while (item := await queue.get())[1]:
+                await asyncio.sleep(max(0, item[0] - self.loop.time()))
+                writer.write(item[1]); await writer.drain()
+        task = asyncio.create_task(deliver())
+        with contextlib.suppress(OSError):
+            while data := await reader.read(16384):
+                free = max(free, self.loop.time()) + len(data) / self.BYTES_PER_S
+                await queue.put((free + self.ONE_WAY_S, data))
+        await queue.put((0, b""))
+        with contextlib.suppress(OSError): await task; writer.close()
+
+
+@contextlib.contextmanager
+def busy_processors():
+    """Other programs keep every processor this process and its browsers may use busy."""
+    load = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(3 * PROCESSORS)]
+    try: yield
+    finally:
+        for process in load: process.kill(); process.wait()
+
+
+# Voice runs on this many processors, so that keeping them busy leaves the rest of the machine alone.
+PROCESSORS = 4
+def limit_processors():
+    if hasattr(os, "sched_setaffinity"): os.sched_setaffinity(0, range(PROCESSORS))
+    elif os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.SetProcessAffinityMask(ctypes.c_void_p(kernel.GetCurrentProcess()), ctypes.c_size_t((1 << PROCESSORS) - 1))
+
+
 class Browser:
     """One headless Chrome with one emulated-focus page."""
 
-    def __init__(self, base):
+    def __init__(self, base, *arguments):
         import websocket
         self.base, self.serial, self.events = base, 0, []
         with socket.socket() as s:
@@ -111,7 +180,7 @@ class Browser:
         self.process = subprocess.Popen(
             [chrome(), "--headless=new", f"--remote-debugging-port={port}", "--remote-allow-origins=*",
              f"--user-data-dir={self.profile}", "--no-first-run", "--disable-extensions", "--disable-background-networking",
-             "--window-size=1600,1000", "--enable-precise-memory-info", "--js-flags=--expose-gc", "about:blank"],
+             "--window-size=1600,1000", "--enable-precise-memory-info", "--js-flags=--expose-gc", *arguments, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -133,7 +202,10 @@ class Browser:
         self.session = None
         try: self.call("Browser.close"); self.process.wait(10)
         except Exception: self.process.kill(); self.process.wait()
-        shutil.rmtree(self.profile, ignore_errors=True)
+        for _ in range(20):  # Chrome's helpers hold files for a moment after it exits.
+            shutil.rmtree(self.profile, ignore_errors=True)
+            if not os.path.exists(self.profile): break
+            time.sleep(.25)
 
     def call(self, method, **params):
         self.serial += 1
@@ -158,6 +230,16 @@ class Browser:
         event = {"key": key, "code": key, "windowsVirtualKeyCode": code, "modifiers": modifiers}
         self.call("Input.dispatchKeyEvent", type="keyDown", **event, **({"text": text} if text else {}))
         self.call("Input.dispatchKeyEvent", type="keyUp", **event)
+
+    def seen(self):
+        """The number of events so far, including those that arrived meanwhile."""
+        self.js("1"); return len(self.events)
+
+    def received(self, since=0):
+        """Kilobytes of WebSocket messages among the events from `since` on."""
+        self.seen()
+        return sum(len(e["params"]["response"]["payloadData"].encode()) for e in self.events[since:]
+                   if e.get("method") == "Network.webSocketFrameReceived") / 1000
 
     def cost(self):
         metrics = {m["name"]: m["value"] for m in self.call("Performance.getMetrics")["metrics"]}
@@ -217,9 +299,13 @@ class Api:
 
 
 class Bench:
-    def __init__(self, base, user="perfalice"):
+    def __init__(self, base, user="perfalice", *arguments):
         self.base, self.out, self.failures = base, {}, []
-        self.b = Browser(base)
+        self.b = Browser(base, *arguments)
+        try: self.start(base, user)
+        except BaseException: self.b.close(); raise
+
+    def start(self, base, user):
         self.b.call("Page.navigate", url=base + "/app/manifest.webmanifest"); time.sleep(.3)
         body = json.dumps({"action": "login", "login": user, "password": PASSWORD, "device": "bench"})
         sign_in = ("fetch('/api/v1/account', {method: 'POST', headers: {'content-type': 'application/json', 'x-thiscord-session': 'cookie'}, "
@@ -230,9 +316,11 @@ class Bench:
         self.b.call("Page.navigate", url=base + "/app/"); time.sleep(.4)
         self.b.js("__until(() => document.querySelector('[data-context-server][aria-label^=\"Perf 0\"], [data-context-server]'), 30000)")
         self.home = Api(base, "perfbob").guild("Perf 0")
-        self.b.js("window.__channels = " + json.dumps({c["name"]: c["id"] for c in self.home["channels"]}))
+        self.name_channels()
         self.b.js(self.server(self.home) + ".click()")
         self.b.js("__until(() => __rows().length >= 20)"); time.sleep(.5)
+
+    def name_channels(self): self.b.js("window.__channels = " + json.dumps({c["name"]: c["id"] for c in self.home["channels"]}))
 
     @staticmethod
     def server(home): return f"document.querySelector('[data-context-server=\"{home['guild']['id']}\"]')"
@@ -248,14 +336,15 @@ class Bench:
             except RuntimeError: pass
             time.sleep(.03)
         else: raise RuntimeError("page did not load")
-        time.sleep(.4); marks = self.b.js("__bench.t")
+        time.sleep(.4); marks = self.b.js("__bench.t"); self.name_channels()
         requests = [e["params"] for e in self.b.events if e.get("method") == "Network.requestWillBeSent"]
         bytes_of = {e["params"]["requestId"]: e["params"]["encodedDataLength"] for e in self.b.events if e.get("method") == "Network.loadingFinished"}
-        size = sum(bytes_of.values())
+        size, sockets = sum(bytes_of.values()), self.b.received()
         # Files answered from memory cost nothing and arrive with no bytes.
         assets = [r for r in requests if "/app/" in r["request"]["url"] and bytes_of.get(r["requestId"])]
-        return {"started_ms": marks["started"], "shell_ms": marks["shell"], "painted_ms": marks["painted"],
-                "kilobytes": size / 1000, "requests": len(requests), "asset_requests": len(assets)}
+        first = self.b.js("performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? 1e6")
+        return {"first_paint_ms": first, "started_ms": marks["started"], "shell_ms": marks["shell"], "painted_ms": marks["painted"],
+                "kilobytes": size / 1000, "socket_kilobytes": sockets, "requests": len(requests), "asset_requests": len(assets)}
 
     def page_back(self, rows):
         """Loads older pages until `rows` are resident; returns each page's time."""
@@ -268,29 +357,38 @@ class Bench:
         return times
 
     # -- groups ----------------------------------------------------------------
+    def loads(self, count, cold):
+        found = []
+        for _ in range(count):
+            if cold: self.b.call("Network.clearBrowserCache")
+            found.append(self.reload())
+        return {k: median([r[k] for r in found]) for k in found[0]}
+
     def load(self):
-        def runs(count, cold):
-            loads = []
-            for _ in range(count):
-                if cold: self.b.call("Network.clearBrowserCache")
-                loads.append(self.reload())
-            return {k: median([r[k] for r in loads]) for k in loads[0]}
-        self.out["load"] = {"cold": runs(3, True)}
-        self.reload(); self.out["load"]["warm"] = runs(3, False)
-        # A phone-class visit: a quarter of the CPU speed, 20 Mbit/s and 40 ms.
+        self.out["load"] = {"cold": self.loads(3, True)}
+        self.reload(); self.out["load"]["warm"] = self.loads(3, False)
+
+    def slow(self):
+        """A phone-class visit: a quarter of the CPU speed over a SlowLink."""
         self.b.call("Emulation.setCPUThrottlingRate", rate=4)
-        self.b.call("Network.emulateNetworkConditions", offline=False, latency=40, downloadThroughput=2.5e6, uploadThroughput=1.25e6)
-        self.out["load"]["slow_cold"] = runs(1, True); self.reload(); self.out["load"]["slow_warm"] = runs(2, False)
+        self.out["slow"] = {"cold": self.loads(2, True)}; self.reload(); self.out["slow"]["warm"] = self.loads(3, False)
+        self.b.call("Emulation.setCPUThrottlingRate", rate=1)
+        self.open("text-1-3"); time.sleep(.5); self.open("text-0-0"); time.sleep(.5)
+        self.out["slow"] |= {"channel_switch": timing(self.visit([f"text-2-{i}" for i in range(6)])), "channel_return": timing(self.visit(["text-2-4", "text-2-5"] * 4))}
+
+    def visit(self, names, pause=.45):
+        found = []
+        for name in names: found.append(self.open(name)["ms"]); time.sleep(pause)
+        return found
 
     def switch(self):
-        def visit(names, pause=.45):
-            found = []
-            for name in names: found.append(self.open(name)); time.sleep(pause)
-            return found
-        before = self.b.cost()
-        first = visit([f"text-{1 + i % 3}-{i % 8}" for i in range(20)])
+        before, first = self.b.cost(), []
+        for i in range(20): first.append(self.open(f"text-{1 + i % 3}-{i % 8}")); time.sleep(.45)
         cost = self.b.per(before, len(first))
         self.out["channel_switch"] = timing([v["ms"] for v in first]) | {"request_ms": median([v["request"] for v in first])} | cost
+        # Back and forth between channels that were open a moment ago.
+        self.visit(["text-1-1", "text-1-2", "text-1-3"]); before = self.b.cost()
+        self.out["channel_return"] = timing(self.visit(["text-1-1", "text-1-2", "text-1-3"] * 4)) | self.b.per(before, 12)
         other = Api(self.base, "perfbob").guild("Perf 1")
         times = []
         for i in range(10):
@@ -304,6 +402,11 @@ class Bench:
         for i in range(12):
             times.append(self.b.js(f"__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[{i}])")["ms"]); time.sleep(.45)
         self.out["conversation_switch"] = timing(times)
+        times = []
+        for i in range(8):
+            times.append(self.b.js(f"__open(document.querySelectorAll('button.channel-item[data-context-conversation]')[{i % 2 + 8}])")["ms"]); time.sleep(.45)
+        self.out["conversation_return"] = timing(times)
+        self.private_messages()
         # Steady state after opening channels over and over must not grow.
         self.b.js(self.server(self.home) + ".click()"); self.b.js("__until(() => __rows().length >= 20)")
         def cycle(rounds):
@@ -313,10 +416,29 @@ class Bench:
         self.out["rows_50"] = first
         self.out["leak"] = {k: round(last[k] - first[k], 1) for k in first}
 
+    def private_messages(self):
+        """An open private conversation: what each message and a quiet minute cost."""
+        bob = Api(self.base, "perfbob"); ws = bob.socket("/api/v1/friends/socket", 1)
+        friends = json.loads(ws.recv())["event"]["snapshot"]["friends"]; ws.close()
+        conversation = next(f["conversation_id"] for f in friends if f["person"]["username"] == "perfalice")
+        button = f"document.querySelector('button.channel-item[data-context-conversation=\"{conversation}\"]')"
+        unread = f"{button}.querySelector('.count-bubble')"
+        def send(text): bob.post("/api/v1/friends", action="send", conversation_id=conversation, client_id=str(uuid.uuid4()), content=text)
+        send("private and unread"); badge = self.b.js(f"__until(() => {unread}, 8000).then(() => true)")
+        self.b.js(f"__open({button})")
+        if not badge or not self.b.js(f"__until(() => !{unread}, 8000).then(() => true, () => false)"): self.failures.append("opening a private conversation did not read it")
+        time.sleep(1); before, events, count = self.b.cost(), self.b.seen(), 20
+        for i in range(count): send(f"private message **{i}** from bob"); time.sleep(.25)
+        time.sleep(1); self.out["private_message"] = self.b.per(before, count) | {"received_kilobytes": round(self.b.received(events) / count, 2)}
+        if not self.b.js("__rows().at(-1).textContent.includes('private message 19 from bob')"): self.failures.append("private messages were not followed")
+        events = self.b.seen(); time.sleep(12)
+        self.out["private_idle"] = {"received_kilobytes_per_min": round(self.b.received(events) * 5, 1)}
+
     def history(self):
         self.open("text-1-3"); self.open("text-0-0"); time.sleep(.4)
         self.out["older_page"] = timing(self.page_back(500)); time.sleep(.5)
-        self.out["rows_500"] = self.b.memory()
+        self.out["rows_500"] = self.b.memory() | {"nodes_per_row": self.b.js("""(() => { const n = __rows().map(r => {
+            const w = document.createTreeWalker(r, NodeFilter.SHOW_ALL); let n = 1; while (w.nextNode()) n++; return n; }).sort((a, b) => a - b); return n[n.length >> 1]; })()""")}
         before = self.b.cost()
         frames = self.b.js("""(async () => { const L = __list(), F = []; L.scrollTop = L.scrollHeight; await __painted(); let p = performance.now();
             for (let i = 0; i < 120; i++) { L.scrollTop -= 160; await new Promise(requestAnimationFrame); const n = performance.now(); F.push(n - p); p = n; } return F; })()""")
@@ -332,9 +454,9 @@ class Bench:
         self.page_back(450); self.b.js("(__list().scrollTop = __list().scrollHeight, __painted())"); time.sleep(.5)
         self.out["message"] = {"rows": self.b.js("__rows().length")}
         bob = Api(self.base, "perfbob")
-        before = self.b.cost(); count = 28  # The server accepts 30 a minute.
+        before, events, count = self.b.cost(), self.b.seen(), 28  # The server accepts 30 a minute.
         for i in range(count): bob.send(self.home, "text-0-0", f"live message **{i}** from bob"); time.sleep(.2)
-        time.sleep(1); self.out["message"] |= self.b.per(before, count)
+        time.sleep(1); self.out["message"] |= self.b.per(before, count) | {"received_kilobytes": round(self.b.received(events) / count, 2)}
         if not self.b.js("__rows().at(-1).textContent.includes('live message 27 from bob')"): self.failures.append("live messages were not followed")
         if self.b.js("__list().scrollHeight - __list().scrollTop - __list().clientHeight") > 2: self.failures.append("the list left the live edge")
         # Another member's typing notice, then the same member appearing online.
@@ -357,11 +479,12 @@ class Bench:
         time.sleep(.2); self.out["keystroke"] = timing(self.b.js("__keys")) | self.b.per(before, len(text))
 
     def idle(self):
-        time.sleep(4); seconds = 25
+        time.sleep(4); seconds, events = 25, self.b.seen()
         timers, sent = self.b.js("[__bench.timers, __bench.sent.length]"); before = self.b.cost()
         time.sleep(seconds)
         after, frames = self.b.js("[__bench.timers, __bench.sent.length]")
-        self.out["idle"] = {"timers_per_s": round((after - timers) / seconds, 2), "frames_sent_per_min": round((frames - sent) * 60 / seconds, 1)}
+        self.out["idle"] = {"timers_per_s": round((after - timers) / seconds, 2), "frames_sent_per_min": round((frames - sent) * 60 / seconds, 1),
+                            "received_kilobytes_per_min": round(self.b.received(events) * 60 / seconds, 1)}
         self.out["idle"] |= {k + "_per_s": v for k, v in self.b.per(before, seconds).items()}
 
     def checks(self):
@@ -434,9 +557,9 @@ class Bench:
         # Very fast switching stays connected and ends on the last channel.
         b.js("(async () => { for (let i = 0; i < 60; i++) { __channel(`text-${1 + i % 3}-${i % 8}`).click(); await new Promise(r => setTimeout(r, 70)); } })()")
         b.js("__channel('text-3-3').click()"); time.sleep(1.5)
-        sent = b.js("(() => { const t = __bench.sent.map(s => s[0]); return Math.max(...t.map(a => t.filter(b => b >= a && b < a + 10000).length)); })()")
+        sent = b.js("(() => { const t = __bench.sent; return Math.max(...t.map(([a, , s]) => t.filter(([b, , o]) => o === s && b >= a && b < a + 10000).length)); })()")
         connected = b.js("document.querySelector('.pane-title')?.textContent.includes('text-3-3') && __rows().length >= 20")
-        check("60 fast switches stay within the socket limit", connected and sent <= 60, [connected, sent])
+        check("60 fast switches stay within the socket limit", connected and sent <= 30, [connected, sent])
         # Language change relabels rows that hold fixed text.
         b.js("(localStorage.setItem('thiscord.language', 'tr'), dispatchEvent(new StorageEvent('storage', {key: 'thiscord.language'})), 1)")
         turkish = b.js("__until(() => document.querySelector('.message-actions [aria-label]')?.closest('.message-actions').getAttribute('aria-label') !== 'Message actions' && document.querySelector('.message-actions'), 4000).then(() => true)")
@@ -466,7 +589,17 @@ class Bench:
         target = {"channel_id": channel, "target": {"kind": "member", "id": bob}}
         member = Bench(self.base, "perfbob")
         try:
-            member.open("text-1-6"); before = member.b.js("__rows().length"); start = time.time()
+            # Channels left a moment ago are remembered, but not past a change of access.
+            def offline(on): member.b.call("Network.emulateNetworkConditions", offline=on, latency=0, downloadThroughput=-1, uploadThroughput=-1); time.sleep(.3)
+            shown = "(__channel('text-1-6').click(), __painted().then(__painted).then(() => __rows().length))"
+            back = "__until(() => __channel('text-1-6') && !document.querySelector('.pane-status')?.textContent.trim(), 20000)"
+            member.open("text-1-6"); time.sleep(.3); member.open("text-1-7"); offline(True); remembered = member.b.js(shown)
+            offline(False); member.b.js(back + ".then(() => __until(() => __rows().length >= 20))"); time.sleep(.5); member.open("text-1-7"); time.sleep(.3)
+            change(action="set_override", allow=[], deny=["view_channel"], **target); time.sleep(1.5)
+            change(action="delete_override", **target); time.sleep(1.5); member.b.js(back); offline(True); forgotten = member.b.js(shown); offline(False)
+            check("a remembered channel is shown without the server, and forgotten when access changes", remembered >= 20 and forgotten == 0, [remembered, forgotten])
+            member.b.js("__until(() => __rows().length >= 20, 20000)"); time.sleep(1)
+            before = member.b.js("__rows().length"); start = time.time()
             change(action="set_override", allow=[], deny=["view_channel"], **target)
             closed = member.b.js("__until(() => __rows().length === 0, 5000).then(() => true, () => false)")
             check("losing access clears the open channel at once", before >= 20 and closed and time.time() - start < 3, [before, closed, time.time() - start])
@@ -475,13 +608,112 @@ class Bench:
         finally: member.b.close()
 
 
+SPEECH_S, PERIOD_S = .25, 1.2
+def microphone(path, speaks):
+    """A fake microphone: a quarter second of tone every 1.2 s. The gate closes 500 ms
+    after each, so every one tests that it opens again in time. The listener's is silent:
+    hearing its own signal back, a browser's echo canceller would remove it."""
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+        w.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 48000)) if speaks and i / 48000 % PERIOD_S < SPEECH_S else 0)
+                               for i in range(int(48000 * PERIOD_S * 10))))
+
+# Records when sound starts and ends, on the page's audio thread: a busy main thread cannot
+# distort it. Wall-clock time compares both pages (an audio clock slips when its thread
+# starves), audio time measures how long the sound is.
+LISTEN = r"""async pick => {
+  const context = new AudioContext(); await context.resume();
+  const code = `registerProcessor('edges', class extends AudioWorkletProcessor {
+    process([input]) { let loud = false; for (const v of input[0] || []) if (Math.abs(v) > .01) loud = true;
+      if (loud) { if (!this.on) this.start = [Date.now(), currentTime]; this.on = true; this.last = currentTime; }
+      else if (this.on && currentTime - this.last > .1) { this.on = false; this.port.postMessage([this.start[0], (this.last - this.start[1]) * 1000]); }
+      return true; } })`;
+  await context.audioWorklet.addModule(URL.createObjectURL(new Blob([code], {type: 'text/javascript'})));
+  const node = new AudioWorkletNode(context, 'edges'), bursts = window.__bursts = [];
+  node.port.onmessage = ({data}) => bursts.push(data);
+  for (const track of pick()) context.createMediaStreamSource(new MediaStream([track])).connect(node);
+  node.connect(context.destination); window.__listening = context; return true;
+}"""
+MEDIA_HOOKS = r"""(() => {
+  const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async c => { const s = await get(c); window.__microphone = s.getAudioTracks()[0].clone(); return s; };
+  const PC = window.RTCPeerConnection; window.__peers = [];
+  window.RTCPeerConnection = function (...a) { const pc = new PC(...a); __peers.push(pc); return pc; }; window.RTCPeerConnection.prototype = PC.prototype;
+  window.__inbound = async () => { const total = {}; for (const report of (await __peers.at(-1).getStats()).values())
+    if (report.type === 'inbound-rtp' && report.kind === 'audio') for (const [k, v] of Object.entries(report)) if (typeof v === 'number') total[k] = (total[k] || 0) + v; return total; };
+})()"""
+
+
+def voice_group(base):
+    """A call between two browsers: quiet, then with a page that is stalled most of the
+    time, then while other programs keep the processors busy and the speaker keeps
+    switching channels."""
+    limit_processors()
+    with tempfile.TemporaryDirectory(prefix="client-bench-", ignore_cleanup_errors=True) as folder:
+        pages = []
+        try:
+            for user in ("perfalice", "perfbob"):
+                sound = os.path.join(folder, user + ".wav"); microphone(sound, user == "perfalice")
+                page = Bench(base, user, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                             f"--use-file-for-fake-audio-capture={sound}", "--autoplay-policy=no-user-gesture-required")
+                pages.append(page); page.b.call("Page.setBypassCSP", enabled=True)
+                page.b.call("Page.addScriptToEvaluateOnNewDocument", source=MEDIA_HOOKS); page.reload()
+                page.b.js("""(async () => { const c = await __until(() => document.querySelector('button.channel-item[data-context-channel="' + __channels['Voice 0-0'] + '"]')); c.click();
+                    await __until(() => document.querySelector('[aria-label="Disconnect voice"]'), 20000); await __until(() => __peers.at(-1)?.connectionState === 'connected', 20000); })()""")
+            speaker, listener = pages
+            time.sleep(3)
+            speaker.b.js(f"({LISTEN})(() => [window.__microphone])")
+            listener.b.js(f"({LISTEN})(() => __peers.at(-1).getReceivers().map(r => r.track).filter(t => t.kind === 'audio'))")
+            time.sleep(2)
+            def phase(seconds, act):
+                for page in pages: page.b.js("(__bursts.length = 0, 1)")
+                begun = time.time() * 1000  # A stalled page reports earlier bursts late.
+                before, end = listener.b.js("__inbound()"), time.time() + seconds
+                while time.time() < end: act()
+                after = listener.b.js("__inbound()"); time.sleep(1)
+                return heard([b for b in speaker.b.js("__bursts") if b[0] >= begun], listener.b.js("__bursts"), {k: after.get(k, 0) - before.get(k, 0) for k in after})
+            speaker.out["voice"] = {"quiet": phase(15, lambda: time.sleep(.5))}
+            speaker.b.js("(window.__stall = setInterval(() => { const end = performance.now() + 400; while (performance.now() < end); }, 730), 1)")  # Out of step with the speech.
+            time.sleep(2); speaker.out["voice"]["stalled"] = phase(15, lambda: time.sleep(.5)); speaker.b.js("(clearInterval(__stall), 1)")
+            turns = iter(range(1000))
+            def switch(): speaker.b.js(f"__channel('text-{1 + next(turns) % 3}-2').click()"); time.sleep(.7)
+            with busy_processors(): speaker.out["voice"]["busy"] = phase(24, switch)
+            return speaker.out
+        finally:
+            for page in pages: page.b.close()
+
+
+def heard(spoken, received, stats):
+    """Compares each spoken burst, as [start, length], with what the listener's speakers got."""
+    delays, lengths, spoken = [], [], spoken[:-1]
+    for start, _ in spoken:
+        match = next((b for b in received if start - 20 <= b[0] < start + 900), None)
+        if match: delays.append(match[0] - start); lengths.append(match[1])
+    if not spoken: raise RuntimeError(f"the fake microphone was silent: {stats}")
+    if not delays: return {"heard_percent": 0}
+    return {"heard_percent": round(100 * len(delays) / len(spoken), 1), "delay_ms": median(delays), "delay_p95_ms": p95(delays),
+            "worst_delay_ms": round(max(delays), 1), "speech_ms": median(lengths), "shortest_speech_ms": round(min(lengths), 1),
+            "concealed_percent": round(100 * stats.get("concealedSamples", 0) / max(1, stats.get("totalSamplesReceived", 1)), 2),
+            "buffer_ms": round(1000 * stats.get("jitterBufferDelay", 0) / max(1, stats.get("jitterBufferEmittedCount", 1)), 1)}
+
+
 def run_group(base, name, out):
     bench, status = None, 0
+    if name == "voice":
+        try: started = time.time(); result = {"metrics": voice_group(base) | {"seconds": {name: round(time.time() - started)}}, "failures": []}
+        except Exception as error: result = {"metrics": {}, "failures": [f"voice: {error}"]}
+        print(json.dumps(result)); return status
     try:
-        started = time.time(); bench = Bench(base)
+        started, arguments = time.time(), []
+        if name == "slow":
+            port = urllib.parse.urlparse(base).port
+            arguments = [f"--host-resolver-rules=MAP localhost:{port} 127.0.0.1:{SlowLink(port).port}"]
+        bench = Bench(base, "perfalice", *arguments)
+        # A fixed amount of work: runs compare only where this is about the same.
+        speed = bench.b.js("(() => { const start = performance.now(); let x = 0; for (let i = 0; i < 1e8; i++) x = (x * 31 + i) | 0; return [performance.now() - start, x]; })()")[0]
         getattr(bench, {"home": "home_group"}.get(name, name))()
         if out: bench.b.screenshot(os.path.join(out, name + ".png"))
-        bench.out["seconds"] = {name: round(time.time() - started)}
+        bench.out |= {"calibration_ms": {name: round(speed)}, "seconds": {name: round(time.time() - started)}}
         result = {"metrics": bench.out, "failures": bench.failures}
     except Exception as error:
         result = {"metrics": bench.out if bench else {}, "failures": [f"{name}: {error}"]}
@@ -507,7 +739,7 @@ def table(directories):
         runs.append({k: round(statistics.median(v), 2) if not isinstance(v[0], bool) else all(v) for k, v in values.items()})
     print("| Metric | " + " | ".join(os.path.basename(os.path.normpath(d)) for d in directories) + " | Budget |\n| --- |" + " ---: |" * (len(runs) + 1))
     for key in dict.fromkeys(k for run in runs for k in run):
-        print(f"| {key} | " + " | ".join(str(run.get(key, "—")) for run in runs) + f" | {BUDGETS.get(key, '')} |")
+        print(f"| {key} | " + " | ".join(str(run.get(key, "—")) for run in runs) + f" | {BUDGETS.get(key, '')}{'≥ ' + str(AT_LEAST[key]) if key in AT_LEAST else ''} |")
     return runs
 
 
@@ -534,6 +766,7 @@ def main():
             failures += json.loads(text)["failures"]
     values = table([out])[0]
     failures += [f"{key} {values[key]} is over its budget {limit}" for key, limit in BUDGETS.items() if key in values and values[key] > limit]
+    failures += [f"{key} {values[key]} is under its minimum {limit}" for key, limit in AT_LEAST.items() if key in values and values[key] < limit]
     for failure in failures: print("FAILED", failure)
     print(f"{'Failed' if failures else 'Passed'}; results in {out}")
     return 1 if failures else 0
