@@ -434,15 +434,18 @@ same scheduling class: signaling, the microphone's send loop, the WebRTC driver 
 its sockets and the received tracks. Together with the device callbacks (MMCSS) and
 the audio worker, no step between microphone, network and speakers waits for a
 processor behind the UI, screen capture, HTTP requests or another program. Tasks the
-call spawns stay on these threads, so blocking or heavy work it needs is handed to the
-app's runtime. Nor do they wait for a lock that an ordinary thread may hold while it
+call spawns stay on these threads, so heavy work it needs is handed to the app's
+runtime; `spawn_blocking` threads keep normal priority. On the shared runtime, a game
+loading could hold packets for several hundred milliseconds, so received speech passed
+its 200 ms age limit although the audio worker kept running. Nor do they wait for a lock that an ordinary thread may hold while it
 waits for a processor: status for the UI, settings, roster, screen and camera state and
 the soundboard belong to a companion task on the app's runtime (`native_voice/desk.rs`),
 which the call only leaves notes for (at most 64; the newest roster is always kept).
 Received video runs there too. Connection statistics take a lock every received packet
 needs, so they are read on the call's own threads (`audio/statistics.rs`) and the
-app's runtime only gets the finished reports. `call_thread_priority` in diagnostics
-records the result. Linux keeps its default policy: raising it needs rtkit.
+app's runtime only gets the finished reports. `voice_runtime_priority` in diagnostics
+records the result. Linux keeps its default policy: raising it needs rtkit. None of this
+helps when the whole process is stopped, for example while Windows pages memory.
 
 Two automated checks on Windows confine the test to two processors that eight other
 threads keep busy. `cpu_load_tests.rs` measures the call's threads: in three runs
@@ -451,7 +454,9 @@ the last); call threads took at most 0.5 ms. `tests/voice_under_load.rs` runs a 
 call, from microphone callback through processing, Opus, encryption, sockets and the
 jitter buffer to the speaker callback (virtual devices replace the sound card), and
 fails if a sample is lost, late or concealed or a packet takes 20 ms; it measured
-0.6 ms at worst.
+0.6 ms at worst. The ignored `busy_processor_does_not_delay_the_voice_runtime` holds
+the whole test process to one processor under a load of above-normal priority and must
+run alone.
 
 Native audio startup wakes immediately when the media connection becomes ready;
 it does not wait for the next 500 ms maintenance tick. The WebView polls voice

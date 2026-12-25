@@ -6,7 +6,11 @@ use std::{
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use webrtc::runtime::{
@@ -16,8 +20,9 @@ use webrtc::runtime::{
 /// Runs a whole desktop call: signaling, the microphone's send loop, the WebRTC
 /// driver with its sockets, and received tracks. Every packet crosses these threads,
 /// so they share the audio worker's scheduling class ([`super::priority`]) instead of
-/// waiting for a processor behind the app's other work or another program. Tasks
-/// spawned from here stay here; blocking or heavy work belongs on the app's runtime.
+/// waiting for a processor behind the app's other work or another program, such as a
+/// game loading. Tasks spawned from here stay here; heavy work belongs on the app's
+/// runtime, and threads for `spawn_blocking` keep the ordinary class.
 pub fn calls() -> tokio::runtime::Handle {
     static CALLS: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     CALLS
@@ -25,7 +30,7 @@ pub fn calls() -> tokio::runtime::Handle {
             call_threads(|| {
                 let class = super::priority::promote();
                 super::diagnostics::event(
-                    "call_thread_priority",
+                    "voice_runtime_priority",
                     match class {
                         Ok(class) => serde_json::json!({"class":class}),
                         Err(error) => serde_json::json!({"error":error}),
@@ -39,13 +44,26 @@ pub fn calls() -> tokio::runtime::Handle {
 fn call_threads(start: impl Fn() + Send + Sync + 'static) -> tokio::runtime::Runtime {
     // Video of the same call must not hold up its audio: never a single thread.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    tokio::runtime::Builder::new_multi_thread()
+    let started = AtomicUsize::new(0);
+    let (ready, workers) = mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .thread_name("thiscord-call")
-        .on_thread_start(start)
+        .on_thread_start(move || {
+            // Also called for `spawn_blocking` threads. The workers are the first:
+            // nothing can be spawned until the wait below has seen all of them.
+            if started.fetch_add(1, Ordering::Relaxed) < threads {
+                start();
+                let _ = ready.send(());
+            }
+        })
         .enable_all()
         .build()
-        .expect("threads for the call")
+        .expect("threads for the call");
+    for _ in 0..threads {
+        let _ = workers.recv();
+    }
+    runtime
 }
 
 #[derive(Debug)]
@@ -199,5 +217,84 @@ mod tests {
             received[usize::from(packet[0])] = true;
         }
         assert!(received.into_iter().all(|seen| seen));
+    }
+
+    fn priority() -> i32 {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: the pseudo handle always names the calling thread.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+    #[test]
+    fn voice_tasks_run_above_normal_priority_and_blocking_work_does_not() {
+        let (task, nested, blocking) = calls()
+            .block_on(calls().spawn(async {
+                (
+                    priority(),
+                    tokio::spawn(async { priority() }).await.unwrap(),
+                    tokio::task::spawn_blocking(priority).await.unwrap(),
+                )
+            }))
+            .unwrap();
+        assert!(task > 0 && nested > 0, "{task} {nested}");
+        assert_eq!(blocking, 0);
+    }
+
+    /// Worst lateness of 20 ms sleeps on `runtime`, as the report probe measures it.
+    fn worst_lateness(runtime: &tokio::runtime::Handle, length: Duration) -> Duration {
+        let task = runtime.spawn(async move {
+            let started = std::time::Instant::now();
+            let mut worst = Duration::ZERO;
+            while started.elapsed() < length {
+                let before = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                worst = worst.max(before.elapsed() - Duration::from_millis(20));
+            }
+            worst
+        });
+        runtime.block_on(task).unwrap()
+    }
+    /// The reported fault: something busier than normal priority, such as a game
+    /// loading, holds the processor. Pins this whole process to one processor,
+    /// so it runs alone: `cargo test ... busy_processor -- --ignored`.
+    #[test]
+    #[ignore = "pins the test process to one processor"]
+    fn busy_processor_does_not_delay_the_voice_runtime() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, SetProcessAffinityMask, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        const BUSY: Duration = Duration::from_millis(400);
+        let shared = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let calls = calls();
+        // SAFETY: pseudo handles of this process and thread; mask of processor 0.
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), 1) }.unwrap();
+        let load = std::thread::spawn(|| {
+            // SAFETY: only changes the calling thread's priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }.unwrap();
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                let started = std::time::Instant::now();
+                while started.elapsed() < BUSY {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let length = Duration::from_millis(2000);
+        let before = worst_lateness(shared.handle(), length);
+        let after = worst_lateness(&calls, length);
+        load.join().unwrap();
+        eprintln!("worst lateness: shared runtime {before:?}, voice runtime {after:?}");
+        assert!(
+            before > Duration::from_millis(100),
+            "no starvation: {before:?}"
+        );
+        assert!(
+            after < Duration::from_millis(60),
+            "voice was delayed: {after:?}"
+        );
     }
 }
