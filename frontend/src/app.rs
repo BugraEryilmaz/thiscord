@@ -15,6 +15,7 @@ mod diagnostics;
 mod dialog;
 mod edit_history;
 mod emoji;
+mod frames;
 mod friends;
 mod groups;
 mod huddles;

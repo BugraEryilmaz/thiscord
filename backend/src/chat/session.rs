@@ -136,7 +136,7 @@ fn unavailable(id: RequestId) -> ServerEvent {
 /// staleness from writes outside those paths (unchanged lists are not resent).
 const MEMBER_REFRESH: Duration = Duration::from_secs(60);
 
-async fn update(socket: &mut WebSocket, sub: Subscription, event: ServerEvent) -> Result<(), ()> {
+async fn update(socket: &mut Socket, sub: Subscription, event: ServerEvent) -> Result<(), ()> {
     send(
         socket,
         ServerEvent::Update {
@@ -149,7 +149,7 @@ async fn update(socket: &mut WebSocket, sub: Subscription, event: ServerEvent) -
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
-    mut socket: WebSocket,
+    mut socket: Socket,
     pool: DbPool,
     id: RequestId,
     token: String,

@@ -5,6 +5,7 @@
 //! the desktop app". Preferences (not secrets) persist in localStorage.
 mod call;
 mod device_test;
+mod gate;
 mod media;
 mod socket;
 mod soundboard;

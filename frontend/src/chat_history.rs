@@ -56,6 +56,12 @@ pub enum Merge {
 
 impl<T> MessageCache<T> {
     /// Resident rows in channel order, oldest first.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
     pub fn ordered(&self) -> impl Iterator<Item = (MessageId, &T)> {
         self.order.values().map(|id| (*id, &self.by_id[id].value))
     }

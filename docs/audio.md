@@ -101,32 +101,30 @@ grid tile); hiding the tile, closing the grid or hiding the tab stops it locally
 and the SFU stops forwarding it with the next `ScreenViews` renewal.
 
 Send graph: microphone track → source → boost gain (Microphone boost 1×–10×) →
-limiter → `MediaStreamAudioDestinationNode`, whose track is sent while a boost above
-1× is set. At 1× (the default) a clone of the captured track is sent instead,
-skipping the limiter look-ahead and the destination node's buffering; the meters
-still read the original capture. Audible effect: unboosted peaks between -2 and
-0 dBFS are no longer compressed (the limiter is -2 dBFS, 20:1); the capture is
-already bounded at full scale, so this cannot clip beyond what the microphone track
-itself carries, and boosted input keeps the limiter. The browser's own
-processing runs before the boost (desktop boosts before automatic gain). Two
-`AnalyserNode`s read the capture (raw) and the boosted signal before the send gate,
-so the voice-activation meter keeps measuring while the gate is closed. Mute,
-push-to-talk release, deafen and server restrictions disable the sent track (silence);
-the captured track stays enabled for metering. The meter is sampled every 20 ms (the
-2048-sample analyser window spans two reads), separately from the 100 ms call tick,
-and the gate is re-applied only when it opens or closes. A due gate check runs before an
-incoming signaling message is parsed or handled. If the AudioContext is not running
-(autoplay refused, interrupted), the raw capture is sent instead, gated directly,
-without boost; voice activation then fails open. The client swaps tracks with
-`replaceTrack` when that changes, without renegotiating.
+limiter → voice-activation gate → `MediaStreamAudioDestinationNode`, whose track is
+sent. Without a boost the gate is fed directly, skipping the limiter's look-ahead.
+Push-to-talk without a boost needs neither: a clone of the captured track is sent.
+Audible effect: unboosted peaks between -2 and 0 dBFS are not compressed (the limiter
+is -2 dBFS, 20:1); the capture is already bounded at full scale, so this cannot clip
+beyond what the microphone track itself carries, and boosted input keeps the limiter.
+The browser's own processing runs before the boost (desktop boosts before automatic
+gain). Two `AnalyserNode`s read the capture (raw) and the boosted signal before the
+gate, so the meters keep measuring while it is closed. Mute, push-to-talk release,
+deafen and server restrictions disable the sent track (silence); the captured track
+stays enabled for metering. The call tick reads the levels every 100 ms, for the
+speaking ring and the meters only. If the AudioContext is not running (autoplay
+refused, interrupted), the raw capture is sent instead, without boost or voice
+activation. The client swaps tracks with `replaceTrack` when that changes, without
+renegotiating.
 
-Controls: server mute/deafen from the roster override self controls. Voice
-activation uses the boosted peak with the saved threshold and a 500 ms hold. It
-fails open (transmits while unmuted) when the tab is hidden, because timers run
-about once per second there, when the AudioContext is not running, and for three
-seconds after any level read that came more than 100 ms late (`GateClock`): a busy
-computer delays the page's main thread, but not the browser's audio threads, and
-speech must not be cut while it does. Remote
+Voice activation runs on the browser's audio thread, which keeps its schedule when the
+page does not: a stalled page, a hidden tab or a busy computer neither cuts nor delays
+the start of a word. It consists of standard nodes (`browser_voice/gate.rs`): a scaled,
+rectifying step finds samples at or above the saved threshold, a ladder of delays holds
+each for 500 ms, and the result drives the gain of the sent voice. The page only sets
+the threshold.
+
+Controls: server mute/deafen from the roster override self controls. Remote
 speaking rings use a pass-through `AnalyserNode` in each slot before its gain
 (threshold 0.02 peak, 250 ms hangover), because Chromium reports inbound-rtp
 `audioLevel` as 0 for tracks that play only through WebAudio; `getStats`
@@ -284,13 +282,14 @@ Remote indicators use decoded microphone energy before playback gain, with a
 250 ms hangover; missing packets and concealment do not extend activity. Screen
 audio never lights a microphone indicator. Local activity follows the transmit
 gate (including PTT), and mute/deafen/speak restrictions override activity. This is
-an activity indicator, not speech recognition. Native visibility and UI metadata
-are polled every 50/100 ms respectively; no audio samples cross IPC. While the
-overlay is hidden its snapshot command returns immediately without querying the
-audio worker, and the WebView keeps its last roster until it is shown again. The
-overlay's worker query omits the quality report.
+an activity indicator, not speech recognition. While the overlay shows, the cursor is
+checked every 50 ms and UI metadata read every 100 ms; no audio samples cross IPC.
+During a call without it, only whether to show it is checked, twice a second and when
+the main window's focus changes. Outside a call nothing runs: the visibility loop waits
+for a call or a changed overlay setting, and the hidden WebView, which keeps its last
+roster, for its next snapshot. The overlay's worker query omits the quality report.
 The main window reads audio status every 500 ms in voice or during a device test,
-otherwise every two seconds, and only replaces voice/settings state that changed.
+otherwise every minute, and only replaces voice/settings state that changed.
 Only every fourth main-window poll (every two seconds in voice) and explicit
 status requests (remote support, admin and bots) build the full quality report,
 which merges every stream's histograms on the audio worker. Keepalives and other
@@ -420,11 +419,21 @@ its sockets and the received tracks. Together with the device callbacks (MMCSS) 
 the audio worker, no step between microphone, network and speakers waits for a
 processor behind the UI, screen capture, HTTP requests or another program. Tasks the
 call spawns stay on these threads, so blocking or heavy work it needs is handed to the
-app's runtime. `call_thread_priority` in diagnostics records the result. Windows has an
-automated check (`cpu_load_tests.rs`): two encrypted peers on two processors that eight
-other threads keep busy. In three runs ordinary threads delivered packets up to 32, 35
-and 673 ms late (and lost 29 of 150 in the last); call threads took at most 0.5 ms.
-Linux keeps its default policy: raising it needs rtkit.
+app's runtime. Nor do they wait for a lock that an ordinary thread may hold while it
+waits for a processor: status for the UI, settings, roster, screen and camera state and
+the soundboard belong to a companion task on the app's runtime (`native_voice/desk.rs`),
+which the call only leaves notes for (at most 64; the newest roster is always kept),
+and received video and `getStats` run there too. `call_thread_priority` in diagnostics
+records the result. Linux keeps its default policy: raising it needs rtkit.
+
+Two automated checks on Windows confine the test to two processors that eight other
+threads keep busy. `cpu_load_tests.rs` measures the call's threads: in three runs
+ordinary threads delivered packets up to 32, 35 and 673 ms late (and lost 29 of 150 in
+the last); call threads took at most 0.5 ms. `tests/voice_under_load.rs` runs a whole
+call, from microphone callback through processing, Opus, encryption, sockets and the
+jitter buffer to the speaker callback (virtual devices replace the sound card), and
+fails if a sample is lost, late or concealed or a packet takes 20 ms; it measured
+0.6 ms at worst.
 
 Native audio startup wakes immediately when the media connection becomes ready;
 it does not wait for the next 500 ms maintenance tick. The WebView polls voice

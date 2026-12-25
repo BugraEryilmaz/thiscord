@@ -131,6 +131,62 @@ async fn connect(
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+/// Two connected peers of this process, one sending to the other.
+pub struct Loopback {
+    ssrc: u32,
+    track: Arc<TrackLocalStaticRTP>,
+    pub received: mpsc::Receiver<rtp::Packet>,
+    _peers: [Arc<dyn PeerConnection>; 2],
+}
+impl Loopback {
+    pub async fn send(
+        &self,
+        sequence_number: u16,
+        timestamp: u32,
+        payload: bytes::Bytes,
+    ) -> Result<(), String> {
+        let header = rtp::header::Header {
+            version: 2,
+            sequence_number,
+            timestamp,
+            ssrc: self.ssrc,
+            payload_type: 111,
+            ..Default::default()
+        };
+        let packet = rtp::Packet { header, payload };
+        self.track
+            .write_rtp(packet)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+/// Ready once a packet has crossed the link.
+pub async fn loopback(ssrc: u32) -> Result<Loopback, String> {
+    let (a, ag, _) = peer().await?;
+    let (b, bg, received) = peer().await?;
+    let track = track(ssrc);
+    a.add_track(track.clone() as Arc<dyn TrackLocal>)
+        .await
+        .map_err(|e| e.to_string())?;
+    connect(&a, &ag, &b, &bg).await?;
+    let mut link = Loopback {
+        ssrc,
+        track,
+        received,
+        _peers: [a, b],
+    };
+    for sequence in 0..500 {
+        link.send(sequence, 0, bytes::Bytes::from_static(&[0xf8]))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if link.received.try_recv().is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while link.received.try_recv().is_ok() {}
+            return Ok(link);
+        }
+    }
+    Err("The loopback connection carried nothing".into())
+}
 /// Sends Opus through two DTLS-SRTP hops, forwarding RTP without server decoding.
 pub async fn probe() -> Result<String, String> {
     let mut peers = Vec::<Arc<dyn PeerConnection>>::new();

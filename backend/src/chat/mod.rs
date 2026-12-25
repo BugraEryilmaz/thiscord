@@ -12,13 +12,14 @@ pub(crate) mod store;
 use crate::{
     auth::{self, Failure},
     db::DbPool,
+    frames::Socket,
 };
 use axum::{
     Extension, Json, Router,
     extract::{
         ConnectInfo, DefaultBodyLimit, State, WebSocketUpgrade,
         rejection::JsonRejection,
-        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
+        ws::{Message, rejection::WebSocketUpgradeRejection},
     },
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
@@ -138,7 +139,10 @@ async fn upgrade(
     let upgrade_token = auth::bearer(&headers);
     ws.max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
-        .on_upgrade(move |socket| serve(socket, pool, id, upgrade_token, restart, ticket))
+        .on_upgrade(move |socket| {
+            let socket = Socket::new(socket, uri.query());
+            serve(socket, pool, id, upgrade_token, restart, ticket)
+        })
 }
 /// Refusal of an authenticated socket whose account is at its connection cap,
 /// or that lost the race for the last slot. Clients retry it like a 429.
@@ -155,19 +159,13 @@ struct Restart {
     shutdown: crate::shutdown::Shutdown,
     notice: bool,
 }
-async fn send(socket: &mut WebSocket, event: ServerEvent) -> Result<(), ()> {
+async fn send(socket: &mut Socket, event: ServerEvent) -> Result<(), ()> {
     let data = serde_json::to_string(&ServerFrame {
         version: SOCKET_VERSION,
         event,
     })
     .map_err(|_| ())?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        socket.send(Message::Text(data.into())),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())
+    socket.json(data).await
 }
 fn error(id: RequestId, code: ErrorCode, message: &str) -> ServerEvent {
     ServerEvent::Error {
@@ -204,7 +202,7 @@ async fn socket_access(pool: &DbPool, token: &str) -> Result<access::SocketAcces
 }
 
 async fn serve(
-    mut socket: WebSocket,
+    mut socket: Socket,
     pool: DbPool,
     id: RequestId,
     upgrade_token: String,

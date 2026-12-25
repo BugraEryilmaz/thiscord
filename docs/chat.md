@@ -73,10 +73,14 @@ custom anchors) was removed after repeated scroll bugs. In the desktop WebView
 with 500 resident messages, a full list scrolled as smoothly as the window
 (p95 frame 10 ms either way), at a memory cost that only paging back nine times
 reaches ([client performance](client-performance.md) has current numbers). Each
-row holds only what it shows: its action toolbar mounts when an
-IntersectionObserver reports the row within half a list height of the view and
-unmounts when it leaves (once its focus has moved on, if one of its buttons was in
-use), and a menu's panel exists only while it is open. Message text is written as
+row holds only what it shows: a menu's panel exists only while it is open, and only
+rows within half a list height of the view have an action toolbar. An
+IntersectionObserver reports those; their toolbars mount, and others unmount, once
+nothing has moved for 0.6 s, so opening, scrolling and arriving messages never wait for
+them. A row that is pointed at, tapped or focused gets its toolbar at once, and every
+near row does before Tab or another navigation key acts. A toolbar whose button has the
+focus stays until the focus moves on. A conversation that opens at its newest message
+renders the rows that fit the window in the first frame and the ones above in the next. Message text is written as
 plain elements and text nodes (`message_content.rs`), never parsed as HTML; one
 listener on the document reveals spoilers and opens links for all of them. Scroll anchoring is the browser's (`overflow-anchor`): the message being
 read stays in place when content above it changes. The app adds three rules,
@@ -446,6 +450,11 @@ The client's writer sleeps until the selection, typing state or a deadline needs
 frame (`frontend/src/outbox.rs`); it does not poll. A budget (8 frames at once, then
 one per 550 ms) keeps very fast channel switching below the server's limit of 30
 frames in ten seconds and always sends the last selection.
+
+A client that opens the chat or friends socket with `compressed=1`
+(`thiscord_shared::frames`) receives frames of 1,200 bytes or more as binary messages:
+the same JSON, compressed on its own with raw DEFLATE. Other clients receive text.
+
 Heartbeats use the socket every ten seconds; clients abandon silent connections
 after 25 seconds and reconnect with exponential backoff plus jitter (1-30 seconds).
 A planned server restart closes every chat socket with code 1012; sockets opened

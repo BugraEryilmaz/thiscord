@@ -1015,12 +1015,69 @@ type RowObserver = (
     web_sys::IntersectionObserver,
     Closure<dyn FnMut(js_sys::Array)>,
 );
+/// Row buttons follow the visible part of the list once it has been still this long.
+/// Opening, scrolling and arriving messages never wait for them; a row that is
+/// pointed at, tapped, focused or about to be reached by key gets them at once.
+const BUTTONS_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+
 #[derive(Default)]
 struct WatchedRows {
     observer: Option<RowObserver>,
     near: HashMap<MessageId, RwSignal<bool>>,
+    /// What the observer reported since the buttons last followed.
+    seen: HashMap<MessageId, bool>,
+    settle: Option<TimeoutHandle>,
     /// A row that scrolled away while one of its buttons was in use.
     in_use: Option<MessageId>,
+}
+
+/// A conversation that opens at its newest message shows as many rows as fit the
+/// window in the first frame and the ones above them in the next.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct FirstRows(RwSignal<bool>);
+impl FirstRows {
+    /// `ready`: whether there are rows, and whether the view starts at the newest.
+    /// `completed` runs when the rows above are being added.
+    pub(in crate::app) fn new(
+        ready: impl Fn() -> (bool, bool) + 'static,
+        completed: impl Fn() + Copy + 'static,
+    ) -> Self {
+        let partial = RwSignal::new(true);
+        Effect::new(move |done: Option<bool>| {
+            if done == Some(true) {
+                return true;
+            }
+            let (rows, newest) = ready();
+            if !newest {
+                partial.set(false);
+                return true;
+            }
+            if rows {
+                request_animation_frame(move || {
+                    set_timeout(
+                        move || {
+                            if partial.try_set(false).is_none() {
+                                completed();
+                            }
+                        },
+                        std::time::Duration::ZERO,
+                    );
+                });
+            }
+            rows
+        });
+        Self(partial)
+    }
+    /// How many of `rows` to leave out, oldest first (tracked).
+    pub(in crate::app) fn missing(self, rows: usize) -> usize {
+        if !self.0.get() {
+            return 0;
+        }
+        /// The height of the smallest row, a one-line follow-up.
+        const ROW_HEIGHT: f64 = 30.0;
+        let height = window().inner_height().ok().and_then(|h| h.as_f64());
+        rows.saturating_sub((height.unwrap_or(1_000.0) / ROW_HEIGHT).ceil() as usize)
+    }
 }
 
 /// Tells the rows of one message list whether they are near its visible part.
@@ -1034,12 +1091,25 @@ pub(in crate::app) struct RowWatch {
 impl RowWatch {
     pub(in crate::app) fn new(list: NodeRef<leptos::html::Div>) -> Self {
         let rows = StoredValue::new_local(WatchedRows::default());
-        on_cleanup(move || {
-            if let Some((observer, _)) = rows.try_update_value(|r| r.observer.take()).flatten() {
-                observer.disconnect();
+        let watch = Self { list, rows };
+        // Runs before the key moves focus. Letters never do.
+        let keys = window_event_listener(leptos::ev::keydown, move |event| {
+            if event.key().chars().nth(1).is_some() {
+                watch.follow();
             }
         });
-        Self { list, rows }
+        on_cleanup(move || {
+            keys.remove();
+            if let Some(rows) = rows.try_update_value(std::mem::take) {
+                if let Some((observer, _)) = rows.observer {
+                    observer.disconnect();
+                }
+                if let Some(settle) = rows.settle {
+                    settle.clear();
+                }
+            }
+        });
+        watch
     }
     fn add(self, element: &web_sys::Element, id: MessageId, near: RwSignal<bool>) {
         self.rows.update_value(|rows| {
@@ -1056,24 +1126,28 @@ impl RowWatch {
                 // The same message may have a new row already.
                 if rows.near.get(&id) == Some(&near) {
                     rows.near.remove(&id);
+                    rows.seen.remove(&id);
                 }
             });
         });
     }
     fn observe(self) -> Option<RowObserver> {
         let changed = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            let focused = document().active_element();
-            for entry in entries.iter() {
-                let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
-                let (row, near) = (entry.target(), entry.is_intersecting());
-                if let Some(id) = message_id(&row)
-                    && row.is_connected()
-                {
-                    // Buttons in use keep their focus when their row scrolls away.
-                    let in_use = !near && focused.as_ref().is_some_and(|f| row.contains(Some(f)));
-                    self.show(id, near, in_use);
+            self.rows.try_update_value(|rows| {
+                for entry in entries.iter() {
+                    let entry: web_sys::IntersectionObserverEntry = entry.unchecked_into();
+                    let row = entry.target();
+                    if let Some(id) = message_id(&row)
+                        && row.is_connected()
+                    {
+                        rows.seen.insert(id, entry.is_intersecting());
+                    }
                 }
-            }
+                if let Some(settle) = rows.settle.take() {
+                    settle.clear();
+                }
+                rows.settle = set_timeout_with_handle(move || self.follow(), BUTTONS_DELAY).ok();
+            });
         });
         let options = web_sys::IntersectionObserverInit::new();
         options.set_root(self.list.get_untracked().as_ref().map(AsRef::as_ref));
@@ -1081,6 +1155,31 @@ impl RowWatch {
         web_sys::IntersectionObserver::new_with_options(changed.as_ref().unchecked_ref(), &options)
             .ok()
             .map(|observer| (observer, changed))
+    }
+    /// Brings every row's buttons up to date with what the observer saw.
+    fn follow(self) {
+        let Some(seen) = self
+            .rows
+            .try_update_value(|rows| std::mem::take(&mut rows.seen))
+            .filter(|seen| !seen.is_empty())
+        else {
+            return;
+        };
+        let focused = document().active_element().and_then(|e| row_of(&e));
+        for (id, near) in seen {
+            // Buttons in use keep their focus when their row scrolls away.
+            self.show(id, near, !near && focused == Some(id));
+        }
+    }
+    /// For the list's `pointerover` and `focusin`: the row about to be used.
+    pub(in crate::app) fn reached(self, event: &web_sys::Event) {
+        if let Some(id) = event
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| row_of(&e))
+        {
+            self.show(id, true, false);
+        }
     }
     fn show(self, id: MessageId, near: bool, in_use: bool) {
         let state = self.rows.try_update_value(|rows| {
@@ -1105,8 +1204,7 @@ impl RowWatch {
         let next = event
             .related_target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-            .and_then(|e| e.closest("li[data-message-id]").ok().flatten())
-            .and_then(|row| message_id(&row));
+            .and_then(|e| row_of(&e));
         if let Some(id) = self.rows.with_value(|rows| rows.in_use)
             && next != Some(id)
         {
@@ -1116,6 +1214,10 @@ impl RowWatch {
 }
 fn message_id(row: &web_sys::Element) -> Option<MessageId> {
     row.get_attribute("data-message-id")?.parse().ok()
+}
+/// The message whose row contains `element`.
+fn row_of(element: &web_sys::Element) -> Option<MessageId> {
+    message_id(&element.closest("li[data-message-id]").ok().flatten()?)
 }
 fn watch_row(row: web_sys::Element, (rows, id, near): (RowWatch, MessageId, RwSignal<bool>)) {
     rows.add(&row, id, near);

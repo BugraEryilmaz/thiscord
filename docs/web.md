@@ -127,7 +127,9 @@ Response headers on `/app`:
 - `Cache-Control: no-store` for HTML (it names the current hashed assets);
   `public, max-age=31536000, immutable` for files that `index.html` names and whose
   names carry Trunk's content hash, so a repeat visit does not even revalidate the
-  WASM module; `no-cache` (revalidate) for all other files.
+  WASM module; `public, max-age=86400, stale-while-revalidate=604800` for fonts,
+  images and the manifest, whose names are fixed but whose old copies still work;
+  `no-cache` (revalidate) for all other files.
 - `Content-Encoding: br` or `gzip` when the browser accepts it and the bundle has a
   precompressed sibling, with `Vary: accept-encoding`. Nothing is compressed per
   request, and small transfers do not depend on a CDN.

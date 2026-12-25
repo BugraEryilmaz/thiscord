@@ -54,6 +54,14 @@ fn fingerprinted(index: &str, directory: &Path) -> std::io::Result<HashSet<Strin
     Ok(names)
 }
 
+/// Fonts and images with fixed names: an old copy still works with a new build, so
+/// a visit need not ask about them.
+fn decorative(path: &str) -> bool {
+    [".woff2", ".png", ".webmanifest"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 pub fn router(directory: &Path, public_url: &str) -> Result<Router, crate::BoxError> {
     let index = std::fs::read_to_string(directory.join("index.html"))?;
     // Hash Trunk's exact inline module bootstrap instead of allowing arbitrary JS.
@@ -109,6 +117,7 @@ pub fn router(directory: &Path, public_url: &str) -> Result<Router, crate::BoxEr
             move |request: Request, next: middleware::Next| {
                 let csp = csp.clone();
                 let immutable = fingerprinted.contains(request.uri().path());
+                let decorative = decorative(request.uri().path());
                 async move {
                     let mut response: Response = next.run(request).await;
                     let html = response
@@ -121,13 +130,17 @@ pub fn router(directory: &Path, public_url: &str) -> Result<Router, crate::BoxEr
                     let h = response.headers_mut();
                     h.insert("content-security-policy", csp);
                     // HTML names the current hashed assets and must never be
-                    // stale; files with fixed names revalidate (Last-Modified).
+                    // stale. Fonts and images with fixed names are reused for a day
+                    // and then refreshed behind the page; anything else with a fixed
+                    // name revalidates (Last-Modified).
                     h.insert(
                         header::CACHE_CONTROL,
                         HeaderValue::from_static(if html {
                             "no-store"
                         } else if found && immutable {
                             "public, max-age=31536000, immutable"
+                        } else if found && decorative {
+                            "public, max-age=86400, stale-while-revalidate=604800"
                         } else {
                             "no-cache"
                         }),

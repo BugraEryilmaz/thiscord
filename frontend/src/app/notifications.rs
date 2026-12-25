@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 #[derive(Clone, Copy)]
 pub(super) struct State {
     pub preferences: RwSignal<Preferences>,
-    connected: RwSignal<bool>,
+    pub(super) connected: RwSignal<bool>,
     saving: RwSignal<bool>,
     queue: RwSignal<thiscord_frontend::notification_queue::PreferenceQueue>,
     generation: RwSignal<Option<u32>>,
@@ -759,9 +759,11 @@ async fn connected(
     seen: &mut std::collections::VecDeque<String>,
 ) -> Result<(), ()> {
     let base = client::socket_base();
-    let (mut sink, mut stream) = WebSocket::open(&format!("{base}{SOCKET_PATH}?{GROUPS_QUERY}"))
-        .map_err(|_| ())?
-        .split();
+    let (mut sink, mut stream) = WebSocket::open(&format!(
+        "{base}{SOCKET_PATH}?{GROUPS_QUERY}&{UNREAD_QUERY}"
+    ))
+    .map_err(|_| ())?
+    .split();
     let encode = |event| {
         serde_json::to_string(&ClientFrame {
             version: VERSION,
@@ -809,6 +811,7 @@ async fn connected(
                         receive(ui, alert, replayed);
                     }
                 }
+                ServerEvent::Unread { guild_id } => super::server_unread::changed(ui, guild_id),
                 ServerEvent::Pong {} => {}
                 ServerEvent::Calls { ringing } => sync_calls(ui, ringing).await,
                 ServerEvent::Revoked {} => return Err(()),

@@ -37,6 +37,9 @@ impl Drop for Timer {
     }
 }
 
+/// Between two measurements of how late the main thread runs a timer.
+const PAUSE_MS: u32 = 2_000;
+
 /// One task for the main WebView lifetime, never overlays. Desktop snapshots stay
 /// in process memory and are exposed only through the existing admin relay.
 pub fn install() {
@@ -63,19 +66,24 @@ pub fn install() {
     leptos::task::spawn_local(async move {
         let mut ticks = 0_u64;
         loop {
+            // A hidden window measures nothing and reports what there is once a minute.
+            let hidden = document.hidden();
             let before = now();
             let epoch = visibility.get();
-            let visible = !document.hidden();
-            gloo_timers::future::TimeoutFuture::new(1000).await;
-            if visible
+            let pause = if hidden { 60_000 } else { PAUSE_MS };
+            gloo_timers::future::TimeoutFuture::new(pause).await;
+            if !hidden
                 && !document.hidden()
                 && epoch == visibility.get()
                 && let Some(elapsed) = before.zip(now()).map(|(a, b)| b - a)
             {
-                observe(3, ((elapsed - 1000.0).max(0.0) * 1000.0) as u64);
+                observe(
+                    3,
+                    ((elapsed - f64::from(PAUSE_MS)).max(0.0) * 1000.0) as u64,
+                );
             }
             ticks = ticks.wrapping_add(1);
-            if ticks.is_multiple_of(10) && crate::account_client::desktop() {
+            if (hidden || ticks.is_multiple_of(5)) && crate::account_client::desktop() {
                 let _: Result<(), _> = crate::account_client::native(
                     "performance_report",
                     serde_json::json!({"measurements":snapshot()}),

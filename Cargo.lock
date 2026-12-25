@@ -8647,6 +8647,7 @@ version = "0.1.71"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
  "uuid",

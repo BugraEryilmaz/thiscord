@@ -8,13 +8,14 @@ use serde_json::json;
 use thiscord_frontend::voice_cues::SelfCue;
 use thiscord_shared::{ChannelId, GuildId, audio::*, voice::VoiceStatus};
 
-/// Status poll interval during a call or device test, and otherwise. A change
-/// between the two ends an idle wait at once.
+/// Status poll interval during a call or device test.
 const ACTIVE_POLL_MS: f64 = 500.0;
-const IDLE_POLL_MS: f64 = 2000.0;
-/// In the web client nothing outside this page changes the status: joining a call
-/// or starting a test ends the wait, and this only bounds it.
-const WEB_IDLE_POLL_MS: f64 = 60_000.0;
+/// Otherwise nothing outside this window changes the status unannounced: joining a
+/// call or starting a test ends the wait, global shortcuts and the overlay send
+/// `TOGGLED_EVENT`, and this only bounds it.
+const IDLE_POLL_MS: f64 = 60_000.0;
+/// The admin relay of another device's audio announces nothing.
+const REMOTE_IDLE_POLL_MS: f64 = 2_000.0;
 /// Every Nth status poll (2 s at the active 500 ms cadence) requests the full
 /// quality report for the connection tooltip and diagnostics; the others fetch
 /// only live levels, speaking state and volumes.
@@ -381,8 +382,8 @@ pub(super) fn AudioHost(ui: Ui) -> impl IntoView {
                     .audio_status
                     .with(|s| s.as_ref().is_some_and(|s| s.running))
         });
-        let idle_ms = if browser_voice(ui) {
-            WEB_IDLE_POLL_MS
+        let idle_ms = if ui.audio_control.is_remote() {
+            REMOTE_IDLE_POLL_MS
         } else {
             IDLE_POLL_MS
         };

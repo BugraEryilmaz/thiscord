@@ -335,7 +335,8 @@ Other changes, pinned by tests rather than benchmarks:
   admission and RED history. RTP writes for screen video, shared audio and the camera
   relay that complete on their first poll build no timeout timer.
 - Web: a due voice-activation gate runs before an incoming signaling message is
-  parsed.
+  parsed. (Since replaced: voice activation, and with it the sent microphone, runs on
+  the browser's audio thread, see [audio.md](audio.md).)
 - A keyframe request on a static share wakes the encoder worker: served in about
   1.4 ms in the static-source unit test, versus 37–46 ms when only the flag is set
   (the worker otherwise sleeps up to 100 ms). The test now fails above 15 ms.
@@ -352,8 +353,8 @@ Other changes, pinned by tests rather than benchmarks:
   once instead of once per playback slot.
 - The desktop camera publisher's keepalive is a long-poll: it returns as soon as the
   viewer budget changes (or after 1 s, renewing the 3 s lease) instead of polling
-  every 500 ms. The desktop UI polls `voice_status` every 2 s without a call (joins
-  fetch it directly), 500 ms during one. Web and desktop ICE gathering waits wake on
+  every 500 ms. The desktop UI polls `voice_status` every 60 s without a call (joins
+  fetch it directly), 500 ms during one; the hidden voice overlay waits for an event. Web and desktop ICE gathering waits wake on
   `icegatheringstatechange` instead of 50 ms polls.
 
 Browser run (web client): the `/app` bundle from this branch, served by a local

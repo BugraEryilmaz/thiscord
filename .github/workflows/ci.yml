@@ -280,6 +280,7 @@ jobs:
           cargo clippy -p thiscord-frontend --lib --bin thiscord-voice-bot --features voice-bot --locked -- -D warnings
           cargo test -p thiscord-frontend --lib --features voice-bot --locked bot::
           cargo test -p thiscord-frontend --lib --features voice-bot --locked virtual_devices::
+          cargo test -p thiscord-frontend --test voice_under_load --features voice-bot --locked
       - name: Scripting bot SDK and examples (no desktop or DSP)
         run: |
           cargo clippy -p thiscord-frontend --lib --example bot_echo --example bot_music --example bot_manage --features scripting-bot --locked -- -D warnings

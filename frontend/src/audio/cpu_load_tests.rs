@@ -10,37 +10,10 @@ fn delays(promoted: bool, count: u32) -> Vec<Duration> {
     let result = runtime.block_on(async {
         // The test's own thread is not pinned or promoted: run on the call threads.
         tokio::spawn(async move {
-            let (a, ag, _) = peer().await.unwrap();
-            let (b, bg, mut received) = peer().await.unwrap();
-            let microphone = track(7);
-            a.add_track(microphone.clone() as Arc<dyn TrackLocal>)
-                .await
-                .unwrap();
-            connect(&a, &ag, &b, &bg).await.unwrap();
-            let packet = |n: u32| rtp::Packet {
-                header: rtp::header::Header {
-                    version: 2,
-                    sequence_number: n as u16,
-                    timestamp: n * 960,
-                    ssrc: 7,
-                    payload_type: 111,
-                    ..Default::default()
-                },
-                payload: bytes::Bytes::from_static(&[0xf8; 80]),
-            };
-            // Connected once a packet arrives.
-            let mut warmup = 0;
-            while received.try_recv().is_err() {
-                let _ = microphone.write_rtp(packet(warmup)).await;
-                warmup += 1;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            while received.try_recv().is_ok() {}
-
+            let mut link = loopback(7).await.unwrap();
             let load = cpu_load::Load::start();
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let first = warmup + 1;
+            const FIRST: u16 = 1_000;
             let (frames, mut encoded) = mpsc::channel(5);
             cpu_load::every_20_ms(count, move |n| {
                 let _ = frames.try_send((n, Instant::now()));
@@ -53,22 +26,21 @@ fn delays(promoted: bool, count: u32) -> Vec<Duration> {
                     frame = encoded.recv(), if open => match frame {
                         Some((n, at)) => {
                             sent[n as usize] = Some(at);
-                            microphone.write_rtp(packet(first + n)).await.unwrap();
+                            let payload = bytes::Bytes::from_static(&[0xf8; 80]);
+                            link.send(FIRST + n as u16, (n + 1) * 960, payload).await.unwrap();
                         }
                         None => open = false,
                     },
-                    packet = tokio::time::timeout(Duration::from_secs(1), received.recv()) => {
+                    packet = tokio::time::timeout(Duration::from_secs(1), link.received.recv()) => {
                         let Ok(Some(packet)) = packet else { break };
-                        let n = u32::from(packet.header.sequence_number).wrapping_sub(first);
-                        if let Some(Some(at)) = sent.get(n as usize) {
+                        let n = usize::from(packet.header.sequence_number.wrapping_sub(FIRST));
+                        if let Some(Some(at)) = sent.get(n) {
                             delays.push(at.elapsed());
                         }
                     }
                 }
             }
             drop(load);
-            let _ = a.close().await;
-            let _ = b.close().await;
             delays
         })
         .await

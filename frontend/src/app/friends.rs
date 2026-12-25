@@ -1,6 +1,6 @@
 use super::chat::{
-    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, RowWatch,
-    StatusPill, Target, Thread,
+    Attachments, Composer, ComposerBox, FirstRows, MessageFrame, MessageText, PendingRows, Room,
+    RowWatch, StatusPill, Target, Thread,
 };
 use super::{
     Field, Ui,
@@ -20,6 +20,7 @@ use thiscord_frontend::{
 };
 use thiscord_shared::{
     MessageId,
+    frames::COMPRESSED_QUERY,
     friends::*,
     ids::{CallId, ConversationId},
 };
@@ -581,7 +582,7 @@ async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
     let base = account_client::socket_base();
     // Older servers ignore the queries and keep sending whole snapshots.
     let (mut sink, mut stream) = WebSocket::open(&format!(
-        "{base}{FRIENDS_SOCKET_PATH}?{RETAINED_HISTORY_QUERY}&{CHANGES_QUERY}"
+        "{base}{FRIENDS_SOCKET_PATH}?{RETAINED_HISTORY_QUERY}&{CHANGES_QUERY}&{COMPRESSED_QUERY}"
     ))
     .map_err(|_| ())?
     .split();
@@ -610,10 +611,10 @@ async fn connected(ui: Ui, token: &str, wake: &Wake) -> Result<(), ()> {
                 Box::pin(gloo_timers::future::TimeoutFuture::new(25000)),
             )
             .await;
-            let Either::Left((Some(Ok(Message::Text(text))), _)) = incoming else {
+            let Either::Left((Some(Ok(message)), _)) = incoming else {
                 return Err(());
             };
-            let frame: ServerFrame = serde_json::from_str(&text).map_err(|_| ())?;
+            let frame: ServerFrame = super::frames::read(message).ok_or(())?;
             if frame.version != VERSION {
                 return Err(());
             }
@@ -1198,14 +1199,17 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         }
     });
     let list = thread.list;
-    Effect::new(move |_| {
-        if !search.active.get() {
+    // Search hid the list, which forgets its position.
+    Effect::new(move |was_searching: Option<bool>| {
+        let searching = search.active.get();
+        if !searching && was_searching == Some(true) {
             request_animation_frame(move || {
                 if let Some(node) = list.get_untracked() {
                     node.set_scroll_top(saved_top.get_value());
                 }
             });
         }
+        searching
     });
     let acknowledged = StoredValue::new(None);
     let reading = StoredValue::new(false);
@@ -1280,6 +1284,20 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         ui.page.track();
         acknowledge();
     });
+    let first_rows = FirstRows::new(
+        move || {
+            let newest = bottom.get()
+                && !past.get()
+                && first_unread.get().is_none()
+                && direct.pending_jump.get().is_none();
+            (messages.with(|m| !m.is_empty()), newest)
+        },
+        move || {
+            if bottom.get_untracked() {
+                direct.scroll_to_bottom();
+            }
+        },
+    );
     let is_group = move || group.with(Option::is_some);
     let group_title = move || {
         group.with(|g| {
@@ -1443,7 +1461,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
         <For each=move ||{let (connected,channel)=ui.voice.with(|v|(v.connected,v.channel_id));ui.friends.snapshot.with(|s|s.calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id).chain(s.group_calls.iter().filter(|c|c.conversation_id==id).map(|c|c.id)).filter(|c|connected && channel.is_some_and(|ch|ch.as_uuid()==c.as_uuid())).collect::<Vec<_>>())} key=|c|*c children=move |call|view!{
             <div class="private-call-media"><super::screen::ScreenViewer ui=ui guild=thiscord_shared::GuildId::from_uuid(call.as_uuid()) channel=thiscord_shared::ChannelId::from_uuid(call.as_uuid()) compact=true/></div>
         }/>
-        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());super::wake::set_changed(bottom,node.scroll_height()-node.scroll_top()-node.client_height()<80);} on:focusout=move |e|direct.rows.focus_left(&e)>
+        <div node_ref=list class="private-messages min-h-0 flex-1 overflow-y-auto p-4" style:display=move ||if search.active.get(){"none"}else{""} on:scroll=move |_|if !search.active.get_untracked() && let Some(node)=list.get(){saved_top.set_value(node.scroll_top());super::wake::set_changed(bottom,node.scroll_height()-node.scroll_top()-node.client_height()<80);} on:pointerover=move |e|direct.rows.reached(&e) on:focusin=move |e|direct.rows.reached(&e) on:focusout=move |e|direct.rows.focus_left(&e)>
             <Show when=move ||older.get().is_some()><button class="mb-4 text-sm text-brand disabled:opacity-50" disabled=move ||loading.get() on:click=move |_| {
                 let before=older.get_untracked();if loading.get_untracked(){return;}pending_jump.set(None);highlight.set(None);loading.set(true);past.set(true);ui.friends.before.set(before.clone());
 
@@ -1461,7 +1479,7 @@ fn Conversation(ui: Ui, id: ConversationId) -> impl IntoView {
                     <p>{move ||if is_group(){if group.with(|g|g.as_ref().is_some_and(|g|g.name.trim().is_empty())){thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your group with {}.", group_title())}else{thiscord_frontend::localized_format!(crate::i18n::language(), "Welcome to {}. This is the beginning of the group.", group_title())}}else{thiscord_frontend::localized_format!(crate::i18n::language(), "This is the beginning of your private conversation with {}.", friend.get().map(|f|f.person.display_name).unwrap_or_default())}}</p>
                 </div>
             </Show>
-            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().map(|row|(language,row.clone())).collect::<Vec<_>>())} key=|(language,row)|(*language,row.id) children=move |(_,row)|view!{<DirectRow direct composer row people=people.into()/>}/></ol>
+            <ol aria-label=move ||crate::i18n::t("Private messages")><For each=move ||{let language=crate::i18n::language();messages.with(|rows|rows.iter().skip(first_rows.missing(rows.len())).map(|row|(language,row.clone())).collect::<Vec<_>>())} key=|(language,row)|(*language,row.id) children=move |(_,row)|view!{<DirectRow direct composer row people=people.into()/>}/></ol>
             <PendingRows room/>
         </div>
         <ComposerBox room composer typing hidden=search.active

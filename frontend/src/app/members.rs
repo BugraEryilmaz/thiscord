@@ -323,8 +323,10 @@ fn Row(
     }
 }
 
-/// Rows added at a time: more than a tall window shows.
+/// Rows in the first frame: more than a tall window shows.
 const FIRST_ROWS: usize = 40;
+/// A row's height with its gap, in CSS pixels; a status line adds a little.
+const ROW_HEIGHT: f64 = 46.0;
 
 #[component]
 fn Group(
@@ -333,10 +335,11 @@ fn Group(
     title: Signal<String>,
     heading: String,
     members: Memo<Vec<GuildMember>>,
-    /// Rows of this group that exist yet (see `Panel`).
+    /// Rows of this group near enough to the view to exist (see `Panel`).
     shown: Memo<usize>,
     roving: super::keyboard::Roving<thiscord_shared::AccountId>,
 ) -> impl IntoView {
+    let missing = Memo::new(move |_| members.with(Vec::len).saturating_sub(shown.get()));
     view! {
         <Show when=move || members.with(|m| !m.is_empty())>
             <section aria-labelledby=heading.clone()>
@@ -346,6 +349,9 @@ fn Group(
                 <ul role="list" class="space-y-0.5">
                     <For each=move || members.with(|m| m[..shown.get().min(m.len())].to_vec()) key=row_key
                         children=move |member| view! {<Row ui guild member roving/>}/>
+                    {move || (missing.get() > 0).then(|| view! {
+                        <li aria-hidden="true" style:height=format!("{}px", missing.get() as f64 * ROW_HEIGHT)></li>
+                    })}
                 </ul>
             </section>
         </Show>
@@ -356,6 +362,19 @@ fn Group(
 /// narrow ones show it as an overlay drawer with a backdrop.
 #[component]
 pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
+    // Rows exist down to two window heights below the top of the view; blank space
+    // of their size stands for the rest, so the scrollbar is right.
+    let budget = RwSignal::new(FIRST_ROWS);
+    let scroller = NodeRef::<leptos::html::Div>::new();
+    let grow = move || {
+        if let Some(view) = scroller.get_untracked() {
+            let reach = f64::from(view.scroll_top()) + 2.0 * f64::from(view.client_height());
+            let needed = (reach / ROW_HEIGHT).ceil() as usize;
+            if needed > budget.get_untracked() {
+                budget.set(needed);
+            }
+        }
+    };
     // Resizes while no channel was open were not observed; resync on mount.
     ui.members.narrow.set(narrow());
     let resize = window_event_listener(leptos::ev::resize, move |_| {
@@ -364,6 +383,7 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
             ui.members.narrow.set(now);
             ui.members.drawer.set(false);
         }
+        grow();
     });
     on_cleanup(move || {
         resize.remove();
@@ -410,22 +430,24 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
         },
         || None,
     );
-    // A few hundred rows would hold up the conversation that opens with them, so
-    // the list grows by a screenful per frame until it is complete.
-    let budget = RwSignal::new(FIRST_ROWS);
-    Effect::new(move |_| {
-        let target = list.with(Vec::len);
-        if budget.get() < target {
-            request_animation_frame(move || {
-                set_timeout(
-                    move || {
-                        budget.try_update(|rows| *rows += FIRST_ROWS);
-                    },
-                    std::time::Duration::ZERO,
-                );
-            });
+    let last_row = move |event: &web_sys::KeyboardEvent| {
+        let rows = list.with_untracked(Vec::len);
+        if event.key() != "End" || budget.get_untracked() >= rows {
+            return false;
         }
-    });
+        budget.set(rows);
+        request_animation_frame(move || {
+            if let Some(view) = scroller.get_untracked()
+                && let Ok(items) = view.query_selector_all("[data-rove]")
+                && let Some(last) = items.item(items.length().saturating_sub(1))
+                && let Some(last) = last.dyn_ref::<web_sys::HtmlElement>()
+            {
+                let _ = last.focus();
+            }
+        });
+        event.prevent_default();
+        true
+    };
     // Opening the drawer moves focus into it; closing returns focus to the toggle.
     let close_button = NodeRef::<leptos::html::Button>::new();
     Effect::new(move |_| {
@@ -462,7 +484,8 @@ pub(super) fn Panel(ui: Ui, guild: GuildId) -> impl IntoView {
                 <button node_ref=close_button type="button" class="icon-button member-drawer-close" aria-label=move || crate::i18n::t("Close member list")
                     on:click=move |_| close()><Icon kind=Glyph::Close/></button>
             </header>
-            <div class="member-panel-scroll" data-rove-list on:keydown=move |e| super::keyboard::rove(&e)>
+            <div node_ref=scroller class="member-panel-scroll" data-rove-list on:scroll=move |_| grow()
+                on:keydown=move |e| if !last_row(&e) {super::keyboard::rove(&e);}>
                 <Show when=move || list.with(Vec::is_empty)>
                     <p class="px-2 py-4 text-sm text-white/60" role="status">{move ||
                         if ui.socket_status.get() == super::chat::ConnectionStatus::Connected { crate::i18n::t("Loading members…") }

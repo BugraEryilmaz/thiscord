@@ -31,8 +31,8 @@ mod thread;
 pub(super) use attachments::DownloadHost;
 pub(super) use attachments::{Permit as AttachmentPermit, transfer as attachment_transfer};
 pub(super) use thread::{
-    Attachments, Composer, ComposerBox, MessageFrame, MessageText, PendingRows, Room, RowWatch,
-    StatusPill, Target, Thread,
+    Attachments, Composer, ComposerBox, FirstRows, MessageFrame, MessageText, PendingRows, Room,
+    RowWatch, StatusPill, Target, Thread,
 };
 
 /// What a channel showed when it closed: its newest messages and the page before.
@@ -235,6 +235,11 @@ impl Chat {
         if self.bottom.get_untracked() {
             if node.scroll_height() - node.client_height() - node.scroll_top() > 1 {
                 self.write_top(&node, f64::from(node.scroll_height()));
+            } else {
+                // The browser may have moved here itself, anchoring to a row while
+                // others appeared above. Its scroll event comes later, perhaps after
+                // a new message: that is not the user leaving the live edge.
+                self.programmatic_top.set(Some(node.scroll_top()));
             }
         } else if let Some(keep) = self.keep.get_untracked()
             && let Some(row) = self.row(&keep.id)
@@ -725,9 +730,13 @@ thread_local! {
 }
 fn open() -> Result<WebSocket, String> {
     let base = crate::account_client::socket_base();
-    // Older servers ignore the query; current ones then announce restarts.
-    WebSocket::open(&format!("{base}{SOCKET_PATH}?{RESTART_NOTICE_QUERY}"))
-        .map_err(|_| crate::i18n::t("Cannot open chat connection").into())
+    // Older servers ignore the queries; current ones then announce restarts and
+    // compress large frames.
+    WebSocket::open(&format!(
+        "{base}{SOCKET_PATH}?{RESTART_NOTICE_QUERY}&{}",
+        thiscord_shared::frames::COMPRESSED_QUERY
+    ))
+    .map_err(|_| crate::i18n::t("Cannot open chat connection").into())
 }
 /// Starts connecting before the token is known; the token is the first frame.
 pub(super) fn open_early() {
@@ -778,12 +787,11 @@ async fn connected(
                 Box::pin(gloo_timers::future::TimeoutFuture::new(25000)),
             )
             .await;
-            let text = match incoming {
-                futures_util::future::Either::Left((Some(Ok(Message::Text(text))), _)) => text,
-                _ => return Err("Connection interrupted".to_string()),
+            let futures_util::future::Either::Left((Some(Ok(message)), _)) = incoming else {
+                return Err("Connection interrupted".to_string());
             };
-            let frame: ServerFrame = serde_json::from_str(&text)
-                .map_err(|_| crate::i18n::t("Invalid socket response"))?;
+            let frame: ServerFrame = super::frames::read(message)
+                .ok_or_else(|| crate::i18n::t("Invalid socket response"))?;
             if frame.version != SOCKET_VERSION {
                 return Err("Unsupported socket version".into());
             }
@@ -1248,6 +1256,23 @@ pub(super) fn ChatPanel(
             observe_size(node.unchecked_ref(), move || chat.settle());
         }
     });
+    let first_rows = FirstRows::new(
+        move || {
+            let newest = chat.bottom.get()
+                && chat.first_unread.get().is_none()
+                && chat.reveal.get().is_none()
+                && ui.chat_jump.get().is_none();
+            (chat.messages.with(|m| !m.is_empty()), newest)
+        },
+        // At once, not with the rows' ResizeObserver: a message may arrive before it
+        // runs, and the browser's own correction would look like the user's scroll.
+        move || {
+            leptos::task::spawn_local(async move {
+                leptos::task::tick().await;
+                chat.settle();
+            });
+        },
+    );
     let pending_rows = NodeRef::<leptos::html::Ul>::new();
     for rows in [chat.rows, pending_rows] {
         Effect::new(move |_| {
@@ -1324,7 +1349,8 @@ pub(super) fn ChatPanel(
             // scroller, or reaching the live edge would shift the content.
             <div class="relative flex min-h-0 flex-1 flex-col" style:display=move ||if list_hidden.get(){"none"}else{""}>
             <div node_ref=chat.list role="region" tabindex="0" aria-label=move || crate::i18n::t("Messages") class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain p-4"
-                style:padding-bottom=move || chat.messages.with(|m| m.newer).then_some("3.5rem") on:scroll=move |_|chat.scrolled() on:focusout=move |e|chat.watch.focus_left(&e)>
+                style:padding-bottom=move || chat.messages.with(|m| m.newer).then_some("3.5rem") on:scroll=move |_|chat.scrolled()
+                on:pointerover=move |e|chat.watch.reached(&e) on:focusin=move |e|chat.watch.reached(&e) on:focusout=move |e|chat.watch.focus_left(&e)>
                 <div class="h-10">
                     <Show when=move || chat.messages.with(|m| m.older.is_some())>
                         <button class="text-sm text-brand underline" disabled=move || chat.history_loading.get()
@@ -1337,7 +1363,10 @@ pub(super) fn ChatPanel(
                         each=move || {
                             // Row labels are fixed text: a new language remounts them.
                             let generation = (chat.rows_generation.get(), crate::i18n::language());
-                            chat.messages.with(|cache| cache.ordered().map(|(id, row)| (generation, id, row.clone())).collect::<Vec<_>>())
+                            chat.messages.with(|cache| {
+                                let missing = first_rows.missing(cache.len());
+                                cache.ordered().skip(missing).map(|(id, row)| (generation, id, row.clone())).collect::<Vec<_>>()
+                            })
                         }
                         key=|(generation, id, _)| (*generation, *id)
                         children=move |(_, id, row)| view! { <MessageRow chat id row composer/> }

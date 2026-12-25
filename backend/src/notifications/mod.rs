@@ -41,6 +41,8 @@ pub(crate) struct Candidate {
     /// Targets a group conversation: routed only to clients that can open it
     /// (`GROUPS_QUERY`), never to released clients without group support.
     pub group: bool,
+    /// Never an alert: tells clients with `UNREAD_QUERY` that counts changed.
+    silent: bool,
 }
 impl Candidate {
     pub(crate) fn new(target: Target, kind: Kind, title: String, actor: Option<AccountId>) -> Self {
@@ -55,6 +57,7 @@ impl Candidate {
             call_id: None,
             version: None,
             group: false,
+            silent: false,
         }
     }
     fn release(version: String) -> Self {
@@ -73,6 +76,7 @@ struct Route {
     account: AccountId,
     kinds: Vec<Kind>,
     groups: bool,
+    unread: bool,
     sender: mpsc::Sender<Candidate>,
 }
 fn routes() -> &'static Mutex<HashMap<Uuid, Route>> {
@@ -101,6 +105,7 @@ pub(crate) fn test_listener(account: AccountId) -> TestListener {
             account,
             kinds: Kind::ALL.to_vec(),
             groups: true,
+            unread: true,
             sender,
         },
     );
@@ -114,6 +119,7 @@ pub(crate) fn publish(event: Candidate) {
     routes().lock().unwrap().retain(|_, route| {
         if !route.kinds.contains(&event.kind)
             || (event.group && !route.groups)
+            || (event.silent && !route.unread)
             || event.actor == Some(route.account)
             || event
                 .recipients
@@ -129,6 +135,23 @@ pub(crate) fn publish(event: Candidate) {
             route.sender.try_send(event.clone()),
             Err(mpsc::error::TrySendError::Closed(_))
         )
+    });
+}
+/// Call after commit: messages of this channel were deleted, or read by the only
+/// recipient. Delivery authorizes the channel like an alert.
+pub(crate) fn unread_changed(
+    guild_id: thiscord_shared::GuildId,
+    channel_id: thiscord_shared::ChannelId,
+    recipients: Vec<AccountId>,
+) {
+    let target = Target::Channel {
+        guild_id,
+        channel_id,
+    };
+    publish(Candidate {
+        recipients: Some(recipients),
+        silent: true,
+        ..Candidate::new(target, Kind::GuildMessage, String::new(), None)
     });
 }
 // Only connected accounts are routing hints. The guild lock held by the send
@@ -259,16 +282,19 @@ async fn upgrade(
     };
     // Web client: cookie-derived bearer, used only when the frame token is empty.
     let upgrade_token = auth::bearer(&headers);
-    let groups = query
-        .as_deref()
-        .is_some_and(|q| q.split('&').any(|p| p == GROUPS_QUERY));
+    let wants = |option: &str| {
+        query
+            .as_deref()
+            .is_some_and(|q| q.split('&').any(|p| p == option))
+    };
+    let (groups, unread) = (wants(GROUPS_QUERY), wants(UNREAD_QUERY));
     ws.max_message_size(4096)
         .max_frame_size(4096)
         .on_upgrade(move |socket| async move {
             // A planned restart ends the socket; the client reconnects to the
             // next process (and replays still-ringing calls) as after any drop.
             tokio::select! {
-                _ = serve(socket, pool, upgrade_token, groups, ticket) => {}
+                _ = serve(socket, pool, upgrade_token, groups, unread, ticket) => {}
                 _ = shutdown.drained() => {}
             }
         })
@@ -299,6 +325,7 @@ async fn serve(
     pool: DbPool,
     upgrade_token: String,
     groups: bool,
+    unread: bool,
     mut ticket: crate::limits::Ticket,
 ) {
     let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await
@@ -356,6 +383,7 @@ async fn serve(
             account: session.account_id,
             kinds: kinds.clone(),
             groups,
+            unread,
             sender,
         },
     );
@@ -463,9 +491,11 @@ async fn serve(
                 if reusable && let Some((_, _, _, authorized, grant)) = grants.iter().find(|(target, kind, at, authorized, _)| {
                     (*target, *kind) == key && at.elapsed() < ALERT_AUTHORIZATION_RECHECK && authorized.current()
                 }) {
+                    let hint = unread.then(|| grant.unread(&candidate)).flatten();
                     let (authorized, alert) = (authorized.clone(), store::granted(candidate, session.account_id, grant));
                     let Some(_delivery) = authorized.deliver() else { continue; };
-                    if let Some(alert) = alert && send(&mut socket, ServerEvent::Alert { alert }).await.is_err() { break; }
+                    let event = alert.map(|alert| ServerEvent::Alert { alert }).or(hint);
+                    if let Some(event) = event && send(&mut socket, event).await.is_err() { break; }
                     continue;
                 }
                 // Overload skips this alert (like one missed while offline), never the socket.
@@ -476,6 +506,7 @@ async fn serve(
                 };
                 let p = pool.clone(); let t = token.clone();
                 let checked_at = Instant::now();
+                let quiet = candidate.clone();
                 let result = crate::performance::blocking(move || { let _permit = permit; store::alert(&p, &t, candidate, groups) }).await;
                 if matches!(&result, Ok(Err(error)) if error.transient()) {
                     // Fail closed: this alert is skipped, like one missed while offline.
@@ -484,6 +515,7 @@ async fn serve(
                 }
                 let Ok(Ok((alert, grant))) = result else { break; };
                 trouble.clear();
+                let hint = grant.as_ref().filter(|_| unread).and_then(|grant| grant.unread(&quiet));
                 if let Some(grant) = grant {
                     grants.retain(|(target, kind, at, _, _)| (*target, *kind) != key && at.elapsed() < ALERT_AUTHORIZATION_RECHECK);
                     if grants.len() >= MAX_ALERT_GRANTS { grants.clear(); }
@@ -493,7 +525,7 @@ async fn serve(
                 if let Some(alert) = alert {
                     if send(&mut socket, ServerEvent::Alert { alert }).await.is_err() { break; }
                     if let Some(id) = call_id { delivered_calls.insert(id); }
-                }
+                } else if let Some(hint) = hint && send(&mut socket, hint).await.is_err() { break; }
             }
             _ = maintenance.tick() => {
                 if last_seen.elapsed() > Duration::from_secs(35) { break; }

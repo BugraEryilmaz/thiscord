@@ -62,6 +62,9 @@ async fn web_app_bundle_has_scoped_routes_spa_fallback_and_csp() {
             match path {
                 _ if html => "no-store",
                 WASM | SCRIPT => "public, max-age=31536000, immutable",
+                "/app/manifest.webmanifest" | "/app/brand-assets/logo.png" => {
+                    "public, max-age=86400, stale-while-revalidate=604800"
+                }
                 _ => "no-cache",
             },
             "{path}"
@@ -129,7 +132,7 @@ async fn web_app_bundle_has_scoped_routes_spa_fallback_and_csp() {
             response
                 .headers()
                 .get("cache-control")
-                .is_none_or(|v| v != "public, max-age=31536000, immutable"),
+                .is_none_or(|v| v == "no-cache"),
             "{path}"
         );
         assert!(

@@ -39,6 +39,12 @@ Outside voice a stopped cue is cut off at once; in voice the mixer finishes the
 current cue. A notification socket reconnect ends the ring: the replayed call
 restores its banner silently, as before.
 
+A client that opens the socket with `?unread=1` (`notifications::UNREAD_QUERY`) also
+receives `unread` with a server's ID when messages it may read changed without an
+alert: sent to a muted channel, deleted, or read on another device. The event carries
+no counts; the client reads them again ([navigation](navigation.md)). Channel access is
+checked like an alert's.
+
 Right-click a channel or conversation for notification settings or hover **Mute**
 to choose 15 minutes, 1 hour, 1 day, 30 days, until manually unmuted, or Unmute.
 The submenu also opens with a click, Enter, Space or Right Arrow; Left Arrow or

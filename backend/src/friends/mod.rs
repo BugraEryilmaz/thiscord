@@ -6,6 +6,7 @@ mod typing;
 use crate::{
     auth::{self, Failure},
     db::DbPool,
+    frames::Socket,
 };
 pub use attachments::start_cleanup as start_attachment_cleanup;
 use axum::{
@@ -13,7 +14,7 @@ use axum::{
     extract::{
         ConnectInfo, DefaultBodyLimit, RawQuery, State, WebSocketUpgrade,
         rejection::JsonRejection,
-        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
+        ws::{Message, rejection::WebSocketUpgradeRejection},
     },
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response as HttpResponse},
@@ -221,6 +222,7 @@ async fn upgrade(
     ws.max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
         .on_upgrade(move |socket| async move {
+            let socket = Socket::new(socket, query.as_deref());
             // A planned restart ends the socket; the client reconnects as after
             // any drop and re-reads its bounded live window.
             tokio::select! {
@@ -241,22 +243,16 @@ fn frame(message: Message) -> Option<ClientEvent> {
     let frame: ClientFrame = serde_json::from_str(&text).ok()?;
     (frame.version == VERSION).then_some(frame.event)
 }
-async fn send(socket: &mut WebSocket, event: ServerEvent) -> Result<(), ()> {
+async fn send(socket: &mut Socket, event: ServerEvent) -> Result<(), ()> {
     let data = serde_json::to_string(&ServerFrame {
         version: VERSION,
         event,
     })
     .map_err(|_| ())?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        socket.send(Message::Text(data.into())),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())
+    socket.json(data).await
 }
 async fn serve(
-    mut socket: WebSocket,
+    mut socket: Socket,
     pool: DbPool,
     upgrade_token: String,
     accepts: Accepts,
