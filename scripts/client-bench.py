@@ -694,6 +694,15 @@ class Bench:
         divider = b.js("document.querySelector('.unread-divider')?.closest('li').textContent.includes('unread one')")
         cleared = b.js("__until(() => !__channel('text-2-2').querySelector('.channel-badge'), 8000)")
         check("unread badge, divider and acknowledgement", badge == "2" and divider and cleared, [badge, divider, cleared])
+        # Up and back down before the older page arrives: the newest message is still followed.
+        def latency(ms): b.call("Network.emulateNetworkConditions", offline=False, latency=ms, downloadThroughput=-1, uploadThroughput=-1)
+        self.open("text-1-6"); time.sleep(.6); latency(400)
+        asked = b.js("""(async () => { __scroll(0); await __painted(); await __painted(); const asked = __button('Load older messages')?.disabled;
+            __scroll(__list().scrollHeight); await __painted(); return asked; })()""")
+        time.sleep(.8); latency(0); bob.send(self.home, "text-1-6", "after a glance upwards")
+        b.js("__until(() => __rows().at(-1).textContent.includes('a glance upwards'))"); time.sleep(.3)
+        distance = b.js("__list().scrollHeight - __list().scrollTop - __list().clientHeight")
+        check("a glance upwards while older messages load keeps following", asked and distance <= 2, [asked, distance])
         # Opened the moment the badge appears, while its messages are still arriving.
         below = []
         for i in range(8):

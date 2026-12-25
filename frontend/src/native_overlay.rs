@@ -255,7 +255,7 @@ pub fn start(app: &tauri::AppHandle) -> tauri::Result<()> {
             if visible != show {
                 if show {
                     state.visible.store(true, Ordering::Relaxed);
-                    state.shown.notify_one();
+                    state.shown.notify_waiters();
                     let _ = window.show();
                 } else {
                     let _ = window.hide();
@@ -445,8 +445,11 @@ pub async fn overlay_enable(app: tauri::AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 pub async fn overlay_snapshot(app: tauri::AppHandle) -> Result<Option<OverlaySnapshot>, String> {
     let state = app.state::<OverlayState>();
+    // Registered before looking, so that showing in between is not missed.
+    let mut shown = std::pin::pin!(state.shown.notified());
+    shown.as_mut().enable();
     if !state.visible.load(Ordering::Relaxed) {
-        let _ = tokio::time::timeout(Duration::from_secs(60), state.shown.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(60), shown).await;
         if !state.visible.load(Ordering::Relaxed) {
             return Ok(None);
         }

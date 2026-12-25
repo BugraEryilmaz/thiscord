@@ -538,7 +538,11 @@ impl Chat {
                         }
                         SnapshotStatus::Cancelled => return,
                     }
-                    self.bottom.set(false);
+                    // Back at the newest message meanwhile, which rows inserted above
+                    // would lose: the next scroll up asks again.
+                    if self.bottom.get_untracked() {
+                        return;
+                    }
                     self.messages.update_untracked(|m| m.older = history.older);
                     self.merge_batch(history.messages, Merge::Older);
                 }

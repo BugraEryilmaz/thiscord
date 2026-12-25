@@ -191,6 +191,7 @@ async fn apply(ui: Ui, response: AccountResponse) {
 }
 async fn clear_local(ui: Ui) {
     servers::reset_session(ui);
+    servers::discard_launch();
     voice_message::stop_all();
     if client::desktop() {
         let _ = client::native::<()>("voice_message_reset", serde_json::json!({})).await;

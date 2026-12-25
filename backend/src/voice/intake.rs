@@ -10,6 +10,8 @@ const WAITED: Duration = Duration::from_millis(300);
 const LIVE: Duration = Duration::from_millis(80);
 /// Packets in a row that arrive faster than they were spoken: a queue emptying.
 const EMPTYING: u8 = 3;
+/// Packets in a row that arrive as they were spoken: nothing is queued.
+const EVEN: u8 = 5;
 /// Packets that waited, per second. A connection queues far less than this.
 const MAX_WAITED_PACKETS: usize = 1_000;
 
@@ -26,6 +28,7 @@ struct Clock {
     /// Microseconds on the way beyond what this track's audio usually takes.
     waited: i64,
     hurried: u8,
+    even: u8,
     emptying: bool,
 }
 
@@ -80,6 +83,7 @@ impl Intake {
                 timestamp,
                 waited: 0,
                 hurried: 0,
+                even: 0,
                 emptying: false,
             });
             return false;
@@ -91,12 +95,22 @@ impl Intake {
         clock.waited = clock.waited.saturating_add(spacing - spoken).max(0);
         if spacing * 4 < spoken * 3 {
             clock.hurried = clock.hurried.saturating_add(1);
+            clock.even = 0;
         } else {
             clock.hurried = 0;
-            // Evenly arriving audio is live, however long its way has become.
+            // Evenly arriving audio is live, however long its way has become or its
+            // sender's clock stood still, as shared sound does while there is none.
             // This also absorbs clocks that run at slightly different speeds.
             if spacing < WAITED.as_micros() as i64 {
                 clock.waited -= clock.waited / 16;
+            }
+            clock.even = if spacing < spoken * 2 {
+                clock.even.saturating_add(1)
+            } else {
+                0
+            };
+            if clock.even >= EVEN {
+                clock.waited = 0;
             }
         }
         if clock.waited <= LIVE.as_micros() as i64 {
@@ -184,6 +198,10 @@ mod tests {
         assert_eq!(forwarded(&sender.send(100, 20)), 100);
         // A sender whose timestamps stood still while it was silent.
         sender.now += Duration::from_secs(30);
+        assert_eq!(forwarded(&sender.send(10, 20)), 10);
+        // Then a short stall: none of this waited for 30 seconds.
+        sender.now += Duration::from_millis(100);
+        assert_eq!(forwarded(&sender.send(5, 0)), 5);
         assert_eq!(forwarded(&sender.send(100, 20)), 100);
         // Clocks that differ by 200 ppm for an hour, then a small burst.
         for _ in 0..180_000 {
