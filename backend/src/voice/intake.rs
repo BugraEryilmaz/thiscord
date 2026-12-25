@@ -10,8 +10,9 @@ const WAITED: Duration = Duration::from_millis(300);
 const LIVE: Duration = Duration::from_millis(80);
 /// Packets in a row that arrive faster than they were spoken: a queue emptying.
 const EMPTYING: u8 = 3;
-/// Packets in a row that arrive as they were spoken: nothing is queued.
-const EVEN: u8 = 5;
+/// Packets in a row that arrive as they were spoken: nothing is queued. Fewer also
+/// come from a queue whose emptying falters.
+const EVEN: u8 = 25;
 /// Packets that waited, per second. A connection queues far less than this.
 const MAX_WAITED_PACKETS: usize = 1_000;
 
@@ -109,7 +110,7 @@ impl Intake {
             } else {
                 0
             };
-            if clock.even >= EVEN {
+            if clock.even >= EVEN && !clock.emptying {
                 clock.waited = 0;
             }
         }
@@ -178,6 +179,21 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_that_empties_unevenly_is_still_left_out() {
+        // The connection returns, falters for 100 ms and then delivers the rest.
+        for (seconds, first, rest) in [(8, 50, 340), (3, 0, 140)] {
+            let mut sender = Sender::new(MediaKind::Microphone);
+            sender.send(200, 20);
+            sender.now += Duration::from_secs(seconds);
+            forwarded(&sender.send(first, 0));
+            forwarded(&sender.send(5, 20));
+            let sent = forwarded(&sender.send(rest, 0));
+            assert!(sent <= rest / 3, "{sent} of {rest} after {seconds} s");
+            assert_eq!(forwarded(&sender.send(200, 20)), 200);
+        }
+    }
+
+    #[test]
     fn ordinary_unevenness_loses_nothing() {
         let mut sender = Sender::new(MediaKind::Microphone);
         for round in 0..200 {
@@ -198,7 +214,7 @@ mod tests {
         assert_eq!(forwarded(&sender.send(100, 20)), 100);
         // A sender whose timestamps stood still while it was silent.
         sender.now += Duration::from_secs(30);
-        assert_eq!(forwarded(&sender.send(10, 20)), 10);
+        assert_eq!(forwarded(&sender.send(30, 20)), 30);
         // Then a short stall: none of this waited for 30 seconds.
         sender.now += Duration::from_millis(100);
         assert_eq!(forwarded(&sender.send(5, 0)), 5);

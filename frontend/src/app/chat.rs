@@ -527,6 +527,11 @@ impl Chat {
             self.history_loading.set(false);
             match result {
                 Ok(ChatResponse::History { history }) => {
+                    // Back at the newest message meanwhile, which rows inserted above
+                    // would lose: the next scroll up asks again.
+                    if self.bottom.get_untracked() {
+                        return;
+                    }
                     match self
                         .rich
                         .with_untracked(|rich| rich.response_status(ticket))
@@ -537,11 +542,6 @@ impl Chat {
                             return;
                         }
                         SnapshotStatus::Cancelled => return,
-                    }
-                    // Back at the newest message meanwhile, which rows inserted above
-                    // would lose: the next scroll up asks again.
-                    if self.bottom.get_untracked() {
-                        return;
                     }
                     self.messages.update_untracked(|m| m.older = history.older);
                     self.merge_batch(history.messages, Merge::Older);
