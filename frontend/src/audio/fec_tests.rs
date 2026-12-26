@@ -140,6 +140,21 @@ fn absent_redundancy_is_counted_as_an_attempt_not_verified_recovery() {
     assert_eq!(stats.fec_attempts, 1);
     assert_eq!(stats.fec_output_frames, 1); // Includes implicit PLC.
     assert_eq!(stats.plc_frames, 0); // Only explicit PLC calls are counted here.
+    // Still, both are known to be guesses, unlike redundancy that is there.
+    let fec = |packet: &Bytes| Playout::Fec(packet.clone());
+    assert!(guessed(&fec(&packets[21]), &stats, 0));
+    assert!(guessed(&Playout::Dred(packets[21].clone(), 960), &stats, 0));
+    assert!(guessed(&Playout::Conceal(FRAME), &stats, 0));
+    assert!(!guessed(&Playout::Packet(packets[21].clone()), &stats, 0));
+    let (_, protected, _) = self::packets(true);
+    let carried = protected.iter().filter(|p| !guessed(&fec(p), &stats, 0));
+    assert!(carried.count() > protected.len() / 4);
+    stats.dred_output_frames = 1;
+    assert!(!guessed(
+        &Playout::Dred(packets[21].clone(), 1920),
+        &stats,
+        0
+    ));
 }
 
 #[test]

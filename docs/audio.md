@@ -1178,8 +1178,9 @@ no-data packet can donate FEC; no FEC is attempted while in DTX silence.
 Fractional holes use exact silence and cannot borrow a full FEC frame. No extra
 wait is introduced for FEC. With burst loss, earlier gaps use PLC; only the gap
 immediately preceding an available packet can use that packet's redundancy.
-The adaptive startup buffer, 12-packet cap, 60 ms consecutive-concealment limit and maximum
-six decode decisions per stream per worker tick remain bounded.
+The adaptive startup buffer, the packet cap (25 by default), the 60 ms
+consecutive-concealment limit and at most six decode decisions per stream per worker
+tick, eight while catching up, remain bounded.
 
 The [Opus decoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__decoder.html)
 requires the exact missing duration and serial decode order. It may return PLC
@@ -1284,10 +1285,12 @@ allocation/queue admission. Sparse CN packets still decode normally, and the mix
 supplies zero between updates. This trades some maximum packet savings for a
 receiver that need not infer silence solely from absent traffic.
 
-The adaptive 40-120 ms receive target and 12-packet bound remain. On a decoded
+The adaptive 40-120 ms receive target and the packet bound remain. On a decoded
 silence cue, empty intervals stop generating PLC, drift integration or callback
-underrun alarms. Rendered silence still advances the media watermark, rejecting
-late packets without consuming sequence numbers. Sparse updates/resumption retain
+underrun alarms. Rendered silence still advances the media watermark without
+consuming sequence numbers. A new packet behind it is played if it is at most as
+late as the buffer is long, and moves the watermark back: speech can start during
+an interruption. Later ones are rejected. Sparse updates/resumption retain
 their media timestamps and use
 the current receive target without a repeated recovery/flush cycle. A buffered
 resumption after a cue also preserves its intervening timestamp gap. Worker stalls,

@@ -782,7 +782,25 @@ fn guessed_speech_is_replayed_only_while_it_is_still_next_and_recent() {
         push(&mut j, seq, u32::from(seq) * 960, now);
     }
     assert_eq!(played(&mut j, now), [true; 6]);
-    // The first packets were lost: what follows the guess is not delayed.
+    // Some of it was lost: what arrives is played, without guessing the rest again.
+    // The first to arrive need not be the first in order, also after starting over.
+    for (wait, order) in [
+        (150, [5, 6, 7, 8, 9, 10]),
+        (150, [4, 3, 5, 6, 7, 8]),
+        (400, [4, 3, 5, 6, 7, 8]),
+    ] {
+        let (mut j, at) = guessed(3);
+        let now = at + Duration::from_millis(wait);
+        j.prepare(now);
+        for seq in order {
+            push(&mut j, seq, u32::from(seq) * 960, now);
+        }
+        assert_eq!(played(&mut j, now), [true; 6], "{order:?}");
+        let late = order.iter().filter(|seq| **seq < 6).count() as u64;
+        assert_eq!(j.metrics().replayed_samples, late * 960, "{order:?}");
+        assert_eq!(j.metrics().late_discards, 0);
+    }
+    // All of it was lost: what follows the guess is not delayed.
     let (mut j, at) = guessed(3);
     let now = at + Duration::from_millis(150);
     for seq in 6..12 {
@@ -804,8 +822,8 @@ fn a_pause_shortens_only_beyond_the_delay_that_is_set() {
     // Silence is heard 200 ms late when speech resumes on time.
     for (skip_pauses, skip_pauses_above, wait) in [
         (true, 2, 40),
-        (true, 6, 120),
-        (true, 20, 200),
+        (true, 5, 140),
+        (true, 9, 200),
         (false, 2, 200),
     ] {
         let mut j = Jitter::new(PlayoutSettings {
@@ -832,4 +850,62 @@ fn a_pause_shortens_only_beyond_the_delay_that_is_set() {
         let pause = spoken.allowance(now, pcm + 20 * 48).pause;
         assert_eq!(pause > 0, skip_pauses && skip_pauses_above < 5);
     }
+}
+
+/// An interruption can begin in silence and hide the start of the next sentence.
+#[test]
+fn speech_that_starts_during_an_interruption_is_played_from_its_first_packet() {
+    let at = Instant::now();
+    // After 700 ms 36 packets arrive at once, of which the newest 25 fit.
+    for (late, lost) in [(0, 0), (80, 0), (300, 0), (480, 0), (700, 11)] {
+        let mut j = Jitter::default();
+        let mut silence = packet(1, 0, at);
+        silence.no_data = true;
+        j.push_packet(silence, at);
+        // Speech starts after two seconds and arrives `late`, at first all at once.
+        let (mut next, mut pcm, mut played) = (0u64, 0usize, 0);
+        for ms in (0..4000).step_by(10) {
+            let now = at + Duration::from_millis(ms);
+            pcm = pcm.saturating_sub(480);
+            while next < 60 && (2000 + next * 20).max(2000 + late) <= ms {
+                let mut p = packet(2 + next as u16, (2000 + next as u32 * 20) * 48, now);
+                p.marker = next == 0;
+                j.push_packet(p, now);
+                next += 1;
+            }
+            if j.prepare(now) {
+                pcm = 0;
+            }
+            while let Some(scheduled) = j.poll(now, pcm) {
+                played += u32::from(matches!(scheduled.decode, Decode::Packet(_)));
+                pcm += 960;
+            }
+        }
+        let m = j.metrics();
+        assert_eq!(u64::from(played), 1 + 60 - lost, "{late}");
+        assert_eq!(m.late_discards + m.capacity_discards, lost, "{late}");
+    }
+}
+
+#[test]
+fn reordered_packets_still_play_in_order_after_starting_over() {
+    let at = Instant::now();
+    let mut j = Jitter::default();
+    for seq in 0..3 {
+        push(&mut j, seq, u32::from(seq) * 960, at);
+    }
+    let later = at + Duration::from_millis(60);
+    for _ in 0..6 {
+        assert!(j.tick(later, 0).is_some());
+    }
+    let now = at + Duration::from_millis(400);
+    assert!(j.prepare(now));
+    for seq in [7, 6, 9, 8] {
+        push(&mut j, seq, u32::from(seq) * 960, now);
+    }
+    let now = now + Duration::from_millis(60);
+    for _ in 0..4 {
+        assert!(matches!(j.tick(now, 0).unwrap().decode, Decode::Packet(_)));
+    }
+    assert_eq!(j.metrics().concealments, 3);
 }

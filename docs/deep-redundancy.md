@@ -43,9 +43,9 @@ The nearest successor must have an exact sequence/timestamp hole matching the
 missing intervals. Talkspurt markers, no-data cues, explicit DTX, fractional gaps,
 and timestamp-only omissions cannot donate. Cursor advancement occurs once;
 late originals and duplicate donations cannot replay completed intervals.
-The packet cap stays 12, packet age stays 200 ms, history parsing is capped at
+The packet cap and packet age stay as for ordinary voice (docs/audio-playout.md), history parsing is capped at
 2,880 samples, and enabled encoder output is capped at 1,100 bytes. At most the
-existing device-sized refill budget (2–6 decisions) runs per worker service.
+existing device-sized refill budget (2–6 decisions, up to 8 while catching up) runs per worker service.
 Each DRED parser/feature object is owned and freed within one decision. No extra
 packet/PCM history survives between calls. Neural synthesis history remains in
 the source's Opus decoder. Enabled decoders use full `opus_decoder_init` through

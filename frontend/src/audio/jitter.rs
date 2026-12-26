@@ -139,6 +139,8 @@ pub struct Jitter {
     stay: Option<(f64, Instant)>,
     /// Where guessing started after everything held was played.
     guessed: Option<u32>,
+    /// Where silence started to pass by the clock, with nothing more to play.
+    silent: Option<u32>,
     /// Playing faster, until few enough packets wait.
     fast: bool,
     /// When a packet was last taken for decoding.
@@ -181,6 +183,7 @@ impl Default for Jitter {
             settings: Default::default(),
             stay: None,
             guessed: None,
+            silent: None,
             fast: false,
             decoded: None,
             callback_samples: 0,
@@ -269,7 +272,9 @@ impl Jitter {
             }
             self.observe(sequence, timestamp, received);
         }
-        let replay = self.replay(timestamp, received);
+        let reopened = !payload.is_empty()
+            && payload.len() <= 1500
+            && self.reopen(sequence, timestamp, received);
         if payload.is_empty()
             || payload.len() > 1500
             || self
@@ -313,8 +318,8 @@ impl Jitter {
                 self.metrics.silence_gap_samples += u64::from(gap);
                 self.cursor = Some(timestamp);
                 self.first = Some(received);
-                // On time it is due after the target delay. Behind, the pause may
-                // have to last longer than that.
+                // On time it is due after the target delay, which also follows the
+                // sender's clock. Further behind, the pause may have to last longer.
                 let due = received + milliseconds(self.target_ms());
                 self.play_at = self
                     .play_at
@@ -334,14 +339,15 @@ impl Jitter {
             // A gap before this packet is counted when playback moves past it.
             self.metrics.rebufferings += u64::from(self.cursor == Some(timestamp));
         }
-        if replay {
+        if reopened {
             self.missing = 0;
         }
         if let Some(cursor) = self.cursor {
             let distance = timestamp.wrapping_sub(cursor) as i32;
             if distance < 0 {
-                // Reordering can move the initial anchor only before playout.
-                if self.playing || self.last_sequence.is_some() || distance < -self.window() {
+                // Reordering can move the anchor only before playout. What was
+                // played before is behind the floor and rejected above.
+                if self.playing || distance < -self.window() {
                     self.counters.rejected += 1;
                     self.quality.add(Count::LatePackets, 1);
                     return false;
@@ -393,25 +399,35 @@ impl Jitter {
         true
     }
 
-    /// Unless a guess counts as heard, speech it stood in for is still to be played.
-    /// Only for sound that was late, not lost: it arrives before anything newer was
-    /// played, and before the buffer's age limit.
-    fn replay(&mut self, timestamp: u32, received: Instant) -> bool {
-        let (Some(from), Some(floor)) = (self.guessed, self.floor) else {
+    /// Media can pass without having been heard: while a silence lasted longer than
+    /// it was, or while a guess stood in for it if that does not count as heard.
+    /// What was late, not lost, is then still played. A packet may be as late as the
+    /// buffer lasts, and nothing newer may have been played.
+    fn reopen(&mut self, sequence: u16, timestamp: u32, received: Instant) -> bool {
+        let Some(floor) = self.floor else {
             return false;
         };
-        let length = floor.wrapping_sub(from);
-        if !self.settings.replay_guessed
-            || timestamp.wrapping_sub(from) >= length
-            || self
+        let late = floor.wrapping_sub(timestamp) as i32;
+        let after = |from: Option<u32>| {
+            late > 0 && from.is_some_and(|from| timestamp.wrapping_sub(from) as i32 >= 0)
+        };
+        let guess = self.settings.replay_guessed
+            && after(self.guessed)
+            && self
                 .last_accepted
-                .is_none_or(|at| received.saturating_duration_since(at) >= max_age(&self.settings))
+                .is_some_and(|at| received.saturating_duration_since(at) < max_age(&self.settings));
+        let silence = after(self.silent) && late <= self.window();
+        if !(guess || silence)
+            || self
+                .last_sequence
+                .is_some_and(|last| sequence.wrapping_sub(last) as i16 <= 0)
         {
             return false;
         }
-        self.guessed = None;
-        self.metrics.replayed_samples += u64::from(length);
-        self.floor = Some(from);
+        if guess {
+            self.metrics.replayed_samples += late as u64;
+        }
+        self.floor = Some(timestamp);
         self.cursor = self.cursor.and(self.floor);
         true
     }
@@ -433,6 +449,7 @@ impl Jitter {
         self.floor = self.cursor;
         self.missing = 0;
         self.guessed = None;
+        self.silent = None;
         self.redundant
             .retain(|(ts, _, _)| ts.wrapping_sub(oldest.timestamp) as i32 >= 0);
     }
@@ -500,6 +517,7 @@ impl Jitter {
             let samples = (slots * FRAME as u128).min(i32::MAX as u128) as usize;
             if samples > 0 {
                 self.metrics.silence_gap_samples += samples as u64;
+                self.silent = self.silent.or(self.cursor);
                 self.advance(samples);
             }
         }
@@ -599,6 +617,7 @@ impl Jitter {
             self.last_sequence = Some(packet.sequence);
             self.missing = 0;
             self.guessed = None;
+            self.silent = None;
             self.advance(FRAME);
             return Some(Playout::Packet(packet.payload));
         }
@@ -616,6 +635,7 @@ impl Jitter {
             self.last_data = Some(cursor);
             self.missing = 0;
             self.guessed = None;
+            self.silent = None;
             self.advance(FRAME);
             return Some(Playout::Packet(payload));
         }
@@ -704,18 +724,21 @@ impl Jitter {
         }
     }
     /// How far behind the newest packet playback may start: the target. A pause may
-    /// leave it later, if pauses are not skipped or not for so little; but not
-    /// later than the buffer has room for.
+    /// leave it later by what does not have to be caught up with yet, or if pauses
+    /// are not skipped, by all the buffer has room for.
     fn delay(&self) -> Duration {
         if !self.dtx {
             return self.prebuffer();
         }
         let target = self.target_ms();
-        milliseconds(target.max(if self.settings.skip_pauses {
-            target + self.skip_above_ms() - BEHIND_MS
+        let above = self.skip_above_ms();
+        milliseconds(if !self.settings.skip_pauses {
+            target.max(f64::from(self.window() - 2 * FRAME as i32) / 48.0)
+        } else if above > BEHIND_MS {
+            target + above
         } else {
-            f64::from(self.window() - 2 * FRAME as i32) / 48.0
-        }))
+            target
+        })
     }
     fn skip_above_ms(&self) -> f64 {
         f64::from(self.settings.skip_pauses_above) * PACKET_MS
@@ -807,6 +830,7 @@ impl Jitter {
         self.playing = false;
         self.missing = 0;
         self.guessed = None;
+        self.silent = None;
         self.reset_pending = false;
         self.latest = None;
         self.fast = false;

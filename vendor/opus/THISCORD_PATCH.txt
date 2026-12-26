@@ -1,6 +1,7 @@
 Source: opus 0.4.0, crates.io release, https://github.com/SpaceManiac/opus-rs
 License: MIT OR Apache-2.0; both original notices retained.
-Original lib.rs retained except declaring/re-exporting the dred module.
+Original lib.rs retained except declaring/re-exporting the dred module and
+adding packet::has_lbrr, a wrapper of opus_packet_has_lbrr.
 Thiscord adds src/dred.rs: encoder DRED duration CTL, decoder complexity CTL,
 OSCE bandwidth-extension CTL, full decoder reinitialization preserving
 complexity and the BWE request (same allocation, no allocation), and bounded,

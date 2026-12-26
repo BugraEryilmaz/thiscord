@@ -293,6 +293,9 @@ pub enum Command {
     },
     Stop,
     Settings(AudioSettings),
+    /// Only how received voice is played. Unlike `Settings` it does not touch the
+    /// microphone or start a privacy exchange, so nobody hears a gap.
+    Playout(PlayoutSettings),
     CurrentSettings(mpsc::Sender<Option<AudioSettings>>),
     Volume {
         target: Option<SpeakerVolumeTarget>,
@@ -314,7 +317,7 @@ impl Command {
         use worker_health::*;
         match self {
             Self::Start { .. } | Self::VoiceStart { .. } => START,
-            Self::Settings(_) => SETTINGS,
+            Self::Settings(_) | Self::Playout(_) => SETTINGS,
             Self::Stop => STOP,
             Self::Packet { .. } => MEDIA,
             Self::Status | Self::Peek | Self::Keepalive(_) => STATUS,
@@ -747,6 +750,7 @@ impl Remote {
             let errors = self.decode_stats.decode_errors;
             let plc = self.decode_stats.plc_frames;
             let fec = self.decode_stats.fec_attempts;
+            let dred = self.decode_stats.dred_output_frames;
             let timer = self.jitter.quality.timed(Stage::Decode);
             if codec::decode(
                 &mut self.decoder,
@@ -781,8 +785,8 @@ impl Remote {
             }
             self.blank.apply(
                 &mut pcm,
-                matches!(scheduled.decode, jitter::Playout::Conceal(_))
-                    && !self.jitter.settings.guess_gaps,
+                !self.jitter.settings.guess_gaps
+                    && codec::guessed(&scheduled.decode, &self.decode_stats, dred),
             );
             // Only sound that was received is shortened, never what stands in for
             // missing packets.
@@ -1086,6 +1090,7 @@ impl Drop for Session {
 impl Session {
     /// Applies to what is already waiting too, without interrupting it.
     fn set_playout(&mut self, settings: PlayoutSettings) {
+        self.settings.playout = settings;
         for remote in self.remotes.iter_mut().flatten() {
             remote.jitter.set_settings(settings);
         }
@@ -2043,6 +2048,17 @@ fn run(
                                 apply(&s.devices.control, &settings);
                             }
                         }
+                        Command::Playout(settings) => {
+                            if pending.is_some() {
+                                return Err(
+                                    "An audio change is still being prepared; try again shortly"
+                                        .into(),
+                                );
+                            }
+                            if let Some(s) = &mut session {
+                                s.set_playout(settings);
+                            }
+                        }
                         Command::CurrentSettings(reply) => {
                             let _ = reply.send(session.as_ref().map(|s| s.settings.clone()));
                         }
@@ -2457,7 +2473,7 @@ mod lifecycle_tests {
             Command::Stop,
         ] {
             let connection = connection::Connection::default();
-            let frame = outgoing::EncodedFrame {
+            let encoded = || outgoing::EncodedFrame {
                 packet_redundancy: false,
                 accounted: false,
                 marker: false,
@@ -2469,17 +2485,20 @@ mod lifecycle_tests {
                 delivery: connection::Connection::default(),
                 activation_delay: Duration::ZERO,
             };
+            let frame = encoded();
             engine.notify(command);
             // Relax before draining; old encoded speech remains invalid.
             engine.notify(Command::Settings(AudioSettings::default()));
             engine.notify(Command::Pressed(true));
-            assert_eq!(
-                engine
-                    .probe
-                    .outgoing
-                    .check(&frame, &connection, Instant::now()),
-                Err(outgoing::DropReason::ControlInvalidated)
-            );
+            let check = |frame: &outgoing::EncodedFrame| {
+                let outgoing = &engine.probe.outgoing;
+                outgoing.check(frame, &connection, Instant::now())
+            };
+            assert_eq!(check(&frame), Err(outgoing::DropReason::ControlInvalidated));
+            // How others are played has nothing to do with what is being sent.
+            let frame = encoded();
+            engine.notify(Command::Playout(Default::default()));
+            assert_eq!(check(&frame), Ok(()));
         }
         engine.probe.exited();
     }

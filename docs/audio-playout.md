@@ -123,14 +123,14 @@ One packet is 20 ms.
 | --- | --- | --- | --- |
 | `max_packets` | 25 | 12-50 | Packets held. Beyond it the oldest one goes. |
 | `min_packets` | 0 | 0 to `max_packets` - 5 | Delay kept at all times. Hides interruptions up to that long, the first one included. 0 follows the connection (40-120 ms). A change is reached at the next pause, or slowly (0.5 %) within speech. |
-| `stay_behind` | off | | After a packet at least 100 ms late, keep that lateness plus 50 ms as the delay instead of catching up, so another interruption like it is not heard. |
+| `stay_behind` | off | | After a packet at least 100 ms late, keep that lateness plus 50 ms as the delay instead of catching up, so another interruption like it is not heard. The delay is not added to the interruption that is being heard: it is reached at the next pause, or slowly (0.5 %) within speech, so a second one right after the first can still be heard. |
 | `stay_behind_packets` | 20 | 1-50 | Most delay kept by it, at most `max_packets` - 5. |
 | `stay_behind_minutes` | 10 | 1-60 | Kept until none came for this long; then playback catches up. |
 | `skip_pauses` | on | | Step 2 above. |
-| `skip_pauses_above` | 2 | 1-50 | How far behind the target pauses start to be shortened, to within half of it. |
+| `skip_pauses_above` | 2 | 1-50 | How far behind the target pauses start to be shortened, to within half of it. When speech resumes after DTX silence, differences up to 40 ms are always corrected, which also follows the sender's clock. |
 | `speed_up_above`, `speed_up_until` | 18, 12 | 0-50 | Step 3 above: packets waiting. |
 | `speed_percent` | 120 | 100-150 | Speed of step 3; 100 turns it off. |
-| `guess_gaps` | on | | Fill up to 60 ms of missing sound with Opus PLC. Off: silence of the same length, with 5 ms fades. FEC, DRED and RED still recover real sound. |
+| `guess_gaps` | on | | Fill up to 60 ms of missing sound with Opus PLC. Off: silence of the same length, with 5 ms fades. FEC, DRED and RED still recover real sound; where a packet does not carry any, the gap is silent too. |
 | `replay_guessed` | off | | A guess does not move playback forward: speech that arrives after its gap was filled plays anyway. Up to 60 ms can be heard twice and playback falls that much further behind. It applies to speech that was late, until newer speech has played or the buffer's age limit has passed, not to single lost packets. |
 
 `playout` persists in `audio.json` only when changed, so older settings files and

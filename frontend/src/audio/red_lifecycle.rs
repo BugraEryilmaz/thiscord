@@ -463,7 +463,7 @@ mod tests {
             ..Default::default()
         };
         s.set_playout(changed);
-        s.settings.playout = changed;
+        assert_eq!(s.settings.playout, changed);
         let remote = s.remotes[0].as_ref().unwrap();
         assert_eq!(remote.jitter.settings, changed);
         assert_eq!(remote.jitter.metrics().packets, 1);
