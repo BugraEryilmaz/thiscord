@@ -220,7 +220,7 @@ async fn change_settings(
             return Err(error);
         }
         // Apply controls before disk I/O: a failed save must not leave a mic unmuted.
-        if let Err(error) = state.engine.command(Command::Settings(settings.clone())) {
+        if let Err(error) = state.engine.command(settings_command(&previous, &settings)) {
             // A failed command must never relax a previously active restriction.
             // Keep any newly applied safety gate visible to subsequent saves.
             let mut safe = previous.clone();
@@ -284,6 +284,19 @@ fn validate_remote_settings(
     Ok(())
 }
 
+/// Playback options alone neither pause the microphone nor clear what waits.
+fn settings_command(previous: &AudioSettings, settings: &AudioSettings) -> Command {
+    let same = AudioSettings {
+        playout: previous.playout,
+        ..settings.clone()
+    };
+    if settings != previous && same == *previous {
+        Command::Playout(settings.playout)
+    } else {
+        Command::Settings(settings.clone())
+    }
+}
+
 fn merge_settings(
     previous: &AudioSettings,
     requested: Option<AudioSettings>,
@@ -316,6 +329,25 @@ mod control_tests {
         assert!(validate_remote_settings(&muted, &expected, &connection).is_err());
         connection.close();
         assert!(validate_remote_settings(&expected, &expected, &connection).is_err());
+    }
+    #[test]
+    fn only_playback_options_skip_the_full_settings_change() {
+        let before = AudioSettings::default();
+        let mut after = before.clone();
+        assert!(matches!(
+            settings_command(&before, &after),
+            Command::Settings(_)
+        ));
+        after.playout.max_packets = 40;
+        assert!(matches!(
+            settings_command(&before, &after),
+            Command::Playout(p) if p.max_packets == 40
+        ));
+        after.muted = true;
+        assert!(matches!(
+            settings_command(&before, &after),
+            Command::Settings(_)
+        ));
     }
     #[test]
     fn stale_device_saves_cannot_undo_toggles_and_toggles_preserve_devices() {
@@ -458,6 +490,7 @@ pub fn start_voice(
     let mut settings = settings;
     settings.muted = current.muted;
     settings.deafened = current.deafened;
+    settings.playout = current.playout;
     audio::voice_control::publish_start_settings(
         &connection,
         &app.state::<crate::native_voice::VoiceState>().settings,

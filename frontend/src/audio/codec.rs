@@ -46,6 +46,20 @@ pub(super) fn reset(decoder: &mut opus::Decoder, stats: &mut DecodeStats) -> boo
     !stats.reset_failed
 }
 
+/// Whether `decode` had nothing received to make this sound from: Opus fills in
+/// for redundancy a packet does not carry. `dred` is what it counted before.
+pub(super) fn guessed(decision: &Playout, stats: &DecodeStats, dred: u64) -> bool {
+    let absent = |packet: &[u8]| !opus::packet::has_lbrr(packet).unwrap_or(false);
+    match decision {
+        Playout::Packet(_) => false,
+        Playout::Conceal(_) => true,
+        Playout::Fec(packet) => absent(packet),
+        Playout::Dred(packet, offset) => {
+            stats.dred_output_frames == dred && (*offset != FRAME as u32 || absent(packet))
+        }
+    }
+}
+
 /// Returns true only for a successfully decoded normal packet (activity input).
 /// Full intervals produce FRAME samples, including failures; fractional gaps
 /// produce silence without advancing the Opus state by an invented full frame.

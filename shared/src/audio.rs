@@ -156,6 +156,79 @@ impl NoiseSuppressionStrength {
     }
 }
 
+/// How received voice waits, fills gaps and catches up after an interruption. One
+/// packet is 20 ms of sound; every limit applies to each speaker separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlayoutSettings {
+    /// Packets kept while they wait to be played. Only beyond this does the
+    /// oldest one go.
+    pub max_packets: u8,
+    /// Always play at least this many packets late; 0 follows the connection.
+    pub min_packets: u8,
+    /// After an interruption, stay late enough to bridge another one like it...
+    pub stay_behind: bool,
+    /// ...by at most this many packets...
+    pub stay_behind_packets: u8,
+    /// ...until none came for this long.
+    pub stay_behind_minutes: u8,
+    /// Shorten pauses while playback is behind...
+    pub skip_pauses: bool,
+    /// ...by more packets than this.
+    pub skip_pauses_above: u8,
+    /// Also play faster once more packets than this are waiting...
+    pub speed_up_above: u8,
+    /// ...until no more than this many are.
+    pub speed_up_until: u8,
+    /// Speed while catching up, without changing the pitch. 100 never speeds up.
+    pub speed_percent: u8,
+    /// Fill up to 60 ms of missing sound with a guess. Otherwise it is silent.
+    pub guess_gaps: bool,
+    /// Speech that arrives after its gap was filled is still played, instead of
+    /// counting as over.
+    pub replay_guessed: bool,
+}
+impl Default for PlayoutSettings {
+    fn default() -> Self {
+        Self {
+            max_packets: 25,
+            min_packets: 0,
+            stay_behind: false,
+            stay_behind_packets: 20,
+            stay_behind_minutes: 10,
+            skip_pauses: true,
+            skip_pauses_above: 2,
+            speed_up_above: 18,
+            speed_up_until: 12,
+            speed_percent: 120,
+            guess_gaps: true,
+            replay_guessed: false,
+        }
+    }
+}
+impl PlayoutSettings {
+    pub const MIN_PACKETS: u8 = 12;
+    pub const MAX_PACKETS: u8 = 50;
+    pub const MAX_SPEED_PERCENT: u8 = 150;
+    pub const MAX_STAY_MINUTES: u8 = 60;
+    /// Room the buffer needs beyond the packets it always holds.
+    pub const SPARE_PACKETS: u8 = 5;
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    fn valid(&self) -> bool {
+        (Self::MIN_PACKETS..=Self::MAX_PACKETS).contains(&self.max_packets)
+            && self.min_packets <= self.max_packets - Self::SPARE_PACKETS
+            && (1..=Self::MAX_PACKETS).contains(&self.stay_behind_packets)
+            && (1..=Self::MAX_STAY_MINUTES).contains(&self.stay_behind_minutes)
+            && (1..=Self::MAX_PACKETS).contains(&self.skip_pauses_above)
+            && self.speed_up_above <= Self::MAX_PACKETS
+            && self.speed_up_until <= self.speed_up_above
+            && (100..=Self::MAX_SPEED_PERCENT).contains(&self.speed_percent)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioSettings {
@@ -182,6 +255,9 @@ pub struct AudioSettings {
     /// measured network conditions. Default on; only `false` is serialized.
     #[serde(skip_serializing_if = "is_true")]
     pub network_adaptation: bool,
+    /// Only a changed value is serialized, so older clients keep their shape.
+    #[serde(skip_serializing_if = "PlayoutSettings::is_default")]
+    pub playout: PlayoutSettings,
     pub echo_cancellation: bool,
     /// Experimental residual estimator, independent of the noise suppressor.
     pub neural_echo: bool,
@@ -210,6 +286,7 @@ impl Default for AudioSettings {
             adaptive_fec: false,
             deep_redundancy: false,
             network_adaptation: true,
+            playout: PlayoutSettings::default(),
             echo_cancellation: false,
             neural_echo: false,
             packet_redundancy: false,
@@ -227,6 +304,7 @@ impl AudioSettings {
             || !(1.0..=10.0).contains(&self.input_gain)
             || !self.activation_threshold.is_finite()
             || !(0.001..=0.5).contains(&self.activation_threshold)
+            || !self.playout.valid()
             || self
                 .input
                 .iter()
@@ -407,6 +485,88 @@ mod control_tests {
             serde_json::to_value(NetworkLevel::Severe).unwrap(),
             "severe"
         );
+    }
+
+    #[test]
+    fn playout_defaults_stay_off_the_wire_and_changes_round_trip_within_bounds() {
+        let old: AudioSettings = serde_json::from_str("{}").unwrap();
+        let default = PlayoutSettings {
+            max_packets: 25,
+            min_packets: 0,
+            stay_behind: false,
+            stay_behind_packets: 20,
+            stay_behind_minutes: 10,
+            skip_pauses: true,
+            skip_pauses_above: 2,
+            speed_up_above: 18,
+            speed_up_until: 12,
+            speed_percent: 120,
+            guess_gaps: true,
+            replay_guessed: false,
+        };
+        assert_eq!(old.playout, default);
+        assert!(old.validate().is_ok());
+        assert!(serde_json::to_value(&old).unwrap().get("playout").is_none());
+        let changed = AudioSettings {
+            playout: PlayoutSettings {
+                max_packets: 40,
+                ..default
+            },
+            ..old.clone()
+        };
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["playout"]["max_packets"], 40);
+        assert_eq!(
+            serde_json::from_value::<AudioSettings>(value).unwrap(),
+            changed
+        );
+        let partial: AudioSettings =
+            serde_json::from_value(serde_json::json!({"playout":{"speed_percent":100}})).unwrap();
+        assert_eq!(partial.playout.max_packets, 25);
+        for playout in [
+            PlayoutSettings {
+                max_packets: 11,
+                ..default
+            },
+            PlayoutSettings {
+                max_packets: 51,
+                ..default
+            },
+            PlayoutSettings {
+                min_packets: 21,
+                ..default
+            },
+            PlayoutSettings {
+                stay_behind_packets: 0,
+                ..default
+            },
+            PlayoutSettings {
+                stay_behind_minutes: 61,
+                ..default
+            },
+            PlayoutSettings {
+                skip_pauses_above: 0,
+                ..default
+            },
+            PlayoutSettings {
+                speed_up_until: 19,
+                ..default
+            },
+            PlayoutSettings {
+                speed_percent: 99,
+                ..default
+            },
+            PlayoutSettings {
+                speed_percent: 151,
+                ..default
+            },
+        ] {
+            let settings = AudioSettings {
+                playout,
+                ..old.clone()
+            };
+            assert!(settings.validate().is_err(), "{playout:?}");
+        }
     }
 
     #[test]

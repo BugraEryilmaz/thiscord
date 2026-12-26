@@ -12,6 +12,8 @@ fn remote(at: Instant) -> Remote {
         id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
         label: "synthetic".into(),
         rate: Default::default(),
+        catch_up: Default::default(),
+        blank: Default::default(),
         adaptation: false,
         receive: Default::default(),
         jitter: Default::default(),
@@ -421,7 +423,7 @@ fn stalled_output_flushes_old_pcm_and_decoder_before_admitting_fresh_audio() {
 }
 
 #[test]
-fn gap_discovered_after_decode_still_requires_callback_flush_acknowledgement() {
+fn gap_discovered_after_decode_plays_what_was_decoded_before_it() {
     let at = Instant::now();
     let mut remote = remote(at);
     let packets = packets();
@@ -432,12 +434,16 @@ fn gap_discovered_after_decode_still_requires_callback_flush_acknowledgement() {
     remote.refill(&mut writers[0], at + Duration::from_millis(40));
     assert_eq!(writers[0].queue.occupied_len(), FRAME);
     remote.refill(&mut writers[0], at + Duration::from_millis(45));
-    assert!(!writers[0].ready());
-    let mut output = [1.0; FRAME];
-    mixer.render(&mut output, 1);
-    assert_eq!(output, [0.0; FRAME]);
     assert!(writers[0].ready());
     assert_eq!(remote.jitter.metrics().rebufferings, 1);
+    let mut output = [0.0; FRAME];
+    mixer.render(&mut output, 1);
+    assert!(output.iter().any(|v| *v != 0.0));
+    // The packet after the gap follows once there is enough of a buffer again.
+    remote.refill(&mut writers[0], at + Duration::from_millis(60));
+    assert_eq!(writers[0].queue.occupied_len(), 0);
+    remote.refill(&mut writers[0], at + Duration::from_millis(85));
+    assert_eq!(writers[0].queue.occupied_len(), FRAME);
 }
 
 #[test]
@@ -447,7 +453,9 @@ fn responsive_worker_expires_decoded_pcm_when_output_stops_without_more_packets(
     let (mut writers, mut mixer) = mixer(Arc::new(Controls::default()));
     writers[0].control.active.store(true, Ordering::Release);
     remote.push(0, 0, packets()[0].clone(), at, at);
-    for ms in (0..205).step_by(5) {
+    // Decoded after 40 ms, and never taken by the output.
+    for ms in (0..245).step_by(5) {
+        assert!(writers[0].ready());
         remote.refill(&mut writers[0], at + Duration::from_millis(ms));
         if ms == 40 {
             assert_eq!(writers[0].queue.occupied_len(), FRAME);

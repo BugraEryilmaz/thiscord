@@ -854,6 +854,15 @@ pub mod packet {
 		Ok(frames as usize)
 	}
 
+	/// Whether the packet carries in-band redundancy (LBRR) for the one before it.
+	pub fn has_lbrr(packet: &[u8]) -> Result<bool> {
+		if packet.is_empty() {
+			return Err(Error::bad_arg("opus_packet_has_lbrr"));
+		}
+		let result = ffi!(opus_packet_has_lbrr, packet.as_ptr(), len(packet));
+		Ok(result != 0)
+	}
+
 	/// Get the number of samples per frame from an Opus packet.
 	pub fn get_samples_per_frame(packet: &[u8], sample_rate: u32) -> Result<usize> {
 		if packet.is_empty() {

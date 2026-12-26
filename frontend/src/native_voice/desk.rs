@@ -28,7 +28,7 @@ pub(super) enum Note {
     },
     Roster(Roster),
     /// A server event about screens, cameras or sounds.
-    Event(ServerEvent),
+    Event(Box<ServerEvent>),
     /// Signaling resumed: the server forgot what it was told.
     Resumed,
 }
@@ -236,7 +236,7 @@ impl Worker {
                 known.shares.invalidate();
                 known.views.invalidate();
             }
-            Note::Event(event) => self.event(event, known, &screen, &camera),
+            Note::Event(event) => self.event(*event, known, &screen, &camera),
         }
     }
     fn event(

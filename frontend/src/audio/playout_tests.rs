@@ -15,6 +15,8 @@ fn remote() -> Remote {
         jitter: Default::default(),
         decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
         rate: Default::default(),
+        catch_up: Default::default(),
+        blank: Default::default(),
         adaptation: false,
         receive: Default::default(),
     }
@@ -388,4 +390,200 @@ fn speech_trace_comparison() {
             wav.finalize().unwrap();
         }
     }
+}
+
+/// Speech with pauses through the microphone encoder, interruptions like those of
+/// a real call, and the production receive path. Returns what was heard, the
+/// packets decoded and the packets sent.
+fn interrupted_speech(
+    stalls: &[std::ops::Range<usize>],
+    settings: PlayoutSettings,
+) -> (Vec<f32>, Remote, usize) {
+    let speech = fixture::speech();
+    let mut encoder = transmit::Encoder::new(true).unwrap();
+    let mut events = Vec::new();
+    let mut hold = 0;
+    for frame in 0..1000 {
+        let mut pcm: [f32; FRAME] =
+            std::array::from_fn(|i| speech[(frame * FRAME + i) % speech.len()]);
+        // The microphone gate: open for 200 ms after the last speech.
+        if pcm.iter().any(|v| v.abs() > 0.015) {
+            hold = 10;
+        } else if hold > 0 {
+            hold -= 1;
+        } else {
+            pcm.fill(0.0);
+        }
+        let mut wire = [0; 1500];
+        let (n, omitted, marker) = encoder.encode(&pcm, hold > 0, &mut wire).unwrap();
+        if !omitted {
+            let due = frame * 20;
+            let arrival = stalls
+                .iter()
+                .find(|s| s.contains(&due))
+                .map_or(due, |s| s.end);
+            let payload = bytes::Bytes::copy_from_slice(&wire[..n]);
+            events.push((arrival, frame, marker, payload));
+        }
+    }
+    let at = Instant::now();
+    let (mut writers, mut mixer) = mixer::mixer(Arc::new(Controls::default()));
+    writers[0].control.active.store(true, Ordering::Release);
+    let mut remote = remote();
+    remote.since = at;
+    remote.jitter.set_settings(settings);
+    let mut heard = Vec::new();
+    let mut next = 0;
+    for ms in (0..20_600).step_by(10) {
+        let now = at + Duration::from_millis(ms as u64);
+        while next < events.len() && events[next].0 <= ms {
+            let (arrival, frame, marker, payload) = &events[next];
+            let received = at + Duration::from_millis(*arrival as u64);
+            let timestamp = *frame as u32 * 960;
+            if remote.push(next as u16, timestamp, payload.clone(), received, now) {
+                remote.jitter.packet_flags(timestamp, *marker, false);
+            }
+            next += 1;
+        }
+        remote.refill(&mut writers[0], now);
+        let mut output = [0.0_f32; 480];
+        mixer.render(&mut output, 1);
+        heard.extend_from_slice(&output);
+    }
+    (heard, remote, events.len())
+}
+
+/// Every packet of speech that was not concealed meanwhile is heard, and playback
+/// is on time again. Optional WAVs come from the committed synthetic fixture only.
+#[test]
+fn interrupted_speech_is_kept_and_catches_up() {
+    let stalls = [
+        1000..1240,
+        4400..4680,
+        8400..8720,
+        11_600..12_000,
+        15_400..15_900,
+    ];
+    for (name, stalls) in [("undisturbed", &stalls[..0]), ("interrupted", &stalls[..])] {
+        let (heard, remote, sent) = interrupted_speech(stalls, Default::default());
+        let m = remote.jitter.metrics();
+        let decoded = remote.decode_stats.normal_frames;
+        println!(
+            "{name}: sent {sent}, decoded {decoded}, late {}, pauses cut {:.0} ms, sped up {:.0} ms",
+            m.late_discards,
+            m.skipped_pause_samples as f64 / 48.0,
+            m.sped_up_samples as f64 / 48.0
+        );
+        assert_eq!(m.capacity_discards + m.stale_discards, 0);
+        assert!(m.late_discards <= 3 * stalls.len() as u64);
+        assert_eq!(decoded + m.late_discards, sent as u64);
+        assert_eq!(remote.decode_stats.decode_errors, 0);
+        for caught_up in [m.skipped_pause_samples, m.sped_up_samples] {
+            assert_eq!(caught_up > 0, !stalls.is_empty());
+        }
+        assert!(heard.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        write_fixture(name, &heard);
+    }
+}
+
+fn write_fixture(name: &str, heard: &[f32]) {
+    let Some(directory) = std::env::var_os("THISCORD_PLAYOUT_FIXTURE_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = std::path::PathBuf::from(directory).join(format!("{name}.wav"));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(path, spec).unwrap();
+    for sample in heard {
+        wav.write_sample((sample * 32767.0) as i16).unwrap();
+    }
+    wav.finalize().unwrap();
+}
+
+/// What each option changes, on the same speech and interruptions of 240-300 ms.
+#[test]
+fn playout_options_change_what_an_interruption_costs() {
+    let stalls = [
+        1000..1280,
+        4400..4640,
+        8400..8700,
+        11_600..11_860,
+        15_400..15_700,
+    ];
+    let run = |name: &str, settings: PlayoutSettings| {
+        let (heard, remote, sent) = interrupted_speech(&stalls, settings);
+        let m = remote.jitter.metrics();
+        println!(
+            "{name}: sent {sent}, decoded {}, late {}, guessed {}, replayed {:.0} ms, pauses cut {:.0} ms, sped up {:.0} ms, stays {:.0} ms behind",
+            remote.decode_stats.normal_frames,
+            m.late_discards,
+            m.concealments,
+            m.replayed_samples as f64 / 48.0,
+            m.skipped_pause_samples as f64 / 48.0,
+            m.sped_up_samples as f64 / 48.0,
+            m.stay_behind_ms,
+        );
+        assert_eq!(m.capacity_discards + m.stale_discards, 0, "{name}");
+        assert_eq!(
+            remote.decode_stats.normal_frames + m.late_discards,
+            sent as u64,
+            "{name}"
+        );
+        write_fixture(name, &heard);
+        (heard, m)
+    };
+    // The end of the recording is guessed once more, like in an undisturbed call.
+    const END: u64 = 3;
+    let silent = |heard: &[f32]| heard.iter().filter(|v| **v == 0.0).count();
+    let defaults = PlayoutSettings::default();
+    let (usual, m) = run("defaults", defaults);
+    assert_eq!((m.late_discards, m.concealments), (15, 15 + END));
+    assert_eq!((m.replayed_samples, m.stay_behind_ms), (0, 0.0));
+
+    // Nothing is lost when a guess does not use up the speech it stands in for.
+    let replay = PlayoutSettings {
+        replay_guessed: true,
+        ..defaults
+    };
+    let (_, m) = run("replay", replay);
+    assert_eq!((m.late_discards, m.replayed_samples), (0, 15 * 960));
+
+    // Only the first interruption is heard, and nothing is cut to catch up.
+    for (name, settings, late) in [
+        ("stay-behind", defaults, 3),
+        ("stay-behind-replay", replay, 0),
+    ] {
+        let stay = PlayoutSettings {
+            stay_behind: true,
+            ..settings
+        };
+        let (_, m) = run(name, stay);
+        assert_eq!((m.late_discards, m.concealments), (late, 3 + END));
+        assert_eq!((m.skipped_pause_samples, m.sped_up_samples), (0, 0));
+        assert!((300.0..=400.0).contains(&m.stay_behind_ms));
+    }
+
+    // A buffer longer than the interruptions hides the first one as well.
+    let buffer = PlayoutSettings {
+        min_packets: 18,
+        ..defaults
+    };
+    let (_, m) = run("minimum-buffer", buffer);
+    assert_eq!((m.late_discards, m.concealments), (0, END));
+    assert_eq!((m.skipped_pause_samples, m.sped_up_samples), (0, 0));
+
+    // The same timing, with silence for the guesses.
+    let no_guess = PlayoutSettings {
+        guess_gaps: false,
+        ..defaults
+    };
+    let (blank, m) = run("no-guess", no_guess);
+    assert_eq!((m.late_discards, m.concealments), (15, 15 + END));
+    let gained = silent(&blank) - silent(&usual);
+    assert!((13 * 960..=18 * 960).contains(&gained), "{gained}");
 }

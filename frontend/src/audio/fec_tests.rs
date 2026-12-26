@@ -49,6 +49,8 @@ fn remote(now: Instant) -> Remote {
         id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
         label: "fixture".into(),
         rate: Default::default(),
+        catch_up: Default::default(),
+        blank: Default::default(),
         adaptation: false,
         receive: Default::default(),
         jitter: Jitter::default(),
@@ -138,6 +140,21 @@ fn absent_redundancy_is_counted_as_an_attempt_not_verified_recovery() {
     assert_eq!(stats.fec_attempts, 1);
     assert_eq!(stats.fec_output_frames, 1); // Includes implicit PLC.
     assert_eq!(stats.plc_frames, 0); // Only explicit PLC calls are counted here.
+    // Still, both are known to be guesses, unlike redundancy that is there.
+    let fec = |packet: &Bytes| Playout::Fec(packet.clone());
+    assert!(guessed(&fec(&packets[21]), &stats, 0));
+    assert!(guessed(&Playout::Dred(packets[21].clone(), 960), &stats, 0));
+    assert!(guessed(&Playout::Conceal(FRAME), &stats, 0));
+    assert!(!guessed(&Playout::Packet(packets[21].clone()), &stats, 0));
+    let (_, protected, _) = self::packets(true);
+    let carried = protected.iter().filter(|p| !guessed(&fec(p), &stats, 0));
+    assert!(carried.count() > protected.len() / 4);
+    stats.dred_output_frames = 1;
+    assert!(!guessed(
+        &Playout::Dred(packets[21].clone(), 1920),
+        &stats,
+        0
+    ));
 }
 
 #[test]
@@ -346,4 +363,47 @@ fn recovered_pcm_obeys_deafen_and_generation_invalidation_and_isolates_speakers(
     writers[0].control.active.store(false, Ordering::Release);
     render(&mut mixer, &mut pcm);
     assert!(pcm.iter().all(|&s| s == 0.0));
+}
+
+/// A guess is replayed until real sound follows it, also from redundancy.
+#[test]
+fn only_real_recovery_ends_the_replay_of_a_guess() {
+    for (fec, deep) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (_, packets, _) = packets(fec);
+        let stats = DecodeStats::default();
+        let carried = |i: usize| !guessed(&Playout::Fec(packets[i].clone()), &stats, 0);
+        // Packet 5 of these carries a copy of 4, if any packet does.
+        let first = (0..100).find(|i| carried(i + 5) == fec).unwrap();
+        let start = Instant::now();
+        let mut remote = remote(start);
+        remote.jitter.set_deep_redundancy(deep);
+        remote
+            .jitter
+            .set_settings(thiscord_shared::audio::PlayoutSettings {
+                replay_guessed: true,
+                ..Default::default()
+            });
+        let controls = Arc::new(Controls::default());
+        let (mut writers, mut mixer) = mixer::mixer(controls);
+        let writer = &mut writers[0];
+        writer.control.active.store(true, Ordering::Release);
+        let mut now = start;
+        // Packets 0-2 play and 3 is guessed; then 5 arrives, and 4 after its turn.
+        for (sent, guesses) in [(0..3, 1), (5..6, 2), (4..5, 2)] {
+            for i in sent {
+                let packet = packets[first + i].clone();
+                remote
+                    .jitter
+                    .push(i as u16, i as u32 * FRAME as u32, packet, now, now);
+            }
+            while remote.jitter.metrics().concealments < guesses {
+                remote.refill(writer, now);
+                mixer.render(&mut [0.0; 48], 1);
+                now += Duration::from_millis(1);
+            }
+        }
+        let metrics = remote.jitter.metrics();
+        assert_eq!(metrics.late_discards, u64::from(fec), "{fec} {deep}");
+        assert_eq!(metrics.replayed_samples > 0, !fec, "{fec} {deep}");
+    }
 }

@@ -437,7 +437,7 @@ processor behind the UI, screen capture, HTTP requests or another program. Tasks
 call spawns stay on these threads, so heavy work it needs is handed to the app's
 runtime; `spawn_blocking` threads keep normal priority. On the shared runtime, a game
 loading could hold packets for several hundred milliseconds, so received speech passed
-its 200 ms age limit although the audio worker kept running. Nor do they wait for a lock that an ordinary thread may hold while it
+its age limit (then 200 ms) although the audio worker kept running. Nor do they wait for a lock that an ordinary thread may hold while it
 waits for a processor: status for the UI, settings, roster, screen and camera state and
 the soundboard belong to a companion task on the app's runtime (`native_voice/desk.rs`),
 which the call only leaves notes for (at most 64; the newest roster is always kept).
@@ -909,12 +909,13 @@ numbers alone do not add silence if timestamps are contiguous. Missing media and
 FEC/PLC never refresh speaking indicators. Decode errors clear potentially modified
 decoder history and use bounded PLC, with silence if that fallback also fails.
 
-Each source retains at most 12 packets of 1,500 bytes. Queue age of **200 ms**,
-a worker stall above **100 ms**, more than **60 ms** of unknown missing media, a buffered
-timestamp span beyond **240 ms**, or queue pressure triggers recovery. A responsive
-worker also invalidates decoded PCM when arrivals have stopped for 200 ms. The receiver discards stale entries and reanchors at the newest
-40 ms of buffered media (at most three packets), rather than replaying an entire
-interruption or synthesizing seconds of concealment. Arrival age is measured from
+Each source retains at most **25 packets** (half a second, configurable) of 1,500
+bytes, and only drops its oldest packet beyond that. After an interruption it plays
+what it holds and [catches up](audio-playout.md#catching-up-after-interruptions) by
+shortening pauses and, with many packets waiting, playing faster. More than **60 ms**
+of unknown missing media moves playback to the next packet held, instead of
+synthesizing seconds of concealment. A responsive worker also invalidates decoded PCM
+once nothing was decoded for 200 ms. Arrival age is measured from
 transport delivery, not worker dequeue. It cannot measure time already spent in
 the remote transport/network or establish an absolute sender-to-listener age bound.
 
@@ -949,7 +950,7 @@ AEC algorithms, the final post-mix reference and its timing remain unchanged.
 
 The worker sizes decoded PCM refills from the largest observed device callback,
 with a 15 ms minimum and a 12 ms worker allowance above one callback. The existing
-120 ms PCM ring remains fixed; refill work is bounded to two through six decode
+120 ms PCM ring remains fixed; refill work is bounded to two through eight decode
 decisions per stream per tick. The output callback mixes only streams that were
 active at its start; a stream activated mid-callback starts in the next one, while
 deafen, access and generation cutoffs are still observed per sample. Missing packets wait until at most 5 ms remain,
@@ -1177,8 +1178,9 @@ no-data packet can donate FEC; no FEC is attempted while in DTX silence.
 Fractional holes use exact silence and cannot borrow a full FEC frame. No extra
 wait is introduced for FEC. With burst loss, earlier gaps use PLC; only the gap
 immediately preceding an available packet can use that packet's redundancy.
-The adaptive startup buffer, 12-packet cap, 60 ms consecutive-concealment limit and maximum
-six decode decisions per stream per worker tick remain bounded.
+The adaptive startup buffer, the packet cap (25 by default), the 60 ms
+consecutive-concealment limit and at most six decode decisions per stream per worker
+tick, eight while catching up, remain bounded.
 
 The [Opus decoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__decoder.html)
 requires the exact missing duration and serial decode order. It may return PLC
@@ -1283,10 +1285,12 @@ allocation/queue admission. Sparse CN packets still decode normally, and the mix
 supplies zero between updates. This trades some maximum packet savings for a
 receiver that need not infer silence solely from absent traffic.
 
-The adaptive 40-120 ms receive target and 12-packet bound remain. On a decoded
+The adaptive 40-120 ms receive target and the packet bound remain. On a decoded
 silence cue, empty intervals stop generating PLC, drift integration or callback
-underrun alarms. Rendered silence still advances the media watermark, rejecting
-late packets without consuming sequence numbers. Sparse updates/resumption retain
+underrun alarms. Rendered silence still advances the media watermark without
+consuming sequence numbers. A new packet behind it is played if it is at most as
+late as the buffer is long, and moves the watermark back: speech can start during
+an interruption. Later ones are rejected. Sparse updates/resumption retain
 their media timestamps and use
 the current receive target without a repeated recovery/flush cycle. A buffered
 resumption after a cue also preserves its intervening timestamp gap. Worker stalls,

@@ -1539,7 +1539,7 @@ async fn run(
                             });
                         }
                     },
-                    event @ (ServerEvent::ScreenTarget { .. } | ServerEvent::ScreenKeyframe { .. } | ServerEvent::Soundboard { .. } | ServerEvent::MediaDiagnostics { .. }) => desk.tell(desk::Note::Event(event)),
+                    event @ (ServerEvent::ScreenTarget { .. } | ServerEvent::ScreenKeyframe { .. } | ServerEvent::Soundboard { .. } | ServerEvent::MediaDiagnostics { .. }) => desk.tell(desk::Note::Event(Box::new(event))),
                     ServerEvent::Restarting { retry_after_ms } => {
                         attempt.connection.event("voice_server_restarting", serde_json::json!({"retry_after_ms":retry_after_ms}));
                         return Err(Failure::restarting(Duration::from_millis(retry_after_ms)));
