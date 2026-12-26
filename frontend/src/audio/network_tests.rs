@@ -328,6 +328,8 @@ fn remote(at: Instant, source_epoch: u32) -> Remote {
         jitter: Default::default(),
         decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
         rate: Default::default(),
+        catch_up: Default::default(),
+        blank: Default::default(),
         adaptation: false,
         receive: Default::default(),
     }

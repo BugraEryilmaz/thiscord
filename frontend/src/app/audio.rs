@@ -1137,6 +1137,7 @@ pub(super) fn AudioSettingsPanel(ui: Ui) -> impl IntoView {
                     <label class="flex gap-3"><input type="checkbox" disabled=move||ui.audio_saving.get() prop:checked=move||ui.audio.get().deep_redundancy on:change=move|e|{ui.audio.update(|s|s.deep_redundancy=event_target_checked(&e));save(ui);}/>{move || crate::i18n::t("Always use Opus deep redundancy (experimental)")}</label>
                     <p class="settings-hint">{move ||crate::i18n::t("Network adaptation already sends deep redundancy during sustained packet loss and uses it for lossy speakers. This option keeps it on for everyone. It protects up to 60 ms of lost speech when the next packet arrives before playback, targets 40 instead of 32 kbit/s, raises the minimum receive buffer from 40 to 80 ms and adds CPU work. Applies during calls; legacy sources use ordinary Opus without recovery. PTT/settings exchanges briefly pause microphone sending and listening. Browser voice is unsupported.")}</p>
                 </fieldset>
+                <PlayoutControls ui=ui/>
                 <Show when=move || !ui.audio_control.is_remote()><DebugRecording ui=ui/></Show>
                 <super::diagnostics::DiagnosticsSettings control=ui.audio_control/>
                 <label class="block">{move || crate::i18n::t("Raw microphone")}<meter class="ml-3 w-48" min="0" max="1" value=move||ui.audio_status.with(|s|s.as_ref().map_or(0.0,|s|s.raw_input_level)) /></label>
@@ -1167,4 +1168,82 @@ pub(super) fn AudioSettingsPanel(ui: Ui) -> impl IntoView {
                 <Show when=move ||browser><StreamVolumes ui=ui/><p role="status" class="text-sm text-white/70">{move||crate::i18n::message(message.get())}</p></Show>
             </Show>
         </div>}
+}
+
+/// How received voice waits, catches up and fills gaps. One packet is 20 ms.
+#[component]
+fn PlayoutControls(ui: Ui) -> impl IntoView {
+    const SPARE: u8 = PlayoutSettings::SPARE_PACKETS;
+    const MOST: u8 = PlayoutSettings::MAX_PACKETS;
+    let hint =
+        |text: &'static str| view! { <p class="settings-hint">{move || crate::i18n::t(text)}</p> };
+    let heading = |text: &'static str| view! { <h4 class="pt-2 text-sm font-semibold text-white/80">{move || crate::i18n::t(text)}</h4> };
+    view! {
+        <fieldset class="space-y-3">
+            <legend class="text-sm font-semibold">{move || crate::i18n::t("Playback buffer and interruptions")}</legend>
+            {hint("When your connection stalls, voices arrive late and all at once. These options decide how much is kept, how playback catches up and what you hear meanwhile. One packet is 20 ms, so 25 packets are half a second. Changes apply during calls.")}
+            {heading("Buffer")}
+            {playout_number(ui, "Packets to hold per speaker", |_| true, |_| (PlayoutSettings::MIN_PACKETS, MOST), |s| s.max_packets, |s, value| {
+                s.max_packets = value;
+                s.min_packets = s.min_packets.min(value - SPARE);
+            })}
+            {playout_number(ui, "Always stay this many packets behind (0: automatic)", |_| true, |s| (0, s.max_packets - SPARE), |s| s.min_packets, |s, value| s.min_packets = value)}
+            {hint("Hides interruptions up to that long, but you always hear everyone that much later. 15 packets are 300 ms.")}
+            {playout_toggle(ui, "Stay slightly behind after an interruption", |s| s.stay_behind, |s, on| s.stay_behind = on)}
+            {hint("Keeps enough delay to hide another interruption like the last one, instead of catching up at once.")}
+            {playout_number(ui, "Stay behind by at most this many packets", |s| s.stay_behind, |_| (1, MOST), |s| s.stay_behind_packets, |s, value| s.stay_behind_packets = value)}
+            {playout_number(ui, "Catch up after this many minutes without interruptions", |s| s.stay_behind, |_| (1, PlayoutSettings::MAX_STAY_MINUTES), |s| s.stay_behind_minutes, |s, value| s.stay_behind_minutes = value)}
+            {heading("Catching up")}
+            {playout_toggle(ui, "Shorten pauses to catch up", |s| s.skip_pauses, |s, on| s.skip_pauses = on)}
+            {playout_number(ui, "Shorten pauses when more than this many packets behind", |s| s.skip_pauses, |_| (1, MOST), |s| s.skip_pauses_above, |s, value| s.skip_pauses_above = value)}
+            {playout_number(ui, "Speed up when more packets than this wait", |_| true, |_| (0, MOST), |s| s.speed_up_above, |s, value| {
+                s.speed_up_above = value;
+                s.speed_up_until = s.speed_up_until.min(value);
+            })}
+            {playout_number(ui, "Back to normal speed at this many packets", |_| true, |s| (0, s.speed_up_above), |s| s.speed_up_until, |s, value| s.speed_up_until = value)}
+            {playout_number(ui, "Catch-up speed (%)", |_| true, |_| (100, PlayoutSettings::MAX_SPEED_PERCENT), |s| s.speed_percent, |s, value| s.speed_percent = value)}
+            {heading("Gaps")}
+            {playout_toggle(ui, "Fill gaps with a guess of up to 60 ms", |s| s.guess_gaps, |s, on| s.guess_gaps = on)}
+            {hint("Continues the last sound while nothing arrives. When off, gaps are silent.")}
+            {playout_toggle(ui, "Still play speech that arrives after its gap was filled", |s| s.replay_guessed, |s, on| s.replay_guessed = on)}
+            {hint("When off, that speech counts as over and is skipped. When on, nothing is skipped, but you may hear up to 60 ms twice and playback falls further behind.")}
+            <button type="button" class="settings-link text-left disabled:opacity-50" disabled=move || ui.audio_saving.get() || ui.audio.get().playout == PlayoutSettings::default() on:click=move |_| { ui.audio.update(|s| s.playout = PlayoutSettings::default()); save(ui); }>{move || crate::i18n::t("Restore recommended values")}</button>
+        </fieldset>
+    }
+}
+
+fn playout_toggle(
+    ui: Ui,
+    label: &'static str,
+    read: fn(PlayoutSettings) -> bool,
+    write: fn(&mut PlayoutSettings, bool),
+) -> impl IntoView {
+    view! {
+        <label class="flex gap-3"><input type="checkbox" disabled=move || ui.audio_saving.get() prop:checked=move || read(ui.audio.get().playout) on:change=move |e| { ui.audio.update(|s| write(&mut s.playout, event_target_checked(&e))); save(ui); }/>{move || crate::i18n::t(label)}</label>
+    }
+}
+
+fn playout_number(
+    ui: Ui,
+    label: &'static str,
+    used: fn(PlayoutSettings) -> bool,
+    bounds: fn(PlayoutSettings) -> (u8, u8),
+    read: fn(PlayoutSettings) -> u8,
+    write: fn(&mut PlayoutSettings, u8),
+) -> impl IntoView {
+    view! {
+        <label class="flex flex-wrap items-center gap-3"><span>{move || crate::i18n::t(label)}</span>
+            <input type="number" inputmode="numeric" class="w-24 rounded bg-slate-900 p-2 disabled:opacity-50" disabled=move || ui.audio_saving.get() || !used(ui.audio.get().playout)
+                min=move || bounds(ui.audio.get().playout).0.to_string()
+                max=move || bounds(ui.audio.get().playout).1.to_string()
+                prop:value=move || read(ui.audio.get().playout).to_string()
+                on:change=move |e| {
+                    let current = ui.audio.get_untracked().playout;
+                    let (low, high) = bounds(current);
+                    let value = event_target_value(&e).trim().parse::<f64>().map_or(read(current), |v| v.round().clamp(f64::from(low), f64::from(high)) as u8);
+                    ui.audio.update(|s| write(&mut s.playout, value));
+                    save(ui);
+                }/>
+        </label>
+    }
 }

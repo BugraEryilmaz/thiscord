@@ -53,7 +53,8 @@ impl Session {
                         && !self.transmit_control.receive_allowed())
                     || (slot < thiscord_shared::voice::ROOM_CAPACITY
                         && payload.len() > thiscord_shared::rtp_red::MAX_PAYLOAD)
-                    || now.saturating_duration_since(received_at) >= jitter::MAX_AGE
+                    || now.saturating_duration_since(received_at)
+                        >= jitter::max_age(&self.settings.playout)
                 {
                     return Ok(());
                 }
@@ -250,8 +251,10 @@ impl Session {
                 } else {
                     member.display_name().to_owned()
                 },
-                jitter: Default::default(),
+                jitter: jitter::Jitter::new(self.settings.playout),
                 rate: Default::default(),
+                catch_up: Default::default(),
+                blank: Default::default(),
                 decoder: opus::Decoder::new(RATE, opus::Channels::Mono)
                     .map_err(|e| e.to_string())?,
                 adaptation: false,
@@ -449,6 +452,36 @@ mod tests {
     }
 
     #[test]
+    fn playout_settings_reach_current_and_later_speakers_without_an_interruption() {
+        let (mut s, _) = session();
+        let at = Instant::now();
+        roster(&mut s, vec![member(10, 2)], at);
+        dispatch(&mut s, Some(10), Some(2), at, at);
+        let before = generation(&s);
+        let changed = PlayoutSettings {
+            max_packets: 12,
+            ..Default::default()
+        };
+        s.set_playout(changed);
+        s.settings.playout = changed;
+        let remote = s.remotes[0].as_ref().unwrap();
+        assert_eq!(remote.jitter.settings, changed);
+        assert_eq!(remote.jitter.metrics().packets, 1);
+        assert_eq!(generation(&s), before);
+        roster(&mut s, vec![member(11, 3)], at);
+        let remote = s.remotes[0].as_ref().unwrap();
+        assert_eq!(remote.jitter.settings, changed);
+        assert_eq!(remote.jitter.metrics().packets, 0);
+        // A packet the worker reaches late is still admitted while it can be played.
+        let late = at + jitter::max_age(&changed);
+        dispatch(&mut s, Some(11), Some(3), at, late);
+        assert_eq!(s.remotes[0].as_ref().unwrap().jitter.metrics().packets, 0);
+        let late = late - Duration::from_millis(1);
+        dispatch(&mut s, Some(11), Some(3), at, late);
+        assert_eq!(s.remotes[0].as_ref().unwrap().jitter.metrics().packets, 1);
+    }
+
+    #[test]
     fn effective_high_water_survives_restriction_and_stale_roster_recreation() {
         let (mut s, mut mixer) = session();
         let at = Instant::now();
@@ -502,7 +535,12 @@ mod tests {
         let before = generation(&s);
         for (source, privacy, received, now) in [
             (Some(10), Some(6), at - Duration::from_millis(1), at),
-            (Some(10), Some(6), at, at + jitter::MAX_AGE),
+            (
+                Some(10),
+                Some(6),
+                at,
+                at + jitter::max_age(&PlayoutSettings::default()),
+            ),
             (Some(10), None, at, at),
             (None, Some(6), at, at),
             (None, None, at, at),

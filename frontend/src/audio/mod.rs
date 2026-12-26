@@ -1,6 +1,7 @@
 mod activity;
 pub mod adaptive_fec;
 pub mod arena;
+mod catch_up;
 pub mod clips;
 mod codec;
 pub mod connection;
@@ -405,7 +406,7 @@ impl AudioEngine {
     }
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::sync_channel(32);
-        let (media, packets) = mpsc::sync_channel(128);
+        let (media, packets) = mpsc::sync_channel(MEDIA_QUEUE);
         let probe = worker_health::Probe::new();
         let worker_probe = probe.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -551,6 +552,8 @@ struct Remote {
     jitter: jitter::Jitter,
     decoder: opus::Decoder,
     rate: playout_rate::Rate,
+    catch_up: catch_up::CatchUp,
+    blank: catch_up::Blank,
     /// Network adaptation: OSCE enhancement and automatic DRED recovery.
     adaptation: bool,
     receive: network::Receive,
@@ -693,6 +696,8 @@ impl Remote {
         }
         self.activity = Default::default();
         self.rate.reset();
+        self.catch_up.reset();
+        self.blank = Default::default();
         writer.discard();
     }
     fn refill(&mut self, writer: &mut StreamWriter, now: Instant) {
@@ -773,6 +778,19 @@ impl Remote {
             );
             if self.decode_stats.decode_errors > errors {
                 self.jitter.decode_failed();
+            }
+            self.blank.apply(
+                &mut pcm,
+                matches!(scheduled.decode, jitter::Playout::Conceal(_))
+                    && !self.jitter.settings.guess_gaps,
+            );
+            // Only sound that was received is shortened, never what stands in for
+            // missing packets.
+            let mut samples = samples;
+            if matches!(scheduled.decode, jitter::Playout::Packet(_)) {
+                let removed = self.catch_up.process(&mut pcm, scheduled.shorten);
+                samples -= removed.pause + removed.speed;
+                self.jitter.shortened(removed);
             }
             let mut corrected = [0.0; playout_rate::MAX_OUTPUT];
             let count =
@@ -1066,6 +1084,12 @@ impl Drop for Session {
     }
 }
 impl Session {
+    /// Applies to what is already waiting too, without interrupting it.
+    fn set_playout(&mut self, settings: PlayoutSettings) {
+        for remote in self.remotes.iter_mut().flatten() {
+            remote.jitter.set_settings(settings);
+        }
+    }
     fn clear_gate(&mut self) {
         self.gate.reset();
         self.delivery.close();
@@ -1724,6 +1748,10 @@ type Request = (Command, Option<mpsc::Sender<Result<AudioStatus, String>>>);
 /// Packets admitted before a tick must run; bounded so playback refill and
 /// capture draining cannot starve behind a long backlog.
 const MEDIA_BATCH: usize = 32;
+/// After an interruption every speaker's and every share's packets can arrive
+/// before the worker's next wake. The buffer of each decides what to keep.
+const MEDIA_QUEUE: usize =
+    thiscord_shared::voice::ROOM_CAPACITY * 2 * PlayoutSettings::MAX_PACKETS as usize;
 /// Fallback wait when nothing unparks the worker. Device callbacks normally wake
 /// it every 10 ms during a session; without one there are no realtime deadlines,
 /// and every command unparks it. One second keeps the watchdog heartbeat (3 s
@@ -1822,7 +1850,7 @@ fn run(
                     diagnostics::quality(|| s.quality());
                     diagnostics::event_with(
                         "audio_snapshot",
-                        || serde_json::json!({"processing_resets":s.processing.resets,"processing_reset_causes":s.processing.reset_causes,"opus_decode":s.remotes.iter().flatten().map(|r| &r.decode_stats).collect::<Vec<_>>(),"verified_fec_frames":null,"playout":s.remotes.iter().flatten().map(|r|r.jitter.metrics()).collect::<Vec<_>>(),"receive":s.remotes.iter().flatten().map(|r|r.jitter.diagnostics()).collect::<Vec<_>>(),"health":s.devices.health.diagnostics(),"recovering":s.recovery.active(),"muted":s.settings.muted,"deafened":s.settings.deafened,"deep_redundancy":s.settings.deep_redundancy,"dred_bitrate_target":if s.settings.deep_redundancy { dred::BITRATE } else { 32_000 },"echo":s.settings.echo_cancellation,"neural_echo":s.settings.neural_echo,"suppression":s.settings.noise_suppression,"suppression_model":s.settings.noise_suppression_model,"suppression_strength":s.settings.noise_suppression_strength,"automatic_gain":s.settings.automatic_gain,"capture_overflow_samples":s.devices.control.dropped.load(Ordering::Relaxed),"playback_starvation_samples":s.devices.control.underruns.load(Ordering::Relaxed)}),
+                        || serde_json::json!({"processing_resets":s.processing.resets,"processing_reset_causes":s.processing.reset_causes,"opus_decode":s.remotes.iter().flatten().map(|r| &r.decode_stats).collect::<Vec<_>>(),"verified_fec_frames":null,"playout":s.remotes.iter().flatten().map(|r|r.jitter.metrics()).collect::<Vec<_>>(),"receive":s.remotes.iter().flatten().map(|r|r.jitter.diagnostics()).collect::<Vec<_>>(),"health":s.devices.health.diagnostics(),"recovering":s.recovery.active(),"muted":s.settings.muted,"deafened":s.settings.deafened,"deep_redundancy":s.settings.deep_redundancy,"playout_settings":s.settings.playout,"dred_bitrate_target":if s.settings.deep_redundancy { dred::BITRATE } else { 32_000 },"echo":s.settings.echo_cancellation,"neural_echo":s.settings.neural_echo,"suppression":s.settings.noise_suppression,"suppression_model":s.settings.noise_suppression_model,"suppression_strength":s.settings.noise_suppression_strength,"automatic_gain":s.settings.automatic_gain,"capture_overflow_samples":s.devices.control.dropped.load(Ordering::Relaxed),"playback_starvation_samples":s.devices.control.underruns.load(Ordering::Relaxed)}),
                     );
                 }
             }
@@ -1994,6 +2022,7 @@ fn run(
                                 }
                                 s.processing.settings(&settings)?;
                                 s.set_deep_redundancy(settings.deep_redundancy)?;
+                                s.set_playout(settings.playout);
                                 s.set_network_adaptation(
                                     settings.network_adaptation,
                                     settings.deep_redundancy,

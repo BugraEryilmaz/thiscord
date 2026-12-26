@@ -267,6 +267,9 @@ and single-process chat/media enforcement.
 - [x] Timestamp-aware adaptive receive playout, combined packet/PCM budgeting,
   bounded fractional clock correction, deadline FEC/PLC and deterministic traces;
   preserve exact capture gaps and acknowledged PCM flushes through rate correction.
+- [x] Keep and play speech delayed by an interruption, catch up in pauses or faster
+  without a pitch change, and offer every part of it as an option
+  (docs/audio-playout.md#playback-options).
 - [x] Size receive refills/decode deadlines for device callback batches and expire
   ambiguous RTP epochs after long inactivity; test variable callbacks and overnight deafen.
 - [ ] Adaptive playout listening/long-call acceptance with physical devices on

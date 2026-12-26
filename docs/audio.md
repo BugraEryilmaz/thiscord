@@ -437,7 +437,7 @@ processor behind the UI, screen capture, HTTP requests or another program. Tasks
 call spawns stay on these threads, so heavy work it needs is handed to the app's
 runtime; `spawn_blocking` threads keep normal priority. On the shared runtime, a game
 loading could hold packets for several hundred milliseconds, so received speech passed
-its 200 ms age limit although the audio worker kept running. Nor do they wait for a lock that an ordinary thread may hold while it
+its age limit (then 200 ms) although the audio worker kept running. Nor do they wait for a lock that an ordinary thread may hold while it
 waits for a processor: status for the UI, settings, roster, screen and camera state and
 the soundboard belong to a companion task on the app's runtime (`native_voice/desk.rs`),
 which the call only leaves notes for (at most 64; the newest roster is always kept).
@@ -909,12 +909,13 @@ numbers alone do not add silence if timestamps are contiguous. Missing media and
 FEC/PLC never refresh speaking indicators. Decode errors clear potentially modified
 decoder history and use bounded PLC, with silence if that fallback also fails.
 
-Each source retains at most 12 packets of 1,500 bytes. Queue age of **200 ms**,
-a worker stall above **100 ms**, more than **60 ms** of unknown missing media, a buffered
-timestamp span beyond **240 ms**, or queue pressure triggers recovery. A responsive
-worker also invalidates decoded PCM when arrivals have stopped for 200 ms. The receiver discards stale entries and reanchors at the newest
-40 ms of buffered media (at most three packets), rather than replaying an entire
-interruption or synthesizing seconds of concealment. Arrival age is measured from
+Each source retains at most **25 packets** (half a second, configurable) of 1,500
+bytes, and only drops its oldest packet beyond that. After an interruption it plays
+what it holds and [catches up](audio-playout.md#catching-up-after-interruptions) by
+shortening pauses and, with many packets waiting, playing faster. More than **60 ms**
+of unknown missing media moves playback to the next packet held, instead of
+synthesizing seconds of concealment. A responsive worker also invalidates decoded PCM
+once nothing was decoded for 200 ms. Arrival age is measured from
 transport delivery, not worker dequeue. It cannot measure time already spent in
 the remote transport/network or establish an absolute sender-to-listener age bound.
 
@@ -949,7 +950,7 @@ AEC algorithms, the final post-mix reference and its timing remain unchanged.
 
 The worker sizes decoded PCM refills from the largest observed device callback,
 with a 15 ms minimum and a 12 ms worker allowance above one callback. The existing
-120 ms PCM ring remains fixed; refill work is bounded to two through six decode
+120 ms PCM ring remains fixed; refill work is bounded to two through eight decode
 decisions per stream per tick. The output callback mixes only streams that were
 active at its start; a stream activated mid-callback starts in the next one, while
 deafen, access and generation cutoffs are still observed per sample. Missing packets wait until at most 5 ms remain,

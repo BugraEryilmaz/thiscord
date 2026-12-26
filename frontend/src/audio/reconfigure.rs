@@ -124,6 +124,7 @@ impl Pending {
             s.reset_gate(Instant::now());
             s.processed_level = 0.0;
             s.set_deep_redundancy(self.settings.deep_redundancy)?;
+            s.set_playout(self.settings.playout);
             s.set_network_adaptation(
                 self.settings.network_adaptation,
                 self.settings.deep_redundancy,
@@ -627,6 +628,8 @@ mod tests {
             label: "A speaker".into(),
             jitter: Default::default(),
             rate: Default::default(),
+            catch_up: Default::default(),
+            blank: Default::default(),
             adaptation: false,
             receive: Default::default(),
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
@@ -642,6 +645,8 @@ mod tests {
             label: "Shared audio".into(),
             jitter: Default::default(),
             rate: Default::default(),
+            catch_up: Default::default(),
+            blank: Default::default(),
             adaptation: false,
             receive: Default::default(),
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
@@ -743,6 +748,8 @@ mod tests {
             label: "speaker".into(),
             jitter: Default::default(),
             rate: Default::default(),
+            catch_up: Default::default(),
+            blank: Default::default(),
             adaptation: false,
             receive: Default::default(),
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
@@ -851,6 +858,8 @@ mod tests {
             label: "speaker".into(),
             jitter: Default::default(),
             rate: Default::default(),
+            catch_up: Default::default(),
+            blank: Default::default(),
             adaptation: false,
             receive: Default::default(),
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),

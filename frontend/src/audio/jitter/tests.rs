@@ -1,5 +1,8 @@
 use super::*;
 
+/// Packets held by default.
+const HELD: usize = 25;
+
 fn packet(sequence: u16, timestamp: u32, arrived: Instant) -> Packet {
     Packet {
         marker: false,
@@ -145,7 +148,7 @@ fn silence_and_timestamp_gaps_do_not_become_unbounded_loss() {
 }
 
 #[test]
-fn worker_queue_delay_is_not_network_jitter_and_stalls_rebuffer() {
+fn worker_queue_delay_is_not_network_jitter_and_stalls_keep_what_waits() {
     let at = Instant::now();
     let mut a = Jitter::default();
     let mut b = Jitter::default();
@@ -160,8 +163,14 @@ fn worker_queue_delay_is_not_network_jitter_and_stalls_rebuffer() {
     assert_eq!(a.metrics().variation_ms, b.metrics().variation_ms);
     assert_eq!(a.metrics().target_ms, b.metrics().target_ms);
     b.tick(at + Duration::from_millis(180), 0).unwrap();
-    assert!(b.tick(at + Duration::from_millis(400), 0).is_none());
+    for _ in 0..5 {
+        assert!(matches!(
+            b.tick(at + Duration::from_millis(400), 0).unwrap().decode,
+            Decode::Packet(_)
+        ));
+    }
     assert_eq!(b.metrics().worker_stalls, 1);
+    assert_eq!(b.metrics().rebufferings, 0);
     b.push_packet(packet(10, 9600, at), at + Duration::from_secs(1));
     assert_eq!(b.metrics().worker_queue_discards, 1);
     assert_eq!(b.metrics().variation_ms, 0.0);
@@ -180,12 +189,21 @@ fn stalled_output_discards_stale_packets_without_inflating_network_variation() {
         );
     }
     j.tick(at + Duration::from_millis(60), 0).unwrap();
-    // Worker remains responsive but output stops consuming. The ring remains
-    // bounded, then the scheduler refuses old speech once the device resumes.
-    for ms in (65..400).step_by(5) {
+    // Worker remains responsive but output stops consuming. Decoded speech is
+    // flushed first; packets wait as long as a full buffer could need them, then
+    // the scheduler refuses old speech once the device resumes.
+    for ms in (65..=1060).step_by(5) {
         assert!(j.tick(at + Duration::from_millis(ms), 960).is_none());
+        assert_eq!(
+            j.counters.resets,
+            u64::from(ms >= 260)
+                + u64::from(ms >= 1020)
+                + u64::from(ms >= 1040)
+                + u64::from(ms >= 1060),
+            "{ms}"
+        );
     }
-    assert!(j.tick(at + Duration::from_millis(400), 0).is_none());
+    assert!(j.tick(at + Duration::from_millis(1065), 0).is_none());
     assert_eq!(j.metrics().stale_discards, 3);
     assert_eq!(j.metrics().worker_stalls, 0);
     assert_eq!(j.metrics().variation_ms, 0.0);
@@ -198,13 +216,18 @@ fn bounded_capacity_payloads_and_forward_discontinuity() {
     for seq in 0..64 {
         push(&mut j, seq, u32::from(seq) * 960, at);
     }
-    assert_eq!(j.metrics().packets, MAX_PACKETS);
-    assert_eq!(j.metrics().capacity_discards, 64 - MAX_PACKETS as u64);
+    assert_eq!(j.metrics().packets, HELD);
+    assert_eq!(j.metrics().capacity_discards, 64 - HELD as u64);
     push(&mut j, 1000, 960000, at);
-    // Admission stays bounded; worker maintenance moves to the live edge and
-    // requests a PCM flush before the new timestamp epoch can play.
-    assert_eq!(j.metrics().packets, MAX_PACKETS);
-    assert!(j.prepare(at));
+    // Admission stays bounded. What is held plays first, then playback moves to
+    // the new timestamp epoch.
+    assert_eq!(j.metrics().packets, HELD);
+    assert!(!j.prepare(at));
+    for _ in 1..HELD {
+        assert!(matches!(j.poll(at, 0).unwrap().decode, Decode::Packet(_)));
+    }
+    assert_eq!(j.metrics().discontinuities, 0);
+    assert!(!j.prepare(at));
     assert_eq!(j.metrics().packets, 1);
     assert_eq!(j.metrics().discontinuities, 1);
     let mut invalid = packet(1001, 960960, at);
@@ -315,7 +338,7 @@ fn run_trace(
         }
         pcm = (pcm - 48.0 * (1.0 + output_ppm / 1e6)).max(0.0);
         let m = j.metrics();
-        assert!(m.packets <= MAX_PACKETS);
+        assert!(m.packets <= HELD);
         assert!((40.0..=120.0).contains(&m.target_ms));
         assert!(m.correction_ppm.abs() <= 5000.0);
         if !old {
@@ -422,4 +445,391 @@ fn burst_jitter_and_loss_remain_bounded_and_stable_paths_recover() {
     assert!(report.final_delay < 55.0);
     assert!(report.max_delay < 250.0);
     assert!(report.max_pcm <= 1690.0);
+}
+
+/// Playback of steady speech whose packets due in `stalls` all wait until the end
+/// of theirs, in 10 ms device callbacks. Returns the scheduler, how much was
+/// silent from `from` on, and the delay and speed at every callback.
+struct Interrupted {
+    jitter: Jitter,
+    silent_ms: f64,
+    delays: Vec<f64>,
+    fast: Vec<bool>,
+}
+fn interrupted(settings: PlayoutSettings, stalls: &[(u64, u64)]) -> Interrupted {
+    let at = Instant::now();
+    let mut j = Jitter::new(settings);
+    let mut arrivals: Vec<_> = (0..500u64)
+        .map(|i| {
+            let due = i * 20;
+            let late = stalls.iter().find(|s| (s.0..s.1).contains(&due));
+            (late.map_or(due, |s| s.1), i)
+        })
+        .collect();
+    arrivals.sort_unstable();
+    let (mut next, mut pcm, mut silent) = (0, 0usize, 0usize);
+    let (mut delays, mut fast) = (Vec::new(), Vec::new());
+    for ms in (0..9000).step_by(10) {
+        let now = at + Duration::from_millis(ms);
+        if ms >= 1000 {
+            silent += 480usize.saturating_sub(pcm);
+        }
+        pcm = pcm.saturating_sub(480);
+        while next < arrivals.len() && arrivals[next].0 <= ms {
+            let i = arrivals[next].1;
+            let received = at + Duration::from_millis(arrivals[next].0);
+            j.push_packet(packet(i as u16, i as u32 * 960, received), now);
+            next += 1;
+        }
+        j.output_callback(480, true);
+        if j.prepare(now) {
+            pcm = 0;
+        }
+        for _ in 0..j.refill_budget() {
+            let Some(scheduled) = j.poll(now, pcm) else {
+                break;
+            };
+            // Continuous speech: only the speed can shorten it.
+            pcm += match scheduled.decode {
+                Decode::Packet(_) => (960.0 / scheduled.shorten.speed) as usize,
+                Decode::Conceal(samples) => samples,
+                _ => 960,
+            };
+        }
+        delays.push(j.metrics().current_ms);
+        fast.push(j.fast);
+    }
+    Interrupted {
+        jitter: j,
+        silent_ms: silent as f64 / 48.0,
+        delays,
+        fast,
+    }
+}
+
+#[test]
+fn interruptions_lose_no_speech_beyond_what_was_concealed_while_waiting() {
+    for stall in (100..=520).step_by(20) {
+        let run = interrupted(Default::default(), &[(5000, 5000 + stall)]);
+        let m = run.jitter.metrics();
+        let total = run.jitter.quality.snapshot().total;
+        println!(
+            "{stall} ms: {} late, {:.0} ms silent, {:.0} ms sped up, final delay {:.0} ms",
+            m.late_discards,
+            run.silent_ms,
+            m.sped_up_samples as f64 / 48.0,
+            run.delays.last().unwrap()
+        );
+        assert!(m.late_discards <= 3, "{stall}");
+        assert_eq!(m.capacity_discards, 0, "{stall}");
+        assert_eq!(m.stale_discards, 0, "{stall}");
+        assert_eq!(total.resync_discarded_packets, 0, "{stall}");
+        // The interruption itself is silent, less what was buffered and concealed.
+        assert!(run.silent_ms <= stall as f64, "{stall}: {}", run.silent_ms);
+        assert!(m.rebufferings <= 2, "{stall}");
+    }
+}
+
+#[test]
+fn only_a_deep_backlog_plays_faster_and_only_until_pauses_can_do_the_rest() {
+    let after = |run: &Interrupted, ms: usize| run.fast[ms / 10..].iter().any(|f| *f);
+    // 16 packets arrive at once, 13 of them in time.
+    let short = interrupted(Default::default(), &[(5000, 5320)]);
+    assert!(!after(&short, 0));
+    // 25 arrive, 22 in time.
+    let long = interrupted(Default::default(), &[(5000, 5500)]);
+    assert!(after(&long, 5490));
+    assert!(!after(&long, 7000), "it ends once twelve or fewer wait");
+    let settled = *long.delays.last().unwrap();
+    assert!((200.0..320.0).contains(&settled), "{settled}");
+    let off = PlayoutSettings {
+        speed_percent: 100,
+        ..Default::default()
+    };
+    assert!(interrupted(off, &[(5000, 5500)]).delays.last().unwrap() > &400.0);
+    let to_target = PlayoutSettings {
+        speed_up_above: 5,
+        speed_up_until: 0,
+        ..Default::default()
+    };
+    assert!(
+        interrupted(to_target, &[(5000, 5320)])
+            .delays
+            .last()
+            .unwrap()
+            < &130.0
+    );
+}
+
+#[test]
+fn a_second_interruption_does_not_cost_what_still_waits_from_the_first() {
+    let slow = PlayoutSettings {
+        speed_percent: 100,
+        ..Default::default()
+    };
+    let run = interrupted(slow, &[(5000, 5460), (5500, 5800)]);
+    let m = run.jitter.metrics();
+    assert_eq!(m.late_discards, 3, "the buffer outlasts the second one");
+    assert_eq!(m.stale_discards + m.capacity_discards, 0);
+    assert_eq!(m.rebufferings, 1);
+}
+
+#[test]
+fn playback_resumes_at_once_with_enough_media_and_otherwise_waits_for_the_rest() {
+    let at = Instant::now();
+    for packets in [1u16, 2, 3, 4, 10] {
+        let mut j = Jitter::default();
+        for seq in 0..packets {
+            push(&mut j, seq, u32::from(seq) * 960, at);
+        }
+        // A burst also raises the target.
+        let wait = j.metrics().target_ms - f64::from(packets - 1) * 20.0;
+        assert_eq!(wait <= 0.0, packets >= 4, "{packets}: {wait}");
+        let after = |ms: f64| at + Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        if wait > 0.0 {
+            assert!(j.tick(after(wait - 0.1), 0).is_none(), "{packets}");
+        }
+        assert!(j.tick(after(wait + 0.1), 0).is_some(), "{packets}");
+    }
+}
+
+#[test]
+fn a_full_buffer_drops_only_its_oldest_packet_without_starting_over() {
+    let at = Instant::now();
+    let mut j = Jitter::default();
+    for seq in 0..HELD as u16 + 2 {
+        push(&mut j, seq, u32::from(seq) * 960, at);
+    }
+    assert!(!j.prepare(at));
+    assert_eq!(j.cursor, Some(1920));
+    for _ in 0..HELD {
+        assert!(matches!(j.poll(at, 0).unwrap().decode, Decode::Packet(_)));
+    }
+    let m = j.metrics();
+    assert_eq!((m.capacity_discards, m.concealments), (2, 0));
+    assert_eq!((m.discontinuities, m.sequence_gaps), (0, 0));
+    // A smaller buffer applies to what is already waiting.
+    for seq in 100..120 {
+        push(&mut j, seq, u32::from(seq) * 960, at);
+    }
+    j.settings.max_packets = 12;
+    push(&mut j, 120, 120 * 960, at);
+    assert_eq!(j.metrics().packets, 12);
+}
+
+/// Silence sends two packets every 420 ms. An interruption can deliver the end of
+/// a sentence, a whole pause and the next word at once: the word must neither
+/// wait for the pause nor be rejected.
+#[test]
+fn queued_pauses_are_skipped_and_later_speech_is_still_on_time() {
+    let at = Instant::now();
+    for (skip_pauses, longest) in [(true, 260), (false, 620)] {
+        let mut j = Jitter::new(PlayoutSettings {
+            skip_pauses,
+            ..Default::default()
+        });
+        let (mut sequence, mut heard, mut said) = (0, None, None);
+        let mut pcm = 0usize;
+        let mut waiting = Vec::new();
+        for ms in (0..6000u64).step_by(10) {
+            let now = at + Duration::from_millis(ms);
+            pcm = pcm.saturating_sub(480);
+            let frame = ms / 20;
+            let speech = !(90..150).contains(&frame);
+            let silence = (frame.max(90) - 90) % 21;
+            if ms % 20 == 0 && (speech || silence < 2) {
+                let mut p = packet(sequence, frame as u32 * 960, now);
+                p.marker = frame == 150;
+                p.no_data = !speech && silence == 1;
+                sequence += 1;
+                waiting.push(p);
+            }
+            // Everything from 1.7 s to the first word waits until 3.1 s.
+            if !(1700..3100).contains(&ms) {
+                for mut p in waiting.drain(..) {
+                    p.arrived = now;
+                    if p.marker {
+                        said = Some(ms);
+                    }
+                    j.push_packet(p, now);
+                }
+            }
+            if j.prepare(now) {
+                pcm = 0;
+            }
+            while let Some(scheduled) = j.poll(now, pcm) {
+                pcm += match scheduled.decode {
+                    Decode::Conceal(samples) => samples,
+                    _ => 960,
+                };
+                if j.cursor.unwrap() > 150 * 960 {
+                    heard.get_or_insert(ms);
+                }
+            }
+        }
+        let wait = heard.unwrap() - said.unwrap();
+        println!("skip {skip_pauses}: first word after {wait} ms");
+        assert!(wait <= longest, "{skip_pauses}: {wait}");
+        assert_eq!(j.metrics().late_discards, 3, "only what was concealed");
+        assert_eq!(j.metrics().stale_discards, 0);
+        assert_eq!(j.metrics().capacity_discards, 0);
+        assert!(skip_pauses || wait >= 300, "{wait}");
+    }
+}
+
+#[test]
+fn staying_behind_is_remembered_for_its_time_and_within_its_limits() {
+    let stay = PlayoutSettings {
+        stay_behind: true,
+        stay_behind_minutes: 1,
+        ..Default::default()
+    };
+    let stalls = [(1000, 1280), (3000, 3240), (6000, 6300)];
+    // At most as far as set, and never so far that the buffer has no room left.
+    for (stay_behind_packets, max_packets, kept) in
+        [(20, 25, 330.0), (10, 25, 200.0), (20, 15, 200.0)]
+    {
+        let settings = PlayoutSettings {
+            stay_behind_packets,
+            max_packets,
+            ..stay
+        };
+        let m = interrupted(settings, &stalls[..1]).jitter.metrics();
+        assert!(
+            (m.stay_behind_ms - kept).abs() < 25.0,
+            "{}",
+            m.stay_behind_ms
+        );
+    }
+    let mut j = interrupted(stay, &stalls).jitter;
+    let last = j.latest.unwrap().1;
+    for (after, remembered) in [(50, true), (65, false)] {
+        j.last_accepted = Some(last + Duration::from_secs(after));
+        assert_eq!(j.metrics().stay_behind_ms > 0.0, remembered, "{after}");
+    }
+}
+
+#[test]
+fn a_minimum_buffer_applies_to_a_running_call_and_can_be_taken_back() {
+    let settings = PlayoutSettings {
+        min_packets: 15,
+        ..Default::default()
+    };
+    let run = interrupted(settings, &[(5000, 5240)]);
+    assert_eq!(run.jitter.metrics().concealments, 0);
+    assert_eq!(run.silent_ms, 0.0);
+    let mut j = Jitter::default();
+    for (settings, target) in [(settings, 300.0), (Default::default(), 40.0)] {
+        j.set_settings(settings);
+        assert_eq!(j.metrics().target_ms, target);
+        // Uneven arrivals may raise it, but never above both limits.
+        for seq in 0..50u16 {
+            let at = Instant::now()
+                + Duration::from_millis(u64::from(seq) * 20 + u64::from(seq % 2) * 15);
+            j.observe(seq, u32::from(seq) * 960, at);
+        }
+        assert!((target..=target.max(120.0)).contains(&j.metrics().target_ms));
+        j.discard();
+    }
+}
+
+#[test]
+fn guessed_speech_is_replayed_only_while_it_is_still_next_and_recent() {
+    let settings = PlayoutSettings {
+        replay_guessed: true,
+        ..Default::default()
+    };
+    // Speech ends, and one to three packets are guessed before the rest arrives.
+    let guessed = |guesses: u64| {
+        let at = Instant::now();
+        let mut j = Jitter::new(settings);
+        for seq in 0..3 {
+            push(&mut j, seq, u32::from(seq) * 960, at);
+        }
+        let at = at + Duration::from_millis(60);
+        for _ in 0..3 {
+            assert!(matches!(j.tick(at, 0).unwrap().decode, Decode::Packet(_)));
+        }
+        for _ in 0..guesses {
+            assert!(matches!(
+                j.tick(at, 0).unwrap().decode,
+                Decode::Conceal(960)
+            ));
+        }
+        (j, at)
+    };
+    let played = |j: &mut Jitter, now: Instant| {
+        std::iter::from_fn(|| j.poll(now, 0))
+            .map(|s| matches!(s.decode, Decode::Packet(_)))
+            .take(6)
+            .collect::<Vec<_>>()
+    };
+    for guesses in 1..=3 {
+        let (mut j, at) = guessed(guesses);
+        let now = at + Duration::from_millis(150);
+        for seq in 3..9 {
+            push(&mut j, seq, u32::from(seq) * 960, now);
+        }
+        assert_eq!(played(&mut j, now), [true; 6], "{guesses}");
+        assert_eq!(j.metrics().late_discards, 0);
+        assert_eq!(j.metrics().replayed_samples, guesses * 960);
+    }
+    // Longer than 200 ms starts over, and still keeps what was only guessed.
+    let (mut j, at) = guessed(3);
+    let now = at + Duration::from_millis(400);
+    assert!(j.prepare(now));
+    for seq in 3..9 {
+        push(&mut j, seq, u32::from(seq) * 960, now);
+    }
+    assert_eq!(played(&mut j, now), [true; 6]);
+    // The first packets were lost: what follows the guess is not delayed.
+    let (mut j, at) = guessed(3);
+    let now = at + Duration::from_millis(150);
+    for seq in 6..12 {
+        push(&mut j, seq, u32::from(seq) * 960, now);
+    }
+    assert_eq!(played(&mut j, now), [true; 6]);
+    assert_eq!(j.metrics().replayed_samples, 0);
+    // Then a guess is over: newer speech was played, or a second has passed.
+    push(&mut j, 5, 5 * 960, now);
+    assert_eq!(j.metrics().late_discards, 1);
+    let (mut j, at) = guessed(3);
+    push(&mut j, 3, 3 * 960, at + Duration::from_millis(1000));
+    assert_eq!(j.metrics().late_discards, 1);
+}
+
+#[test]
+fn a_pause_shortens_only_beyond_the_delay_that_is_set() {
+    let at = Instant::now();
+    // Silence is heard 200 ms late when speech resumes on time.
+    for (skip_pauses, skip_pauses_above, wait) in [
+        (true, 2, 40),
+        (true, 6, 120),
+        (true, 20, 200),
+        (false, 2, 200),
+    ] {
+        let mut j = Jitter::new(PlayoutSettings {
+            skip_pauses,
+            skip_pauses_above,
+            ..Default::default()
+        });
+        let mut silence = packet(1, 0, at);
+        silence.no_data = true;
+        j.push_packet(silence, at);
+        j.play_at = Some(at + Duration::from_millis(200));
+        assert!(j.tick(at + Duration::from_millis(200), 0).is_some());
+        let now = at + Duration::from_millis(400);
+        push(&mut j, 2, 400 * 48, now);
+        let due = j.play_at.unwrap() - now;
+        assert_eq!(due.as_millis(), wait, "{skip_pauses} {skip_pauses_above}");
+        // In sound that was decoded, the same delay decides.
+        j.dtx = false;
+        let behind = j.metrics.target_ms + 100.0;
+        let pcm = ((behind - 40.0) * 48.0) as usize;
+        let mut spoken = Jitter::new(j.settings);
+        spoken.latest = Some((960, now));
+        spoken.cursor = Some(0);
+        let pause = spoken.allowance(now, pcm + 20 * 48).pause;
+        assert_eq!(pause > 0, skip_pauses && skip_pauses_above < 5);
+    }
 }

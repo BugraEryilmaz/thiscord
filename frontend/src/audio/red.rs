@@ -206,6 +206,8 @@ mod tests {
             label: "RED test".into(),
             jitter: Default::default(),
             rate: Default::default(),
+            catch_up: Default::default(),
+            blank: Default::default(),
             decoder: opus::Decoder::new(48_000, opus::Channels::Mono).unwrap(),
             adaptation: false,
             receive: Default::default(),

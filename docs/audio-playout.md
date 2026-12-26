@@ -19,8 +19,8 @@ receiver, worker and output clocks without sleeping or opening a device.
   accepts the existing fixed 960-sample/20 ms Opus contract. Other packet durations
   and malformed headers are rejected before jitter admission. Decode failures
   use bounded PLC, or silence if that fallback fails.
-- Each source holds at most 12 packets of at most 1,500 bytes, a 32-entry duplicate
-  history, one Opus decoder and fixed resampling state. Packet ordering, startup
+- Each source holds at most 25 packets (half a second; configurable from 12 to 50)
+  of at most 1,500 bytes, a 32-entry duplicate history, one Opus decoder and fixed resampling state. Packet ordering, startup
   waits and decode decisions are separate operations. There are still 32 bounded
   SPSC PCM rings; no additional application package or DSP dependency is added.
 - Startup targets at least 40 ms, or the device-sized refill limit plus 10 ms,
@@ -50,7 +50,7 @@ receiver, worker and output clocks without sleeping or opening a device.
   exact sample counts: whole slots use PLC, fractional holes use exact-length
   silence through the continuous rate filter. Consecutive sequences with timestamp
   gaps do not borrow FEC; those gaps can be sender capture drops. Longer timestamp
-  jumps rebuffer. Consumed sequence/media watermarks survive short inactivity and
+  jumps rebuffer, after the audio decoded before them has played. Consumed sequence/media watermarks survive short inactivity and
   deafen, preventing late audio from rewinding the cursor. After six hours without
   an accepted packet, the next fresh valid packet starts a new local RTP epoch:
   signed 32-bit timestamp ordering is ambiguous after about 12.4 hours at 48 kHz.
@@ -68,16 +68,20 @@ receiver, worker and output clocks without sleeping or opening a device.
   drains and a bounded interval (at most 80 ms) builds tolerance. Such increases
   are limited to once per five seconds. Smaller changes use continuous correction.
   A gap above 100 ms between scheduler ticks is a worker stall, not network jitter.
-  Worker-queued packets aged 200 ms are rejected; packet maintenance uses the same
-  age cap. Capacity pressure or media spans beyond 240 ms reanchor at the newest
-  40 ms (up to three packets). Hard recovery resets the decoder/filter and requests
-  a PCM flush, waiting for callback acknowledgement before admitting fresh PCM.
-  Maintenance runs even with a full ring; it invalidates remaining decoded speech
-  after 200 ms without arrivals, including when no encoded packets remain.
+  What arrived meanwhile keeps its arrival time and plays next.
+- The packet count is the only rule that removes audio which could still be played;
+  see [catching up](#catching-up-after-interruptions). A full buffer drops its oldest
+  packet and continues with the next one. An age limit of twice the buffer's length
+  (one second by default), shared by the worker queue and packet maintenance, only
+  ends media that playback cannot reach any more, such as while the output is stopped.
+  Hard recovery resets the decoder/filter and requests a PCM flush, waiting for
+  callback acknowledgement before admitting fresh PCM; packets are kept. Maintenance
+  runs even with a full ring; it invalidates remaining decoded speech once nothing
+  was decoded for 200 ms: the output stopped, or nothing arrives any more.
   These are explicit discontinuity boundaries, not the normal drift strategy.
   An arbitrarily stalled OS callback cannot offer a wall-clock latency guarantee.
 - The worker makes two to six decode decisions per source per tick, depending
-  on callback size; the refill limit stops work once enough PCM is queued. The rate
+  on callback size, and up to eight while it catches up; the refill limit stops work once enough PCM is queued. The rate
   converter emits at most 966 samples per packet, using 32 multiply-accumulate taps
   per output. Callbacks do no additional DSP, allocations, locks or networking.
   The callback's safety trim is at least 60 ms and expands to accommodate the
@@ -86,6 +90,73 @@ receiver, worker and output clocks without sleeping or opening a device.
   The callback estimate cannot anticipate an unseen larger block or a driver
   delivering callbacks early. Blocks beyond the ring's capacity and arbitrarily
   stalled workers remain outside these buffering guarantees.
+
+## Catching up after interruptions
+
+This is the default behaviour; [every part of it is an option](#playback-options). A connection that stalls delivers everything it held at once. Up to 60 ms of the
+silence is concealed, and what was concealed is not played again. The rest is kept
+and played, so playback is then late by about as long as it was silent. It makes up
+for that in this order:
+
+1. **Resuming.** Held packets count towards the target delay. With enough of them
+   playback starts at once, otherwise it waits for the missing part only.
+2. **Shorter pauses.** More than 40 ms behind the target, pauses are shortened until
+   playback is within 20 ms of it. DTX silence ends early. In decoded audio a pause
+   is quieter than recent speech by 30 dB (or below -66 dBFS); its first 60 ms play
+   in full, because stops within words are that short, then 15 of every 20 ms are left out.
+3. **Faster playback.** Once more than 18 packets wait, speech also plays at 1.2x
+   until at most 12 do. `catch_up.rs` removes whole pitch periods (2.5-15 ms, found
+   by normalized correlation) from single packets and blends over each cut, so the
+   pitch stays. Sounds that do not repeat, such as hiss and onsets, play normally.
+
+Only received audio is shortened, never concealment. Every packet keeps its first
+and last samples, so any packet can be shortened without a seam. An undisturbed call
+is never behind and is unchanged.
+
+### Playback options
+
+**Audio & voice > Advanced & troubleshooting > Playback buffer and interruptions**
+changes each of these for every speaker, during a call and without interrupting it.
+One packet is 20 ms.
+
+| `AudioSettings::playout` | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `max_packets` | 25 | 12-50 | Packets held. Beyond it the oldest one goes. |
+| `min_packets` | 0 | 0 to `max_packets` - 5 | Delay kept at all times. Hides interruptions up to that long, the first one included. 0 follows the connection (40-120 ms). A change is reached at the next pause, or slowly (0.5 %) within speech. |
+| `stay_behind` | off | | After a packet at least 100 ms late, keep that lateness plus 50 ms as the delay instead of catching up, so another interruption like it is not heard. |
+| `stay_behind_packets` | 20 | 1-50 | Most delay kept by it, at most `max_packets` - 5. |
+| `stay_behind_minutes` | 10 | 1-60 | Kept until none came for this long; then playback catches up. |
+| `skip_pauses` | on | | Step 2 above. |
+| `skip_pauses_above` | 2 | 1-50 | How far behind the target pauses start to be shortened, to within half of it. |
+| `speed_up_above`, `speed_up_until` | 18, 12 | 0-50 | Step 3 above: packets waiting. |
+| `speed_percent` | 120 | 100-150 | Speed of step 3; 100 turns it off. |
+| `guess_gaps` | on | | Fill up to 60 ms of missing sound with Opus PLC. Off: silence of the same length, with 5 ms fades. FEC, DRED and RED still recover real sound. |
+| `replay_guessed` | off | | A guess does not move playback forward: speech that arrives after its gap was filled plays anyway. Up to 60 ms can be heard twice and playback falls that much further behind. It applies to speech that was late, until newer speech has played or the buffer's age limit has passed, not to single lost packets. |
+
+`playout` persists in `audio.json` only when changed, so older settings files and
+remote-support peers keep their shape; changing it by remote support needs a server
+and a client that know it. Browser voice uses the browser's buffer.
+`audio_snapshot` diagnostics contain the settings (`playout_settings`) and per speaker
+`skipped_pause_samples`, `sped_up_samples`, `replayed_samples` and `stay_behind_ms`.
+
+`playout_options_change_what_an_interruption_costs` compares them on the synthetic
+speech with five interruptions of 240-300 ms (874 packets sent):
+
+| Options | Breaks heard | Speech lost | Pauses cut | Extra delay afterwards |
+| --- | ---: | ---: | ---: | ---: |
+| Defaults | 5 | 300 ms | 420 ms | none |
+| `replay_guessed` | 5 | 0 ms | 720 ms | none |
+| `stay_behind` | 1 | 60 ms | 0 ms | about 300 ms, for ten minutes |
+| `stay_behind` and `replay_guessed` | 1 | 0 ms | 0 ms | about 300 ms, for ten minutes |
+| `min_packets` 18 | 0 | 0 ms | 0 ms | 320 ms, always |
+
+The SFU separately limits a *sender's* interruption: beyond 300 ms it forwards only
+the last 80 ms (`backend/src/voice/intake.rs`), which these settings do not change.
+
+`interrupted_speech_is_kept_and_catches_up` runs the synthetic speech through the
+microphone encoder, five interruptions of 240-500 ms and the production receive
+path. Of 874 packets 15 are lost, all concealed; the previous rules lost 81.
+Set `THISCORD_PLAYOUT_FIXTURE_DIR` as below to write WAVs for listening.
 
 ## Clock correction and device conversion ownership
 
@@ -103,7 +174,8 @@ that correction. `playout_rate.rs` owns this conversion, once per source, **befo
 mixing**. Its streaming, 32-tap Hann-windowed sinc has 256 interpolated phases,
 0.94-Nyquist cutoff, and a constant 16-sample (0.333 ms) group delay, including at
 unity. Phase/history survive packet boundaries. It slightly changes pitch and
-attenuates the extreme upper band; it is not a pitch-preserving time stretcher.
+attenuates the extreme upper band; it is not a pitch-preserving time stretcher
+(`catch_up.rs` is, and runs before it).
 
 Arbitrary device-rate support remains pending. Its future fixed 48 kHz-to-device
 conversion belongs after mixing, and capture has its own device-to-48 kHz owner.
