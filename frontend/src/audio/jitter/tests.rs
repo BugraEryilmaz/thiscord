@@ -812,8 +812,20 @@ fn guessed_speech_is_replayed_only_while_it_is_still_next_and_recent() {
     push(&mut j, 5, 5 * 960, now);
     assert_eq!(j.metrics().late_discards, 1);
     let (mut j, at) = guessed(3);
-    push(&mut j, 3, 3 * 960, at + Duration::from_millis(1000));
+    let later = at + Duration::from_millis(1000);
+    push(&mut j, 6, 6 * 960, later);
+    push(&mut j, 3, 3 * 960, later);
     assert_eq!(j.metrics().late_discards, 1);
+    // Or real sound followed it: here, the copy of packet 4 that 5 carries.
+    for (carried, late) in [(0x40, 1), (0, 0)] {
+        let (mut j, at) = guessed(1);
+        let mut next = packet(5, 5 * 960, at);
+        next.payload = bytes::Bytes::from(vec![0x08, carried, 0, 0]);
+        j.push_packet(next, at);
+        assert!(matches!(j.tick(at, 0).unwrap().decode, Decode::Fec(_)));
+        push(&mut j, 4, 4 * 960, at);
+        assert_eq!(j.metrics().late_discards, late, "{carried}");
+    }
 }
 
 #[test]
@@ -908,4 +920,26 @@ fn reordered_packets_still_play_in_order_after_starting_over() {
         assert!(matches!(j.tick(now, 0).unwrap().decode, Decode::Packet(_)));
     }
     assert_eq!(j.metrics().concealments, 3);
+}
+
+#[test]
+fn reordered_speech_after_a_silence_that_was_waiting_is_still_played() {
+    let at = Instant::now();
+    let mut j = Jitter::default();
+    push(&mut j, 1, 0, at);
+    let mut silence = packet(2, 960, at);
+    silence.no_data = true;
+    j.push_packet(silence, at);
+    push(&mut j, 4, 21 * 960, at);
+    let now = at + Duration::from_millis(100);
+    while j.tick(now, 0).is_some() {}
+    push(&mut j, 3, 20 * 960, now);
+    assert_eq!(j.metrics().late_discards, 0);
+    let now = now + Duration::from_millis(400);
+    let left = std::iter::from_fn(|| j.tick(now, 0)).take(2);
+    assert!(
+        left.into_iter()
+            .all(|s| matches!(s.decode, Decode::Packet(_)))
+    );
+    assert_eq!(j.metrics().packets, 0);
 }

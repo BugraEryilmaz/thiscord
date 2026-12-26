@@ -46,16 +46,20 @@ pub(super) fn reset(decoder: &mut opus::Decoder, stats: &mut DecodeStats) -> boo
     !stats.reset_failed
 }
 
+/// Whether a packet holds a copy of the sound before it.
+pub(super) fn carries_fec(packet: &[u8]) -> bool {
+    opus::packet::has_lbrr(packet).unwrap_or(false)
+}
+
 /// Whether `decode` had nothing received to make this sound from: Opus fills in
 /// for redundancy a packet does not carry. `dred` is what it counted before.
 pub(super) fn guessed(decision: &Playout, stats: &DecodeStats, dred: u64) -> bool {
-    let absent = |packet: &[u8]| !opus::packet::has_lbrr(packet).unwrap_or(false);
     match decision {
         Playout::Packet(_) => false,
         Playout::Conceal(_) => true,
-        Playout::Fec(packet) => absent(packet),
+        Playout::Fec(packet) => !carries_fec(packet),
         Playout::Dred(packet, offset) => {
-            stats.dred_output_frames == dred && (*offset != FRAME as u32 || absent(packet))
+            stats.dred_output_frames == dred && (*offset != FRAME as u32 || !carries_fec(packet))
         }
     }
 }

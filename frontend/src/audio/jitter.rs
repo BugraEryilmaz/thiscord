@@ -137,9 +137,9 @@ pub struct Jitter {
     pub(super) settings: PlayoutSettings,
     /// Delay that bridges the recent interruptions, and how long to keep it.
     stay: Option<(f64, Instant)>,
-    /// Where guessing started after everything held was played.
-    guessed: Option<u32>,
-    /// Where silence started to pass by the clock, with nothing more to play.
+    /// Where and when guessing started after everything held was played.
+    guessed: Option<(u32, Instant)>,
+    /// Where silence started that was not received, only passed by the clock.
     silent: Option<u32>,
     /// Playing faster, until few enough packets wait.
     fast: bool,
@@ -412,10 +412,10 @@ impl Jitter {
             late > 0 && from.is_some_and(|from| timestamp.wrapping_sub(from) as i32 >= 0)
         };
         let guess = self.settings.replay_guessed
-            && after(self.guessed)
-            && self
-                .last_accepted
-                .is_some_and(|at| received.saturating_duration_since(at) < max_age(&self.settings));
+            && self.guessed.is_some_and(|(from, at)| {
+                after(Some(from))
+                    && received.saturating_duration_since(at) < max_age(&self.settings)
+            });
         let silence = after(self.silent) && late <= self.window();
         if !(guess || silence)
             || self
@@ -650,6 +650,7 @@ impl Jitter {
                 .min()
             {
                 self.metrics.silence_gap_samples += u64::from(gap);
+                self.silent = self.silent.or(self.cursor);
                 self.advance(gap as usize);
                 self.playing = false;
                 self.skip_pause(now);
@@ -688,8 +689,11 @@ impl Jitter {
         let dred = (self.deep_redundancy && gap == FRAME as u32)
             .then(|| super::dred::donor(&self.packets, cursor, self.last_sequence, self.missing))
             .flatten();
-        if self.missing == 0 {
-            self.guessed = self.packets.is_empty().then_some(cursor);
+        if dred.is_some() || fec.as_deref().is_some_and(super::codec::carries_fec) {
+            // Real sound again: what was guessed before it is over.
+            self.guessed = None;
+        } else if self.missing == 0 {
+            self.guessed = self.packets.is_empty().then_some((cursor, now));
         }
         self.missing += gap;
         self.counters.concealed_samples += u64::from(gap);

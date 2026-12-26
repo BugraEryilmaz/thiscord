@@ -490,6 +490,7 @@ pub fn start_voice(
     let mut settings = settings;
     settings.muted = current.muted;
     settings.deafened = current.deafened;
+    settings.playout = current.playout;
     audio::voice_control::publish_start_settings(
         &connection,
         &app.state::<crate::native_voice::VoiceState>().settings,
