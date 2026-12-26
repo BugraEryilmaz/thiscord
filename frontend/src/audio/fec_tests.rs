@@ -364,3 +364,46 @@ fn recovered_pcm_obeys_deafen_and_generation_invalidation_and_isolates_speakers(
     render(&mut mixer, &mut pcm);
     assert!(pcm.iter().all(|&s| s == 0.0));
 }
+
+/// A guess is replayed until real sound follows it, also from redundancy.
+#[test]
+fn only_real_recovery_ends_the_replay_of_a_guess() {
+    for (fec, deep) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (_, packets, _) = packets(fec);
+        let stats = DecodeStats::default();
+        let carried = |i: usize| !guessed(&Playout::Fec(packets[i].clone()), &stats, 0);
+        // Packet 5 of these carries a copy of 4, if any packet does.
+        let first = (0..100).find(|i| carried(i + 5) == fec).unwrap();
+        let start = Instant::now();
+        let mut remote = remote(start);
+        remote.jitter.set_deep_redundancy(deep);
+        remote
+            .jitter
+            .set_settings(thiscord_shared::audio::PlayoutSettings {
+                replay_guessed: true,
+                ..Default::default()
+            });
+        let controls = Arc::new(Controls::default());
+        let (mut writers, mut mixer) = mixer::mixer(controls);
+        let writer = &mut writers[0];
+        writer.control.active.store(true, Ordering::Release);
+        let mut now = start;
+        // Packets 0-2 play and 3 is guessed; then 5 arrives, and 4 after its turn.
+        for (sent, guesses) in [(0..3, 1), (5..6, 2), (4..5, 2)] {
+            for i in sent {
+                let packet = packets[first + i].clone();
+                remote
+                    .jitter
+                    .push(i as u16, i as u32 * FRAME as u32, packet, now, now);
+            }
+            while remote.jitter.metrics().concealments < guesses {
+                remote.refill(writer, now);
+                mixer.render(&mut [0.0; 48], 1);
+                now += Duration::from_millis(1);
+            }
+        }
+        let metrics = remote.jitter.metrics();
+        assert_eq!(metrics.late_discards, u64::from(fec), "{fec} {deep}");
+        assert_eq!(metrics.replayed_samples > 0, !fec, "{fec} {deep}");
+    }
+}

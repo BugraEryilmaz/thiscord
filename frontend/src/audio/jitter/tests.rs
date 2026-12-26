@@ -816,16 +816,6 @@ fn guessed_speech_is_replayed_only_while_it_is_still_next_and_recent() {
     push(&mut j, 6, 6 * 960, later);
     push(&mut j, 3, 3 * 960, later);
     assert_eq!(j.metrics().late_discards, 1);
-    // Or real sound followed it: here, the copy of packet 4 that 5 carries.
-    for (carried, late) in [(0x40, 1), (0, 0)] {
-        let (mut j, at) = guessed(1);
-        let mut next = packet(5, 5 * 960, at);
-        next.payload = bytes::Bytes::from(vec![0x08, carried, 0, 0]);
-        j.push_packet(next, at);
-        assert!(matches!(j.tick(at, 0).unwrap().decode, Decode::Fec(_)));
-        push(&mut j, 4, 4 * 960, at);
-        assert_eq!(j.metrics().late_discards, late, "{carried}");
-    }
 }
 
 #[test]

@@ -689,10 +689,7 @@ impl Jitter {
         let dred = (self.deep_redundancy && gap == FRAME as u32)
             .then(|| super::dred::donor(&self.packets, cursor, self.last_sequence, self.missing))
             .flatten();
-        if dred.is_some() || fec.as_deref().is_some_and(super::codec::carries_fec) {
-            // Real sound again: what was guessed before it is over.
-            self.guessed = None;
-        } else if self.missing == 0 {
+        if self.missing == 0 {
             self.guessed = self.packets.is_empty().then_some((cursor, now));
         }
         self.missing += gap;
@@ -1003,6 +1000,10 @@ impl Jitter {
             stay_behind_ms: self.stay_ms(),
             ..self.metrics.clone()
         }
+    }
+    /// Redundancy recovered newer sound, so what was guessed before it is over.
+    pub fn recovered(&mut self) {
+        self.guessed = None;
     }
     pub fn decode_failed(&mut self) {
         self.metrics.decode_errors += 1;

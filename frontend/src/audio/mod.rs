@@ -783,11 +783,12 @@ impl Remote {
             if self.decode_stats.decode_errors > errors {
                 self.jitter.decode_failed();
             }
-            self.blank.apply(
-                &mut pcm,
-                !self.jitter.settings.guess_gaps
-                    && codec::guessed(&scheduled.decode, &self.decode_stats, dred),
-            );
+            let guessed = codec::guessed(&scheduled.decode, &self.decode_stats, dred);
+            if !guessed {
+                self.jitter.recovered();
+            }
+            self.blank
+                .apply(&mut pcm, guessed && !self.jitter.settings.guess_gaps);
             // Only sound that was received is shortened, never what stands in for
             // missing packets.
             let mut samples = samples;
